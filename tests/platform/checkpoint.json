@@ -1,0 +1,29 @@
+{
+  "scope": "Disposable AWS platform proof (specification section 3.5), not a Matrix homeserver",
+  "region": "eu-central-1",
+  "gate_passed": false,
+  "matrix_client_login_tested": false,
+  "deployed_revision_note": "AWS results apply to the tested staging revision, not every uncommitted source change. The later credential-diagnostic build was stopped before deployment.",
+  "verified": [
+    "OpenTofu-managed ARM64 addon served HTTPS on managed Node.js 26, with Rust owning the listener.",
+    "Five concurrent 30-second waits completed with responsive health after warm-up. An earlier cold burst returned HTTP 429 for some requests.",
+    "A correlated AppSync IAM publish woke 100 waits spanning two execution environments after readiness. Earlier cold-subscription wake attempts did not wake all waiters.",
+    "CloudFront preserved Bearer and X-Matrix authorization, escaped request target, HTTP method and JSON body. Unsigned direct origin requests returned 403.",
+    "50 MiB upload used ten S3 multipart parts and downloaded with matching checksum; one byte over limit returned HTTP 413. This is not evidence that duplex HTTP echo works.",
+    "CloudFront resources were imported after an interrupted apply; staging revision rollback and a clean plan were observed.",
+    "Temporary ARM builder and its supporting resources were destroyed through OpenTofu. The serverless probe stack remains deployed."
+  ],
+  "not_verified": [
+    "60-second idle/heartbeat test timed out on its first sample; investigate the 60-second CloudFront origin read timeout before retesting.",
+    "Credential rotation, controlled environment replacement and AppSync reconnect behavior are not fully demonstrated.",
+    "Sustained memory, CPU and billing measurements are missing. An earlier single process RSS sample was about 79 MiB; it is not billed memory.",
+    "The interrupted-upload probe did not establish that an in-flight S3 multipart upload was observed before the abort, so cleanup is not proven.",
+    "No Matrix login, rooms, messaging, encryption or conformance test results."
+  ],
+  "local_checks": [
+    "cargo test --locked -p matrix-native: three passed",
+    "tofu fmt -check and tofu validate: builder, g0 and lifecycle passed with local build artifacts present",
+    "SyTest --help and Complement compilation passed; see tests/conformance/inventory.json"
+  ],
+  "review_note": "Do not deploy the platform probes as production routes. Review source and lock files only; local artifacts, plans, state, caches and client session data are ignored."
+}

@@ -1,0 +1,10 @@
+import {Readable} from 'node:stream';
+import assert from 'node:assert/strict';
+import {writeFile} from 'node:fs/promises';
+const base=process.env.G0_BASE_URL || 'https://d3v7nopy54pvz6.cloudfront.net';
+const size=50*1024*1024+1;
+const stream=Readable.from((async function*(){let left=size;while(left){const n=Math.min(left,65536);yield Buffer.alloc(n,0x67);left-=n;}})());
+const response=await fetch(base+'/probe/s3',{method:'POST',headers:{'content-length':String(size)},body:stream,duplex:'half',signal:AbortSignal.timeout(120000)});
+const evidence={gate:'G0',size,status:response.status,body:await response.text(),expected_status:413};
+await writeFile('artifacts/g0-size-limit-evidence.json',JSON.stringify(evidence,null,2));
+assert.equal(response.status,413);console.log('PASS streamed size limit 413');

@@ -1,0 +1,11 @@
+import assert from 'node:assert/strict';
+import {writeFile} from 'node:fs/promises';
+const base=process.env.G0_BASE_URL || 'https://d3v7nopy54pvz6.cloudfront.net';
+const started=Date.now();
+const holds=Array.from({length:5},async()=>{const r=await fetch(base+'/probe/hold');assert.equal(r.status,200);assert.equal(await r.text(),'held-by-rust');return {elapsed_ms:Date.now()-started,logstream:r.headers.get('lambda-web-logstream')};});
+await new Promise(resolve=>setTimeout(resolve,1000));
+const healthy=Date.now();const health=await fetch(base+'/health/live');assert.equal(await health.text(),'native-rust-listener');
+const evidence={gate:'G0',health_latency_ms:Date.now()-healthy,holds:await Promise.all(holds)};
+assert.ok(evidence.holds.every(hold=>hold.elapsed_ms>=29000 && hold.elapsed_ms<45000));
+await writeFile('artifacts/g0-holds-evidence.json',JSON.stringify(evidence,null,2));
+console.log(JSON.stringify(evidence,null,2));

@@ -1,0 +1,44 @@
+#!/bin/bash
+set -euo pipefail
+export HOME=/root
+exec > /var/log/matrix-build.log 2>&1
+finish() {
+  code=$?
+  trap - EXIT
+  printf '%s\n' "$code" > /tmp/build-status
+  aws s3 cp /var/log/matrix-build.log s3://${bucket}/results/${source_digest}/build.log || true
+  aws s3 cp /tmp/build-status s3://${bucket}/results/${source_digest}/status || true
+  shutdown -h now
+}
+trap finish EXIT
+# Independent upper bound even if compilation or network access stalls.
+shutdown -h +45
+dnf install -y gcc gcc-c++ make zip tar gzip xz libatomic
+mkdir -p /opt/node
+cd /opt/node
+curl -fsSLO https://nodejs.org/dist/latest-v26.x/SHASUMS256.txt
+node_archive=$(awk '/linux-arm64.tar.xz$/ {print $2}' SHASUMS256.txt)
+curl -fsSLO "https://nodejs.org/dist/latest-v26.x/$node_archive"
+grep " $node_archive$" SHASUMS256.txt | sha256sum -c -
+tar xf "$node_archive" --strip-components=1
+export PATH=/opt/node/bin:$PATH
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.98.0
+source /root/.cargo/env
+mkdir -p /build
+cd /build
+aws s3 cp s3://${bucket}/${source_key} source.tar.gz
+echo '${source_digest}  source.tar.gz' | sha256sum -c -
+tar xzf source.tar.gz
+(while sleep 30; do aws s3 cp /var/log/matrix-build.log s3://${bucket}/results/${source_digest}/progress.log --only-show-errors || true; done) &
+cargo build --release --locked
+cp target/release/libmatrix_native.so bootstrap/matrix_native.node
+# Test exactly the native ARM64 artifact under the managed-runtime major.
+mkdir -p target/debug
+cp target/release/libmatrix_native.so target/debug/libmatrix_native.so
+node --version
+node scripts/test-native.cjs
+cd bootstrap
+zip /build/matrix-native.zip index.js matrix_native.node
+aws s3 cp /build/matrix-native.zip s3://${bucket}/results/${source_digest}/matrix-native.zip
+sha256sum /build/matrix-native.zip > /tmp/artifact.sha256
+aws s3 cp /tmp/artifact.sha256 s3://${bucket}/results/${source_digest}/artifact.sha256
