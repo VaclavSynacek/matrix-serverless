@@ -1,0 +1,25 @@
+[package]
+name = "matrix-native"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+napi = { version = "3", features = ["napi8", "tokio_rt"] }
+napi-derive = "3"
+axum = "0.8"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time"] }
+aws-config = "1"
+aws-sdk-s3 = { version = "1", default-features = false, features = ["rt-tokio", "rustls", "default-https-client", "http-1x"] }
+sha2 = "0.10"
+aws-credential-types = "1"
+aws-sigv4 = "1"
+serde_json = "1"
+base64 = "0.22"
+futures-util = "0.3"
+tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
+
+[build-dependencies]
+napi-build = "2"
