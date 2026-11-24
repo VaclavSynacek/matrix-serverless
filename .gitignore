@@ -1,0 +1,12 @@
+**/.terraform/
+**/*.tfstate
+**/*.tfstate.*
+**/tfplan
+/target/
+/artifacts/
+
+/bootstrap/*.node
+/scripts/client-deps/
+/scripts/client-state/
+/tests/conformance/cache/
+/tests/conformance/results/
