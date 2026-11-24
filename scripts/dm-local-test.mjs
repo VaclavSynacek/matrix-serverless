@@ -1,0 +1,97 @@
+import assert from 'node:assert/strict';
+import { spawn, execFileSync } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { once } from 'node:events';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
+
+const localAws = { ...process.env, AWS_ACCESS_KEY_ID: 'local', AWS_SECRET_ACCESS_KEY: 'local', AWS_SESSION_TOKEN: '', AWS_REGION: 'us-east-1', AWS_DEFAULT_REGION: 'us-east-1', AWS_EC2_METADATA_DISABLED: 'true', AWS_ENDPOINT_URL: 'http://127.0.0.1:38080' };
+const table = 'matrix-test';
+const serverName = 'localhost';
+const base = 'http://127.0.0.1:31988';
+const api = '/_matrix/client/v3';
+const aws = (...args) => execFileSync('aws', ['--endpoint-url', localAws.AWS_ENDPOINT_URL, 'dynamodb', ...args], { env: localAws, stdio: ['ignore', 'pipe', 'pipe'] });
+const container = `matrix-dm-test-${process.pid}`;
+let server;
+let profiles;
+const interactive = process.argv.includes('--interactive');
+async function start() {
+  server = spawn(process.execPath, ['bootstrap/index.js'], { env: { ...localAws, AWS_LAMBDA_HTTP_ENDPOINT: '127.0.0.1:31988', MATRIX_DM_TABLE: table, MATRIX_DM_SERVER: serverName }, stdio: 'inherit' });
+  for (let i = 0; i < 60; i++) {
+    if (server.exitCode !== null) throw Error('DM server exited');
+    try { if ((await fetch(base + '/health/live', { signal: AbortSignal.timeout(1000) })).ok) return; } catch {}
+    await sleep(100);
+  }
+  throw Error('DM server never started');
+}
+async function stop() {
+  if (server && server.exitCode === null && server.signalCode === null) {
+    const exit = once(server, 'exit');
+    server.kill('SIGTERM');
+    await exit;
+  }
+}
+async function request(path, { method = 'GET', body, token, status = 200 } = {}) {
+  const res = await fetch(base + api + path, {
+    method, headers: { ...(token && { authorization: `Bearer ${token}` }), ...(body && { 'content-type': 'application/json' }) },
+    body: body && JSON.stringify(body), signal: AbortSignal.timeout(10000)
+  });
+  assert.equal(res.status, status, `${method} ${path.split('?')[0]}`);
+  return res.json();
+}
+try {
+  execFileSync('docker', ['run', '--rm', '-d', '--name', container, '-p', '127.0.0.1:38080:8000', 'amazon/dynamodb-local@sha256:7ef4a2c45b58c2901e70a4f28e0953a422c2c631baaaf5e2c15e0805740c7752', '-jar', 'DynamoDBLocal.jar', '-inMemory', '-sharedDb'], { stdio: 'inherit' });
+  for (let i = 0; ; i++) {
+    try { aws('list-tables'); break; } catch (e) { if (i === 20) throw e; await sleep(300); }
+  }
+  aws('create-table', '--table-name', table, '--attribute-definitions', 'AttributeName=pk,AttributeType=S', 'AttributeName=sk,AttributeType=S', '--key-schema', 'AttributeName=pk,KeyType=HASH', 'AttributeName=sk,KeyType=RANGE', '--billing-mode', 'PAY_PER_REQUEST');
+  const passwords = {};
+  for (const user of ['alice', 'bob']) {
+    const password = passwords[user] = randomBytes(24).toString('base64url');
+    const hash = execFileSync('target/debug/examples/dm_password_hash', { input: password, encoding: 'utf8' }).trim();
+    aws('put-item', '--table-name', table, '--item', JSON.stringify({ pk: { S: 'account' }, sk: { S: user }, password_hash: { S: hash } }), '--condition-expression', 'attribute_not_exists(pk)');
+  }
+  await start();
+  const login = (user, password, status = 200) => request('/login', { method: 'POST', body: { type: 'm.login.password', identifier: { type: 'm.id.user', user }, password }, status });
+  await login('alice', 'wrong', 403);
+  await request('/sync', { status: 401 });
+  const { access_token: alice } = await login('alice', passwords.alice);
+  const { access_token: bob } = await login('bob', passwords.bob);
+  const room = '!dm-fixture:localhost';
+  const roomPath = `/rooms/${encodeURIComponent(room)}`;
+  const initial = await request('/sync', { token: bob });
+  assert.equal(initial.rooms.join[room].state.events.filter(e => e.type === 'm.room.member').length, 2);
+  await request(`/sync?since=${initial.next_batch}`, { token: alice, status: 400 });
+  const send = (token, txn, body, path = roomPath, status = 200) => request(`${path}/send/m.room.message/${txn}`, { method: 'PUT', token, body: { msgtype: 'm.text', body }, status });
+  await send(alice, 'outside', 'rejected', '/rooms/other', 403);
+  const results = await Promise.all([send(alice, 'a', 'hello Bob'), send(alice, 'a', 'hello Bob')]);
+  assert.equal(results[0].event_id, results[1].event_id);
+  await stop(); await start();
+  const synced = await request(`/sync?since=${initial.next_batch}`, { token: bob });
+  const timeline = synced.rooms.join[room].timeline.events;
+  assert.deepEqual(timeline.map(e => e.content.body), ['hello Bob']);
+  assert.equal(timeline[0].unsigned, undefined);
+  await send(bob, 'b', 'hello Alice');
+  const history = await request(`${roomPath}/messages?dir=b`, { token: alice });
+  assert.deepEqual(history.chunk.map(e => e.content.body), ['hello Alice', 'hello Bob']);
+  assert.equal(history.chunk[1].unsigned.transaction_id, 'a');
+  console.log('PASS: password login, private membership, concurrent send retry, durable sync across restart, two-way messages and history');
+  if (interactive) {
+    mkdirSync('artifacts', { recursive: true });
+    profiles = mkdtempSync(resolve('artifacts/dm-iamb-'));
+    for (const user of ['alice', 'bob']) {
+      const path = `${profiles}/${user}`;
+      mkdirSync(`${path}/iamb`, { recursive: true, mode: 0o700 });
+      writeFileSync(`${path}/password`, passwords[user], { mode: 0o600 });
+      writeFileSync(`${path}/iamb/config.toml`, `[profiles.default]\nuser_id = "@${user}:${serverName}"\nurl = "${base}"\npassword_file = ${JSON.stringify(`${path}/password`)}\n`, { mode: 0o600 });
+      console.log(`XDG_CACHE_HOME=${path}/cache XDG_DATA_HOME=${path}/data scripts/client-deps/iamb-0.13.1/iamb -C ${path}`);
+    }
+    console.log('Disposable fixture running; Ctrl-C cleans it up. Test data only.');
+    await new Promise(resolve => process.once('SIGINT', resolve));
+  }
+} finally {
+  await stop();
+  if (profiles) rmSync(profiles, { recursive: true, force: true });
+  try { execFileSync('docker', ['rm', '-f', container], { stdio: 'ignore' }); } catch {}
+}

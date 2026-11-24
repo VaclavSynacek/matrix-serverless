@@ -1,0 +1,254 @@
+//! Disposable, non-federated fixture: exactly two users and one joined room.
+use argon2::{Argon2, PasswordHash, PasswordVerifier};
+use aws_sdk_dynamodb::{Client, types::{AttributeValue as Av, Put, TransactWriteItem, Update}};
+use axum::{Json, Router, extract::{Path, Query, State}, http::{HeaderMap, StatusCode}, response::{IntoResponse, Response}, routing::{get, put}};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
+use hmac::{Hmac, Mac};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{collections::HashMap, sync::Arc, time::{Duration, SystemTime, UNIX_EPOCH}};
+use tokio::sync::{OnceCell, Semaphore};
+
+type Item = HashMap<String, Av>;
+type Result<T> = std::result::Result<T, Error>;
+struct Error(StatusCode, &'static str, &'static str);
+impl IntoResponse for Error {
+    fn into_response(self) -> Response {
+        (self.0, Json(json!({"errcode":self.1,"error":self.2}))).into_response()
+    }
+}
+fn unavailable() -> Error { Error(StatusCode::SERVICE_UNAVAILABLE,"M_UNKNOWN","Fixture storage unavailable") }
+fn invalid() -> Error { Error(StatusCode::BAD_REQUEST,"M_INVALID_PARAM","Invalid fixture request") }
+fn forbidden() -> Error { Error(StatusCode::FORBIDDEN,"M_FORBIDDEN","Access denied") }
+fn unknown_token() -> Error { Error(StatusCode::UNAUTHORIZED,"M_UNKNOWN_TOKEN","Unknown or expired access token") }
+fn string(s: impl Into<String>) -> Av { Av::S(s.into()) }
+fn number(n: u64) -> Av { Av::N(n.to_string()) }
+fn text<'a>(item: &'a Item, key: &str) -> Option<&'a str> { item.get(key)?.as_s().ok().map(String::as_str) }
+fn integer(item: &Item, key: &str) -> Option<u64> { item.get(key)?.as_n().ok()?.parse().ok() }
+fn now_ms() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64 }
+fn random() -> Result<String> {
+    let mut bytes = [0; 32];
+    getrandom::fill(&mut bytes).map_err(|_| unavailable())?;
+    Ok(B64.encode(bytes))
+}
+fn digest(s: &str) -> String { B64.encode(Sha256::digest(s.as_bytes())) }
+fn key(pk: &str, sk: &str) -> Item { Item::from([("pk".into(), string(pk)), ("sk".into(), string(sk))]) }
+fn member(user: &str) -> bool { matches!(user, "alice" | "bob") }
+
+struct App { table: String, server: String, client: OnceCell<Client>, passwords: Arc<Semaphore> }
+impl App {
+    async fn db(&self) -> &Client {
+        self.client.get_or_init(|| async { Client::new(crate::shared_aws_config().await) }).await
+    }
+    fn user_id(&self, user: &str) -> String { format!("@{user}:{}",self.server) }
+    fn room_id(&self) -> String { format!("!dm-fixture:{}",self.server) }
+    async fn read(&self, pk: &str, sk: &str) -> Result<Option<Item>> {
+        Ok(self.db().await.get_item().table_name(&self.table).set_key(Some(key(pk,sk)))
+            .consistent_read(true).send().await.map_err(|_| unavailable())?.item)
+    }
+    async fn head(&self) -> Result<u64> {
+        self.read("room", "head").await?.map_or(Ok(0), |row| integer(&row,"seq").ok_or_else(unavailable))
+    }
+    async fn auth(&self, headers: &HeaderMap) -> Result<Session> {
+        let token = headers.get("authorization").ok_or(Error(StatusCode::UNAUTHORIZED,"M_MISSING_TOKEN","Missing access token"))?
+            .to_str().ok().and_then(|s| s.strip_prefix("Bearer ")).filter(|s| s.len() == 43).ok_or_else(unknown_token)?;
+        let id = digest(token);
+        let row = self.read("session",&id).await?.ok_or_else(unknown_token)?;
+        if integer(&row,"expires").unwrap_or(0) <= now_ms()/1000 { return Err(unknown_token()); }
+        let field = |k| text(&row,k).map(str::to_owned).ok_or_else(unavailable);
+        let user = field("user")?;
+        if !member(&user) { return Err(forbidden()); }
+        Ok(Session { id, user, device:field("device")?, secret:field("cursor_secret")? })
+    }
+    async fn events(&self, after: u64, upper: u64, session: &Session) -> Result<Vec<Value>> {
+        if after >= upper { return Ok(vec![]); }
+        let mut events = Vec::new();
+        let mut next = None;
+        loop {
+            let page = self.db().await.query().table_name(&self.table).consistent_read(true)
+                .key_condition_expression("pk = :pk AND sk BETWEEN :lo AND :hi")
+                .expression_attribute_values(":pk",string("room"))
+                .expression_attribute_values(":lo",string(event_key(after + 1)))
+                .expression_attribute_values(":hi",string(event_key(upper)))
+                .set_exclusive_start_key(next).send().await.map_err(|_| unavailable())?;
+            for row in page.items() {
+                let mut event: Value = serde_json::from_str(text(row,"json").ok_or_else(unavailable)?).map_err(|_| unavailable())?;
+                if text(row,"txn_scope") == Some(&session.id) {
+                    event["unsigned"] = json!({"transaction_id":text(row,"txn_id").ok_or_else(unavailable)?});
+                }
+                events.push(event);
+            }
+            next = page.last_evaluated_key.filter(|key| !key.is_empty());
+            if next.is_none() { break; }
+        }
+        if events.len() as u64 != upper - after { return Err(unavailable()); }
+        Ok(events)
+    }
+}
+fn event_key(seq: u64) -> String { format!("event#{seq:020}") }
+struct Session { id: String, user: String, device: String, secret: String }
+impl Session {
+    fn mac(&self, kind: &str, seq: u64) -> Hmac<Sha256> {
+        let mut mac = Hmac::<Sha256>::new_from_slice(self.secret.as_bytes()).expect("HMAC accepts any key length");
+        mac.update(kind.as_bytes());
+        mac.update(&seq.to_be_bytes());
+        mac
+    }
+    fn cursor(&self, kind: &str, seq: u64) -> String { format!("{seq}.{}", B64.encode(self.mac(kind,seq).finalize().into_bytes())) }
+    fn parse(&self, kind: &str, token: &str) -> Result<u64> {
+        let (seq, tag) = token.split_once('.').filter(|_| token.len() <= 64).ok_or_else(invalid)?;
+        let seq: u64 = seq.parse().map_err(|_| invalid())?;
+        self.mac(kind,seq).verify_slice(&B64.decode(tag).map_err(|_| invalid())?).map_err(|_| invalid())?;
+        Ok(seq)
+    }
+}
+
+#[derive(Deserialize)]
+struct Login { #[serde(rename="type")] kind: String, identifier: Option<Identifier>, user: Option<String>, password: String, device_id: Option<String> }
+#[derive(Deserialize)]
+struct Identifier { #[serde(rename="type")] kind: String, user: String }
+async fn login(State(app): State<Arc<App>>, Json(body): Json<Login>) -> Result<Json<Value>> {
+    if body.kind != "m.login.password" || body.password.len() > 512 { return Err(forbidden()); }
+    let user = match body.identifier {
+        Some(id) if id.kind == "m.id.user" => id.user,
+        Some(_) => return Err(forbidden()), None => body.user.ok_or_else(forbidden)?,
+    };
+    let user = user.strip_prefix('@').and_then(|s| s.strip_suffix(&format!(":{}",app.server))).unwrap_or(&user).to_owned();
+    if !member(&user) { return Err(forbidden()); }
+    let permit = app.passwords.clone().try_acquire_owned().map_err(|_| Error(StatusCode::TOO_MANY_REQUESTS,"M_LIMIT_EXCEEDED","Try again later"))?;
+    let row = app.read("account", &user).await?.ok_or_else(forbidden)?;
+    let hash = text(&row,"password_hash").ok_or_else(unavailable)?.to_owned();
+    let password = body.password;
+    let valid = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        PasswordHash::new(&hash).is_ok_and(|hash| Argon2::default().verify_password(password.as_bytes(), &hash).is_ok())
+    }).await.map_err(|_| unavailable())?;
+    if !valid { return Err(forbidden()); }
+    let device = match body.device_id {
+        Some(id) if !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') => id,
+        Some(_) => return Err(invalid()), None => random()?,
+    };
+    let token = random()?;
+    let mut row = key("session",&digest(&token));
+    row.extend([("user".into(), string(&user)), ("device".into(),string(&device)),
+        ("cursor_secret".into(),string(random()?)), ("expires".into(), number(now_ms()/1000 + 86_400))]);
+    app.db().await.put_item().table_name(&app.table).set_item(Some(row)).condition_expression("attribute_not_exists(pk)")
+        .send().await.map_err(|_| unavailable())?;
+    Ok(Json(json!({"user_id":app.user_id(&user),"device_id":device,"access_token":token})))
+}
+
+async fn whoami(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Json<Value>> {
+    let session = app.auth(&headers).await?;
+    Ok(Json(json!({"user_id":app.user_id(&session.user),"device_id":session.device,"is_guest":false})))
+}
+
+async fn send(State(app): State<Arc<App>>, headers: HeaderMap, Path((room, kind, txn)): Path<(String,String,String)>, Json(content): Json<Value>) -> Result<Json<Value>> {
+    let session = app.auth(&headers).await?;
+    if room != app.room_id() { return Err(forbidden()); }
+    if kind != "m.room.message" || txn.is_empty() || txn.len() > 128 || content.get("msgtype").and_then(Value::as_str) != Some("m.text")
+        || !content.get("body").and_then(Value::as_str).is_some_and(|body| body.len() <= 4096) || content.to_string().len() > 8192 { return Err(invalid()); }
+    let txn_key = format!("{}#{}", session.id, digest(&txn));
+    let event_id = format!("${}", random()?);
+    for attempt in 0..5 {
+        if let Some(row) = app.read("txn", &txn_key).await? {
+            return Ok(Json(json!({"event_id":text(&row,"event_id").ok_or_else(unavailable)?})));
+        }
+        let head = app.head().await?;
+        let seq = head.checked_add(1).ok_or_else(unavailable)?;
+        let update = Update::builder().table_name(&app.table).set_key(Some(key("room","head")))
+            .update_expression("SET seq = :next")
+            .condition_expression(if head == 0 { "attribute_not_exists(pk)" } else { "seq = :old" })
+            .expression_attribute_values(":next", number(seq));
+        let update = if head == 0 { update } else { update.expression_attribute_values(":old",number(head)) };
+        let mut event = key("room", &event_key(seq));
+        event.insert("json".into(), string(json!({"type":kind,"content":content,"event_id":event_id,"sender":app.user_id(&session.user),"origin_server_ts":now_ms()}).to_string()));
+        event.insert("txn_scope".into(), string(&session.id));
+        event.insert("txn_id".into(), string(&txn));
+        let mut txn_row = key("txn", &txn_key);
+        txn_row.insert("event_id".into(), string(&event_id));
+        let put = |row| Put::builder().table_name(&app.table).set_item(Some(row))
+            .condition_expression("attribute_not_exists(pk)").build().map_err(|_| unavailable());
+        let result = app.db().await.transact_write_items()
+            .transact_items(TransactWriteItem::builder().update(update.build().map_err(|_| unavailable())?).build())
+            .transact_items(TransactWriteItem::builder().put(put(event)?).build())
+            .transact_items(TransactWriteItem::builder().put(put(txn_row)?).build())
+            .send().await;
+        if result.is_ok() { return Ok(Json(json!({"event_id":event_id}))); }
+        tokio::time::sleep(Duration::from_millis(20 * (attempt + 1))).await;
+    }
+    // A timed-out commit may have succeeded. Use the durable result, never a guessed success.
+    if let Some(row) = app.read("txn", &txn_key).await? {
+        return Ok(Json(json!({"event_id":text(&row,"event_id").ok_or_else(unavailable)?})));
+    }
+    Err(unavailable())
+}
+
+#[derive(Deserialize)]
+struct SyncQuery { since: Option<String>, timeout: Option<u64>, full_state: Option<bool> }
+fn room_state(app: &App) -> Vec<Value> {
+    let alice = app.user_id("alice");
+    let event = |id: &str, kind: &str, state_key: &str, sender: &str, content: Value| json!({
+        "type":kind,"state_key":state_key,"sender":sender,"content":content,
+        "event_id":format!("$fixture-{id}"),"origin_server_ts":0
+    });
+    let bob = app.user_id("bob");
+    vec![event("create","m.room.create","",&alice,json!({"creator":alice,"room_version":"6","m.federate":false})),
+        event("alice","m.room.member",&alice,&alice,json!({"membership":"join","displayname":"Alice"})),
+        event("bob","m.room.member",&bob,&bob,json!({"membership":"join","displayname":"Bob"})),
+        event("name","m.room.name","",&alice,json!({"name":"Alice & Bob (test only)"}))]
+}
+async fn sync(State(app): State<Arc<App>>, headers: HeaderMap, Query(query): Query<SyncQuery>) -> Result<Json<Value>> {
+    let session = app.auth(&headers).await?;
+    let initial = query.since.is_none();
+    let full = initial || query.full_state.unwrap_or(false);
+    let since = query.since.as_deref().map(|s| session.parse("sync",s)).transpose()?.unwrap_or(0);
+    let mut head = app.head().await?;
+    if since > head { return Err(invalid()); }
+    if !full && since == head {
+        tokio::time::sleep(Duration::from_millis(query.timeout.unwrap_or(0).min(5000))).await;
+        head = app.head().await?;
+    }
+    let after = since.max(head.saturating_sub(50));
+    let joined = if full || head > since {
+        json!({app.room_id():{
+            "state":{"events":if full { room_state(&app) } else { vec![] }},
+            "timeline":{"events":app.events(after,head,&session).await?,"limited":after > since,"prev_batch":session.cursor("back",after)}
+        }})
+    } else { json!({}) };
+    app.auth(&headers).await?;
+    Ok(Json(json!({"next_batch":session.cursor("sync",head),"rooms":{"join":joined}})))
+}
+
+#[derive(Deserialize)]
+struct Messages { from: Option<String>, dir: String, limit: Option<u64> }
+async fn messages(State(app): State<Arc<App>>, headers: HeaderMap, Path(room): Path<String>, Query(query): Query<Messages>) -> Result<Json<Value>> {
+    let session = app.auth(&headers).await?;
+    if room != app.room_id() { return Err(forbidden()); }
+    if query.dir != "b" { return Err(invalid()); }
+    let head = app.head().await?;
+    let upper = query.from.as_deref().map(|s| session.parse("back",s)).transpose()?.unwrap_or(head);
+    if upper > head { return Err(invalid()); }
+    let lower = upper.saturating_sub(query.limit.unwrap_or(10).clamp(1,50));
+    let mut events = app.events(lower,upper,&session).await?;
+    events.reverse();
+    let mut response = json!({"start":session.cursor("back",upper),"chunk":events});
+    if lower > 0 { response["end"] = json!(session.cursor("back",lower)); }
+    Ok(Json(response))
+}
+
+pub(crate) fn router(table: String, server: String) -> Router {
+    let state = Arc::new(App {table,server,client:OnceCell::new(),passwords:Arc::new(Semaphore::new(2))});
+    let api = Router::new()
+        .route("/login", get(|| async { Json(json!({"flows":[{"type":"m.login.password"}]})) }).post(login))
+        .route("/account/whoami", get(whoami))
+        .route("/sync", get(sync))
+        .route("/rooms/{room}/send/{kind}/{txn}", put(send))
+        .route("/rooms/{room}/messages", get(messages));
+    Router::new()
+        .route("/_matrix/client/versions", get(|| async { Json(json!({"versions":["v1.1"]})) }))
+        .nest("/_matrix/client/v3", api.clone()).nest("/_matrix/client/r0", api)
+        .fallback(|| async { Error(StatusCode::NOT_FOUND,"M_UNRECOGNIZED","Not implemented by the DM fixture") })
+        .layer(axum::extract::DefaultBodyLimit::max(16*1024))
+        .with_state(state)
+}

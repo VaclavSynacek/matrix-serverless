@@ -1,0 +1,74 @@
+variable "dm_test_server_name" {
+  description = "Enable the disposable, unencrypted DM fixture with this server name. Use an already assigned staging hostname. Null keeps the platform probe."
+  type        = string
+  default     = null
+  validation {
+    condition     = var.dm_test_server_name == null ? true : can(regex("^[a-z0-9][a-z0-9.-]{0,251}[a-z0-9]$", var.dm_test_server_name))
+    error_message = "Use a lowercase DNS hostname, without a port, scheme or path."
+  }
+}
+
+resource "aws_dynamodb_table" "dm_test" {
+  count        = var.dm_test_server_name == null ? 0 : 1
+  name         = "matrix-g0-dm-test"
+  billing_mode = "PAY_PER_REQUEST"
+  hash_key     = "pk"
+  range_key    = "sk"
+  attribute {
+    name = "pk"
+    type = "S"
+  }
+  attribute {
+    name = "sk"
+    type = "S"
+  }
+  ttl {
+    attribute_name = "expires"
+    enabled        = true
+  }
+}
+
+resource "aws_iam_role" "dm_test" {
+  count              = var.dm_test_server_name == null ? 0 : 1
+  name_prefix        = "matrix-g0-dm-test-"
+  assume_role_policy = jsonencode({ Version = "2012-10-17", Statement = [{ Effect = "Allow", Principal = { Service = "lambda.amazonaws.com" }, Action = "sts:AssumeRole" }] })
+}
+
+resource "aws_iam_role_policy" "dm_test" {
+  count = var.dm_test_server_name == null ? 0 : 1
+  role  = aws_iam_role.dm_test[0].id
+  policy = jsonencode({ Version = "2012-10-17", Statement = [
+    { Effect = "Allow", Action = ["dynamodb:GetItem", "dynamodb:Query"], Resource = aws_dynamodb_table.dm_test[0].arn },
+    { Effect = "Allow", Action = ["dynamodb:PutItem"], Resource = aws_dynamodb_table.dm_test[0].arn, Condition = { "ForAllValues:StringEquals" = { "dynamodb:LeadingKeys" = ["session", "room", "txn"] } } },
+    { Effect = "Allow", Action = ["dynamodb:UpdateItem"], Resource = aws_dynamodb_table.dm_test[0].arn, Condition = { "ForAllValues:StringEquals" = { "dynamodb:LeadingKeys" = ["room"] } } }
+  ] })
+}
+
+variable "dm_test_password_hashes" {
+  description = "Argon2id verifiers for generated, disposable Alice and Bob passwords. Verifiers are stored in local OpenTofu state; never reuse real passwords."
+  type        = map(string)
+  sensitive   = true
+  default     = {}
+}
+
+resource "aws_dynamodb_table_item" "dm_test_account" {
+  for_each   = var.dm_test_server_name == null ? toset([]) : toset(["alice", "bob"])
+  table_name = aws_dynamodb_table.dm_test[0].name
+  hash_key   = aws_dynamodb_table.dm_test[0].hash_key
+  range_key  = aws_dynamodb_table.dm_test[0].range_key
+  item = jsonencode({
+    pk            = { S = "account" }
+    sk            = { S = each.key }
+    password_hash = { S = lookup(var.dm_test_password_hashes, each.key, "") }
+  })
+  lifecycle {
+    precondition {
+      condition     = startswith(lookup(var.dm_test_password_hashes, each.key, ""), "$argon2id$")
+      error_message = "Generate an Argon2id password verifier for each disposable account before enabling the DM fixture."
+    }
+  }
+}
+
+output "dm_test_table" {
+  value = try(aws_dynamodb_table.dm_test[0].name, null)
+}

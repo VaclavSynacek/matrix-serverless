@@ -2,6 +2,7 @@ use axum::{Router, routing::{get, any}, extract::Request, response::Response};
 use napi_derive::napi;
 mod realtime;
 mod media_probe;
+mod dm;
 #[cfg(test)]
 mod realtime_tests;
 use std::sync::{OnceLock, atomic::{AtomicBool, Ordering}};
@@ -49,8 +50,13 @@ pub async fn start(endpoint: String) -> napi::Result<()> {
     STOP.set(tx).map_err(|_| napi::Error::from_reason("shutdown already initialized"))?;
     let listener = tokio::net::TcpListener::bind(&endpoint).await
         .map_err(|e| napi::Error::from_reason(format!("bind failed: {e}")))?;
-    let notifications = realtime::start();
-    let app = Router::new()
+    let live = Router::new().route("/health/live", get(|| async { "native-rust-listener" }));
+    let app = if let Ok(table) = std::env::var("MATRIX_DM_TABLE") {
+        let server = std::env::var("MATRIX_DM_SERVER").map_err(|_| napi::Error::from_reason("DM server name missing"))?;
+        live.merge(dm::router(table, server))
+    } else {
+        let notifications = realtime::start();
+        live
         .route("/probe/credentials", get(credentials_probe))
         .route("/probe/reconnect", axum::routing::post(|| async { realtime::RESET.notify_one(); "reconnect requested" }))
         .route("/probe/s3", axum::routing::post(media_probe::upload).get(media_probe::download))
@@ -67,7 +73,6 @@ pub async fn start(endpoint: String) -> napi::Result<()> {
                 "position":realtime::POSITION.lock().unwrap().clone()
             }))
         }}))
-        .route("/health/live", get(|| async { "native-rust-listener" }))
         .route("/probe/echo/{*target}", any(echo))
         .route("/probe/resources", get(|| async {
             std::fs::read_to_string("/proc/self/status").unwrap_or_default()
@@ -75,7 +80,8 @@ pub async fn start(endpoint: String) -> napi::Result<()> {
         .route("/probe/hold", get(|| async {
             tokio::time::sleep(std::time::Duration::from_secs(30)).await;
             "held-by-rust"
-        }));
+        }))
+    };
     axum::serve(listener, app).with_graceful_shutdown(async move {
         if !*rx.borrow_and_update() { let _ = rx.changed().await; }
     }).await.map_err(|e| napi::Error::from_reason(format!("serve failed: {e}")))

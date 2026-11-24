@@ -48,8 +48,11 @@ resource "aws_lambdaweb_function_revision" "probe" {
     runtime_config { runtime = "nodejs26.x" }
   }
   service_config {
-    execution_role_arn = aws_iam_role.web.arn
-    environment_variables = {
+    execution_role_arn = var.dm_test_server_name == null ? aws_iam_role.web.arn : aws_iam_role.dm_test[0].arn
+    environment_variables = var.dm_test_server_name != null ? {
+      MATRIX_DM_TABLE  = aws_dynamodb_table.dm_test[0].name
+      MATRIX_DM_SERVER = var.dm_test_server_name
+      } : {
       G0_MEDIA_BUCKET       = aws_s3_bucket.media_probe.id
       APPSYNC_HTTP_HOST     = aws_appsync_api.probe.dns["HTTP"]
       APPSYNC_REALTIME_HOST = aws_appsync_api.probe.dns["REALTIME"]
@@ -57,7 +60,7 @@ resource "aws_lambdaweb_function_revision" "probe" {
     timeout_seconds                 = 120
     max_concurrency_per_environment = 64
   }
-  depends_on = [aws_s3_bucket_policy.artifacts]
+  depends_on = [aws_s3_bucket_policy.artifacts, aws_iam_role_policy.dm_test]
 }
 resource "aws_lambdaweb_function_endpoint" "probe" {
   function_name = aws_lambdaweb_function.probe.function_name

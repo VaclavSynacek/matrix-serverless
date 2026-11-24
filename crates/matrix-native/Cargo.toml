@@ -12,6 +12,11 @@ napi-derive = "3"
 axum = "0.8"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time"] }
 aws-config = "1"
+aws-sdk-dynamodb = { version = "1", default-features = false, features = ["rt-tokio", "rustls", "default-https-client"] }
+argon2 = "0.5"
+hmac = "0.12"
+getrandom = "0.3"
+serde = { version = "1", features = ["derive"] }
 aws-sdk-s3 = { version = "1", default-features = false, features = ["rt-tokio", "rustls", "default-https-client", "http-1x"] }
 sha2 = "0.10"
 aws-credential-types = "1"
