@@ -1,0 +1,16 @@
+{
+  "scope": "Disposable two-account, single-room, plaintext Matrix DM milestone",
+  "region": "eu-central-1",
+  "source_commit": "f01eca3",
+  "previous_revision": "rev-iutnp",
+  "tested_revision": "rev-uzxef",
+  "verified": [
+    "ARM64 addon compiled and passed the Node 26 listener/concurrency test before packaging.",
+    "OpenTofu switched the endpoint to the new revision at 100% traffic. The post-rollout plan returned no changes.",
+    "The staging HTTPS smoke test passed authentication, two-way send/sync and concurrent retry idempotency.",
+    "The same pre-rollout access token and sync cursor retrieved a committed event after rollout. History also returned that event exactly once.",
+    "Unmodified matrix-commander-rs 0.13.0 logged in and exchanged messages both ways over staging HTTPS.",
+    "OpenTofu destroyed the temporary ARM builder stack."
+  ],
+  "not_claimed": ["E2EE", "Matrix conformance suite results", "Production acceptance", "Separate forced environment-termination test beyond revision replacement"]
+}

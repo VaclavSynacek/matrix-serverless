@@ -1,0 +1,55 @@
+import assert from 'node:assert/strict';
+import { spawn, execFileSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { resolve } from 'node:path';
+
+const [origin, profiles] = process.argv.slice(2);
+const url = new URL(origin);
+assert.equal(url.protocol, 'https:');
+assert.ok(url.hostname.endsWith('.cloudfront.net'));
+const room = `!dm-fixture:${url.hostname}`;
+const client = resolve('scripts/client-deps/matrix-commander-rs-0.13.0/matrix-commander-rs');
+const work = await mkdtemp(resolve('artifacts/staging-commander-'));
+const argv = (user, ...rest) => [client, '--credentials', `${work}/${user}.json`, '--store', `${work}/${user}-store`, ...rest];
+const quote = arg => "'" + arg.replaceAll("'", "'\\''") + "'";
+const env = { PATH: process.env.PATH, HOME: work, TERM: 'dumb' };
+async function login(user) {
+  const password = await readFile(`${profiles}/${user}/password`, 'utf8');
+  const command = argv(user,'--login','password','--homeserver',url.origin,'--user-login',`@${user}:${url.hostname}`,'--device','staging-interop','--room-default',room);
+  await new Promise((done, fail) => {
+    // rpassword uses a controlling terminal. Wait for its prompt and do not log the PTY stream.
+    const child = spawn('script', ['-q','-e','--echo','never','-c',command.map(quote).join(' '),'/dev/null'], {env, stdio:['pipe','pipe','ignore'], signal:AbortSignal.timeout(35000)});
+    let recent = '';
+    let sent = false;
+    child.stdin.on('error', () => {});
+    child.on('error', fail);
+    child.stdout.on('data', chunk => {
+      if (sent) return;
+      recent = (recent + chunk.toString()).slice(-1024);
+      if (recent.includes('Enter Matrix password for this user:')) {
+        sent = true;
+        child.stdin.write(password + '\n');
+      }
+    });
+    child.on('close', code => {
+      child.stdin.end();
+      if (code === 0 && sent) done();
+      else fail(Error(`Upstream client login failed for ${user} (exit ${code})`));
+    });
+  });
+}
+function run(user, ...args) {
+  const [binary, ...rest] = argv(user,...args);
+  try { return execFileSync(binary,rest,{env,encoding:'utf8',timeout:35000,stdio:['ignore','pipe','pipe']}); }
+  catch (error) { throw Error(`Upstream client action failed for ${user} (${error.code ?? error.status})`); }
+}
+try {
+  for (const user of ['alice','bob']) await login(user);
+  for (const [sender, receiver] of [['alice','bob'],['bob','alice']]) {
+    const marker = `Upstream Matrix client ${sender}: ${randomUUID()}`;
+    run(sender,'--message',marker);
+    assert.ok(run(receiver,'--listen','tail','--tail','15').includes(marker), `${receiver} missed ${sender}'s message`);
+  }
+  console.log('PASS: unmodified matrix-commander-rs 0.13.0 logged in and exchanged messages both ways against staging');
+} finally { await rm(work,{recursive:true,force:true}); }
