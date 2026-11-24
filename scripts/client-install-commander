@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+[[ $(uname -s) == Linux && $(uname -m) == x86_64 ]] || { echo 'This pin is for Linux x86-64' >&2; exit 1; }
+dir=scripts/client-deps/matrix-commander-rs-0.13.0
+mkdir -p "$dir"
+tmp=$(mktemp "$dir/download.XXXXXX")
+trap 'rm -f -- "$tmp"' EXIT
+curl -fsSL --max-time 120 https://github.com/8go/matrix-commander-rs/releases/download/v0.13.0/matrix-commander-rs.x86_64-unknown-linux-gnu -o "$tmp"
+printf '%s  %s\n' 755b1446e5da1c6012436bd334b4797f0613643e546fb6d44faa335e3b3a1bae "$tmp" | sha256sum --check
+chmod 700 "$tmp"
+mv -- "$tmp" "$dir/matrix-commander-rs"

@@ -16,8 +16,10 @@ const container = `matrix-dm-test-${process.pid}`;
 let server;
 let profiles;
 const interactive = process.argv.includes('--interactive');
+const commander = process.argv.includes('--commander');
+if (interactive && commander) throw Error('Choose --interactive or --commander, not both');
 async function start() {
-  server = spawn(process.execPath, ['bootstrap/index.js'], { env: { ...localAws, AWS_LAMBDA_HTTP_ENDPOINT: '127.0.0.1:31988', MATRIX_DM_TABLE: table, MATRIX_DM_SERVER: serverName }, stdio: 'inherit' });
+  server = spawn(process.execPath, ['bootstrap/index.js'], { env: { ...localAws, AWS_LAMBDA_HTTP_ENDPOINT: '127.0.0.1:31988', MATRIX_DM_TABLE: table, MATRIX_DM_SERVER: serverName, ...(commander && { MATRIX_DM_TRACE_LOCAL: '1' }) }, stdio: 'inherit' });
   for (let i = 0; i < 60; i++) {
     if (server.exitCode !== null) throw Error('DM server exited');
     try { if ((await fetch(base + '/health/live', { signal: AbortSignal.timeout(1000) })).ok) return; } catch {}
@@ -60,6 +62,10 @@ try {
   const { access_token: bob } = await login('bob', passwords.bob);
   const room = '!dm-fixture:localhost';
   const roomPath = `/rooms/${encodeURIComponent(room)}`;
+  const noEncryption = await request(`${roomPath}/state/m.room.encryption/`, { token: bob, status: 404 });
+  assert.equal(noEncryption.errcode, 'M_NOT_FOUND');
+  assert.equal((await request(`${roomPath}/state/m.room.member/${encodeURIComponent('@alice:localhost')}`, { token: bob })).membership, 'join');
+  await request('/rooms/other/state', { token: bob, status: 403 });
   const initial = await request('/sync', { token: bob });
   assert.equal(initial.rooms.join[room].state.events.filter(e => e.type === 'm.room.member').length, 2);
   await request(`/sync?since=${initial.next_batch}`, { token: alice, status: 400 });
@@ -76,7 +82,33 @@ try {
   const history = await request(`${roomPath}/messages?dir=b`, { token: alice });
   assert.deepEqual(history.chunk.map(e => e.content.body), ['hello Alice', 'hello Bob']);
   assert.equal(history.chunk[1].unsigned.transaction_id, 'a');
+  assert.ok(history.chunk.every(event => event.room_id === room));
   console.log('PASS: password login, private membership, concurrent send retry, durable sync across restart, two-way messages and history');
+  if (commander) {
+    mkdirSync('artifacts', { recursive: true });
+    profiles = mkdtempSync(resolve('artifacts/dm-commander-'));
+    const executable = 'scripts/client-deps/matrix-commander-rs-0.13.0/matrix-commander-rs';
+    const run = (user, ...args) => {
+      try {
+        return execFileSync(executable, ['--credentials', `${profiles}/${user}.json`, '--store', `${profiles}/${user}-store`, ...args], {
+          encoding: 'utf8', timeout: 20000, stdio: ['ignore', 'pipe', 'pipe'],
+        });
+      } catch (err) {
+        // Don't print execFile's error: it includes the command line and password.
+        const detail = String(err.stderr ?? '').replaceAll(passwords[user], '[redacted]').trim();
+        throw Error(`matrix-commander-rs failed for ${user}: ${detail || err.code || err.status}`);
+      }
+    };
+    for (const user of ['alice', 'bob']) {
+      // Ephemeral local passwords only: the client accepts passwords as arguments.
+      run(user, '--login', 'password', '--homeserver', base, '--user-login', `@${user}:${serverName}`,
+        '--password', passwords[user], '--room-default', room);
+    }
+    run('alice', '--message', 'hello from matrix-commander-rs');
+    const received = run('bob', '--listen', 'tail', '--tail', '10');
+    assert.match(received, /hello from matrix-commander-rs/);
+    console.log('PASS: unmodified matrix-commander-rs logged in, sent, and read a message');
+  }
   if (interactive) {
     mkdirSync('artifacts', { recursive: true });
     profiles = mkdtempSync(resolve('artifacts/dm-iamb-'));

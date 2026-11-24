@@ -198,6 +198,31 @@ fn room_state(app: &App) -> Vec<Value> {
         event("bob","m.room.member",&bob,&bob,json!({"membership":"join","displayname":"Bob"})),
         event("name","m.room.name","",&alice,json!({"name":"Alice & Bob (test only)"}))]
 }
+async fn state_all(State(app): State<Arc<App>>, headers: HeaderMap, Path(room): Path<String>) -> Result<Json<Value>> {
+    app.auth(&headers).await?;
+    if room != app.room_id() { return Err(forbidden()); }
+    Ok(Json(json!(room_state(&app))))
+}
+
+fn state_content(app: &App, kind: &str, key: &str) -> Result<Json<Value>> {
+    room_state(app).into_iter()
+        .find(|event| event["type"] == kind && event["state_key"] == key)
+        .map(|event| Json(event["content"].clone()))
+        .ok_or(Error(StatusCode::NOT_FOUND,"M_NOT_FOUND","Room state event does not exist"))
+}
+
+async fn state_default(State(app): State<Arc<App>>, headers: HeaderMap, Path((room, kind)): Path<(String,String)>) -> Result<Json<Value>> {
+    app.auth(&headers).await?;
+    if room != app.room_id() { return Err(forbidden()); }
+    state_content(&app,&kind,"")
+}
+
+async fn state_keyed(State(app): State<Arc<App>>, headers: HeaderMap, Path((room, kind, key)): Path<(String,String,String)>) -> Result<Json<Value>> {
+    app.auth(&headers).await?;
+    if room != app.room_id() { return Err(forbidden()); }
+    state_content(&app,&kind,&key)
+}
+
 async fn sync(State(app): State<Arc<App>>, headers: HeaderMap, Query(query): Query<SyncQuery>) -> Result<Json<Value>> {
     let session = app.auth(&headers).await?;
     let initial = query.since.is_none();
@@ -231,6 +256,8 @@ async fn messages(State(app): State<Arc<App>>, headers: HeaderMap, Path(room): P
     if upper > head { return Err(invalid()); }
     let lower = upper.saturating_sub(query.limit.unwrap_or(10).clamp(1,50));
     let mut events = app.events(lower,upper,&session).await?;
+    // /messages returns room events; /sync instead identifies the room by map key.
+    for event in &mut events { event["room_id"] = json!(&room); }
     events.reverse();
     let mut response = json!({"start":session.cursor("back",upper),"chunk":events});
     if lower > 0 { response["end"] = json!(session.cursor("back",lower)); }
@@ -244,11 +271,26 @@ pub(crate) fn router(table: String, server: String) -> Router {
         .route("/account/whoami", get(whoami))
         .route("/sync", get(sync))
         .route("/rooms/{room}/send/{kind}/{txn}", put(send))
-        .route("/rooms/{room}/messages", get(messages));
-    Router::new()
+        .route("/rooms/{room}/messages", get(messages))
+        .route("/rooms/{room}/state", get(state_all))
+        .route("/rooms/{room}/state/{kind}", get(state_default))
+        .route("/rooms/{room}/state/{kind}/", get(state_default))
+        .route("/rooms/{room}/state/{kind}/{key}", get(state_keyed));
+    let router = Router::new()
         .route("/_matrix/client/versions", get(|| async { Json(json!({"versions":["v1.1"]})) }))
         .nest("/_matrix/client/v3", api.clone()).nest("/_matrix/client/r0", api)
         .fallback(|| async { Error(StatusCode::NOT_FOUND,"M_UNRECOGNIZED","Not implemented by the DM fixture") })
         .layer(axum::extract::DefaultBodyLimit::max(16*1024))
-        .with_state(state)
+        .with_state(state);
+    #[cfg(debug_assertions)]
+    if std::env::var_os("MATRIX_DM_TRACE_LOCAL").is_some() {
+        return router.layer(axum::middleware::from_fn(|req: axum::extract::Request, next: axum::middleware::Next| async move {
+            let method = req.method().clone();
+            let path = req.uri().path().to_owned();
+            let response = next.run(req).await;
+            eprintln!("dm-local {method} {path} {}", response.status());
+            response
+        }));
+    }
+    router
 }
