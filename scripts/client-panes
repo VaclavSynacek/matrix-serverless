@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+set -euo pipefail
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+command -v tmux >/dev/null
+first=$(tmux split-window -h -P -F '#{pane_id}' -c "$ROOT" "bash '$ROOT/scripts/client-run' alice")
+tmux split-window -v -t "$first" -c "$ROOT" "bash '$ROOT/scripts/client-run' bob"

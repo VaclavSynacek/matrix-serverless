@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+set -euo pipefail
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+slot=${1:-alice}
+[[ $slot == alice || $slot == bob ]] || exit 2
+export XDG_CONFIG_HOME="$ROOT/scripts/client-state/$slot/config"
+export XDG_DATA_HOME="$ROOT/scripts/client-state/$slot/data"
+export XDG_CACHE_HOME="$ROOT/scripts/client-state/$slot/cache"
+if [[ ${2:-} != --ready ]]; then
+  printf 'iamb 0.13.1 — %s — OFFLINE staging pane\nNo login attempted. Server currently only has /health/live.\nAfter APIs are ready run: scripts/client-run %s --ready @user:server\n' "$slot" "$slot"
+  exec bash --noprofile --norc
+fi
+user=${3:?Provide actual Matrix ID}
+[[ $user =~ ^@[a-zA-Z0-9._=-]+:[a-zA-Z0-9.:-]+$ ]] || exit 2
+umask 077
+mkdir -p "$XDG_CONFIG_HOME/iamb" "$XDG_DATA_HOME" "$XDG_CACHE_HOME"
+printf '[profiles.default]\nuser_id = "%s"\nurl = "https://d3v7nopy54pvz6.cloudfront.net"\n' "$user" > "$XDG_CONFIG_HOME/iamb/config.toml"
+exec "$ROOT/scripts/client-deps/iamb-0.13.1/iamb" -C "$XDG_CONFIG_HOME"
