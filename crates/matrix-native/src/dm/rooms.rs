@@ -122,7 +122,8 @@ pub(super) async fn invite(State(app): State<Arc<App>>, headers: HeaderMap, Path
     let check = roster_check(&app,user).await?;
     if let Some(row) = app.read(&user_partition(user),room.as_str()).await? {
         match text(&row,"membership") {
-            Some("join" | "invite") => return Ok(Json(json!({}))),
+            Some("invite") => return Ok(Json(json!({}))),
+            Some("join") => return Err(forbidden()),
             Some("leave") => {
                 transition(&app,&session,&room,user,"leave","invite",None,true).await?;
                 return Ok(Json(json!({})));
@@ -137,7 +138,13 @@ pub(super) async fn invite(State(app): State<Arc<App>>, headers: HeaderMap, Path
         .transact_items(reserve_slot(&app,&reverse_partition(&room),1+INVITE_LIMIT)?)
         .transact_items(insert(&app,reverse_membership(user,&room,"invite",&session.user))?)
         .transact_items(insert(&app,membership(user,&room,"invite"))?).send().await;
-    if result.is_err() && app.read(&user_partition(user),room.as_str()).await?.is_none() { return Err(unavailable()); }
+    if result.is_err() {
+        match app.read(&user_partition(user),room.as_str()).await?.as_ref().and_then(|row|text(row,"membership")) {
+            Some("invite") => (),
+            Some(_) => return Err(forbidden()),
+            None => return Err(unavailable()),
+        }
+    }
     Ok(Json(json!({})))
 }
 

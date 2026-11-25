@@ -193,10 +193,12 @@ try {
       assert.ok(!(await request('/sync',{token:current})).rooms.invite[newRoom]);
       await request(`${path}/state`,{token:current,status:403});
       await invite(bob,'@charlie:localhost',403);
+      await invite(alice,'@alice:localhost',403);
       const before = (await request('/sync',{token:bob})).rooms;
       assert.ok(before.invite[newRoom].invite_state.events.some(e => e.type==='m.room.encryption'));
       assert.equal(before.join[newRoom],undefined);
       await Promise.all([join(bob),join(bob)]);
+      await invite(alice,'@bob:localhost',403);
       await invite(bob,'@charlie:localhost',403);
       const bobCursor = (await request('/sync',{token:bob})).next_batch;
       await send(alice,'plaintext','no plaintext',path,400);
