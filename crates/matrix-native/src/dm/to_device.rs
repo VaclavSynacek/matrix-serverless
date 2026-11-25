@@ -36,7 +36,7 @@ pub(super) struct SendToDevice { messages: HashMap<String,HashMap<String,Value>>
 
 pub(super) async fn send(State(app): State<Arc<App>>, headers: HeaderMap, Path((kind,txn)): Path<(String,String)>, Json(body): Json<SendToDevice>) -> Result<Json<Value>> {
     let session = app.auth(&headers).await?;
-    if !matches!(kind.as_str(),"m.room.encrypted" | "m.room_key_request") || txn.is_empty() || txn.len()>128 { return Err(invalid()); }
+    if !matches!(kind.as_str(),"m.room.encrypted" | "m.room_key_request" | "m.room_key.withheld") || txn.is_empty() || txn.len()>128 { return Err(invalid()); }
     let mut deliveries = Vec::new();
     for (user_id,devices) in body.messages {
         let Some(user) = ["alice","bob"].into_iter().find(|user| app.user_id(user) == user_id) else { return Err(invalid()); };
