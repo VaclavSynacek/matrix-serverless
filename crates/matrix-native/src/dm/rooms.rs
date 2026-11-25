@@ -1,0 +1,178 @@
+//! Experimental non-federated rooms. Membership and discovery only.
+use super::*;
+use aws_sdk_dynamodb::types::ConditionCheck;
+use ruma_common::{OwnedRoomId, RoomId, UserId};
+
+const ROOM_LIMIT: usize = 24;
+const INVITE_LIMIT: usize = 8;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Create {
+    name: Option<String>,
+    topic: Option<String>,
+    visibility: Option<String>,
+    preset: Option<String>,
+    #[serde(default)] invite: Vec<String>,
+    #[serde(default)] is_direct: bool,
+}
+
+#[derive(Deserialize)]
+struct Room {
+    creator: String,
+    name: Option<String>,
+    topic: Option<String>,
+    #[serde(default)] is_direct: bool,
+    #[serde(default)] created_at: u64,
+}
+
+fn local_user<'a>(app: &App, id: &'a UserId) -> Result<&'a str> {
+    if id.server_name().as_str() != app.server { return Err(invalid()); }
+    Ok(id.localpart())
+}
+fn user_partition(user: &str) -> String { format!("rooms#{user}") }
+fn room_partition(room: &RoomId) -> String { format!("private#{room}") }
+fn not_found() -> Error { Error(StatusCode::NOT_FOUND,"M_NOT_FOUND","Room not found") }
+
+async fn roster_check(app: &App, user: &str) -> Result<TransactWriteItem> {
+    let roster = app.read("roster",user).await?.ok_or_else(forbidden)?;
+    let activation = text(&roster,"activation").ok_or_else(unavailable)?;
+    let check = ConditionCheck::builder().table_name(&app.table).set_key(Some(key("roster",user)))
+        .condition_expression("activation = :generation").expression_attribute_values(":generation",string(activation))
+        .build().map_err(|_| unavailable())?;
+    Ok(TransactWriteItem::builder().condition_check(check).build())
+}
+
+fn insert(app: &App, row: Item) -> Result<TransactWriteItem> {
+    let put = Put::builder().table_name(&app.table).set_item(Some(row)).condition_expression("attribute_not_exists(pk)")
+        .build().map_err(|_| unavailable())?;
+    Ok(TransactWriteItem::builder().put(put).build())
+}
+
+fn reserve_slot(app: &App, user: &str) -> Result<TransactWriteItem> {
+    let update = Update::builder().table_name(&app.table).set_key(Some(key(&user_partition(user),"count")))
+        .update_expression("ADD room_count :one").condition_expression("attribute_not_exists(room_count) OR room_count < :cap")
+        .expression_attribute_values(":one",number(1)).expression_attribute_values(":cap",number(ROOM_LIMIT as u64))
+        .build().map_err(|_| unavailable())?;
+    Ok(TransactWriteItem::builder().update(update).build())
+}
+
+fn membership(user: &str, room: &RoomId, status: &str) -> Item {
+    let mut row = key(&user_partition(user),room.as_str());
+    row.insert("membership".into(),string(status));
+    row
+}
+
+async fn read_room(app: &App, id: &RoomId) -> Result<Room> {
+    let row = app.read(&room_partition(id),"state").await?.ok_or_else(not_found)?;
+    serde_json::from_str(text(&row,"json").ok_or_else(unavailable)?).map_err(|_| unavailable())
+}
+
+pub(super) async fn create(State(app): State<Arc<App>>, headers: HeaderMap, Json(body): Json<Create>) -> Result<Json<Value>> {
+    let session = app.auth(&headers).await?;
+    if body.visibility.as_deref().is_some_and(|v| v != "private") || body.preset.as_deref().is_some_and(|p| p != "private_chat")
+        || body.invite.len() > INVITE_LIMIT || body.name.as_ref().is_some_and(|s|s.len()>255) || body.topic.as_ref().is_some_and(|s|s.len()>1024) { return Err(invalid()); }
+    let room = RoomId::parse(format!("!{}:{}",random()?,app.server)).map_err(|_| unavailable())?;
+    let mut actions = vec![roster_check(&app,&session.user).await?, reserve_slot(&app,&session.user)?, insert(&app,membership(&session.user,&room,"join"))?];
+    let mut invitees = std::collections::BTreeSet::new();
+    for id in &body.invite {
+        let id = UserId::parse(id.as_str()).map_err(|_|invalid())?;
+        let user = local_user(&app,&id)?.to_owned();
+        if user == session.user || !invitees.insert(user.clone()) { continue; }
+        actions.push(roster_check(&app,&user).await?);
+        actions.push(reserve_slot(&app,&user)?);
+        actions.push(insert(&app,membership(&user,&room,"invite"))?);
+    }
+    let mut state = key(&room_partition(&room),"state");
+    let data = json!({"creator":session.user,"name":body.name,"topic":body.topic,"is_direct":body.is_direct,"created_at":now_ms()});
+    state.insert("json".into(),string(data.to_string()));
+    actions.push(insert(&app,state)?);
+    app.db().await.transact_write_items().set_transact_items(Some(actions)).send().await.map_err(|_|unavailable())?;
+    Ok(Json(json!({"room_id":room})))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Invite { user_id: String }
+
+pub(super) async fn invite(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): Path<String>, Json(body): Json<Invite>) -> Result<Json<Value>> {
+    let session = app.auth(&headers).await?;
+    let room = RoomId::parse(id).map_err(|_| invalid())?;
+    if !app.read(&user_partition(&session.user),room.as_str()).await?.is_some_and(|row| text(&row,"membership") == Some("join")) { return Err(forbidden()); }
+    let state = read_room(&app,&room).await?;
+    if state.creator != session.user { return Err(forbidden()); }
+    let id = UserId::parse(body.user_id).map_err(|_| invalid())?;
+    let user = local_user(&app,&id)?;
+    let check = roster_check(&app,user).await?;
+    if app.read(&user_partition(user),room.as_str()).await?.is_some() { return Ok(Json(json!({}))); }
+    let result = app.db().await.transact_write_items().transact_items(check)
+        .transact_items(roster_check(&app,&session.user).await?)
+        .transact_items(reserve_slot(&app,user)?)
+        .transact_items(insert(&app,membership(user,&room,"invite"))?).send().await;
+    if result.is_err() && app.read(&user_partition(user),room.as_str()).await?.is_none() { return Err(unavailable()); }
+    Ok(Json(json!({})))
+}
+
+pub(super) async fn join(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): Path<String>) -> Result<Json<Value>> {
+    let session = app.auth(&headers).await?;
+    let room = RoomId::parse(id).map_err(|_| invalid())?;
+    let pk = user_partition(&session.user);
+    let row = app.read(&pk,room.as_str()).await?.ok_or_else(forbidden)?;
+    if text(&row,"membership") == Some("join") { return Ok(Json(json!({"room_id":room}))); }
+    let update = Update::builder().table_name(&app.table).set_key(Some(key(&pk,room.as_str())))
+        .condition_expression("membership = :invite").update_expression("SET membership = :join")
+        .expression_attribute_values(":invite",string("invite")).expression_attribute_values(":join",string("join"))
+        .build().map_err(|_| unavailable())?;
+    let result = app.db().await.transact_write_items().transact_items(roster_check(&app,&session.user).await?)
+        .transact_items(TransactWriteItem::builder().update(update).build()).send().await;
+    if result.is_err() && !app.read(&pk,room.as_str()).await?.is_some_and(|row| text(&row,"membership") == Some("join")) { return Err(unavailable()); }
+    Ok(Json(json!({"room_id":room})))
+}
+
+pub(super) async fn list(app: &App, user: &str) -> Result<Vec<(OwnedRoomId,String)>> {
+    if !app.experimental_rooms { return Ok(vec![]); }
+    let mut rooms = Vec::new();
+    {
+        let page = app.db().await.query().table_name(&app.table).consistent_read(true).limit((ROOM_LIMIT+1) as i32)
+            .key_condition_expression("pk = :pk AND begins_with(sk,:room)").expression_attribute_values(":pk",string(user_partition(user)))
+            .expression_attribute_values(":room",string("!")).send().await.map_err(|_| unavailable())?;
+        for row in page.items() {
+            rooms.push((RoomId::parse(text(row,"sk").ok_or_else(unavailable)?).map_err(|_|unavailable())?,
+                text(row,"membership").ok_or_else(unavailable)?.to_owned()));
+        }
+        if page.last_evaluated_key.is_some_and(|key| !key.is_empty()) || rooms.len()>ROOM_LIMIT { return Err(unavailable()); }
+    }
+    Ok(rooms)
+}
+
+pub(super) async fn sync_snapshot(app: &App, user: &str) -> Result<(serde_json::Map<String,Value>, serde_json::Map<String,Value>)> {
+    let mut joined = serde_json::Map::new();
+    let mut invited = serde_json::Map::new();
+    for (room,status) in list(app,user).await? {
+        let state = read_room(app,&room).await?;
+        let creator = app.user_id(&state.creator);
+        let mxid = app.user_id(user);
+        let event = |kind: &str, state_key: &str, content: Value| json!({"type":kind,"state_key":state_key,"sender":creator,"content":content});
+        let mut events = vec![
+            event("m.room.create","",json!({"creator":creator,"room_version":"6","m.federate":false})),
+            event("m.room.join_rules","",json!({"join_rule":"invite"})),
+            event("m.room.encryption","",json!({"algorithm":"m.megolm.v1.aes-sha2"})),
+            event("m.room.member",&creator,json!({"membership":"join"})),
+        ];
+        if let Some(name) = state.name { events.push(event("m.room.name","",json!({"name":name}))); }
+        if let Some(topic) = state.topic { events.push(event("m.room.topic","",json!({"topic":topic}))); }
+        if status == "invite" {
+            events.push(event("m.room.member",&mxid,json!({"membership":"invite","is_direct":state.is_direct})));
+            invited.insert(room.to_string(),json!({"invite_state":{"events":events}}));
+        } else if status == "join" {
+            if user != state.creator { events.push(event("m.room.member",&mxid,json!({"membership":"join"}))); }
+            for item in &mut events {
+                let signature = format!("{}:{}:{}",room,item["type"],item["state_key"]);
+                item["event_id"] = json!(format!("${}",digest(&signature)));
+                item["origin_server_ts"] = json!(state.created_at);
+            }
+            joined.insert(room.to_string(),json!({"state":{"events":events},"timeline":{"events":[],"limited":false}}));
+        }
+    }
+    Ok((joined,invited))
+}

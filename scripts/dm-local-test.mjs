@@ -20,9 +20,11 @@ const encryptedCommander = process.argv.includes('--encrypted-commander');
 const commander = encryptedCommander || process.argv.includes('--commander');
 let encrypted = false;
 const managed = process.argv.includes('--managed-users');
+const experimentalRooms = process.argv.includes('--experimental-rooms');
+if (experimentalRooms && !managed) throw Error('--experimental-rooms requires --managed-users');
 if (interactive && commander) throw Error('Choose --interactive or --commander, not both');
 async function start() {
-  server = spawn(process.execPath, ['bootstrap/index.js'], { env: { ...localAws, AWS_LAMBDA_HTTP_ENDPOINT: '127.0.0.1:31988', MATRIX_DM_TABLE: table, MATRIX_DM_SERVER: serverName, MATRIX_DM_ENCRYPTED: String(encrypted), MATRIX_MANAGED_USERS: String(managed), ...(commander && { MATRIX_DM_TRACE_LOCAL: '1' }) }, stdio: 'inherit' });
+  server = spawn(process.execPath, ['bootstrap/index.js'], { env: { ...localAws, AWS_LAMBDA_HTTP_ENDPOINT: '127.0.0.1:31988', MATRIX_DM_TABLE: table, MATRIX_DM_SERVER: serverName, MATRIX_DM_ENCRYPTED: String(encrypted), MATRIX_MANAGED_USERS: String(managed), MATRIX_EXPERIMENTAL_ROOMS: String(experimentalRooms), ...(commander && { MATRIX_DM_TRACE_LOCAL: '1' }) }, stdio: 'inherit' });
   for (let i = 0; i < 60; i++) {
     if (server.exitCode !== null) throw Error('DM server exited');
     try { if ((await fetch(base + '/health/live', { signal: AbortSignal.timeout(1000) })).ok) return; } catch {}
@@ -175,6 +177,33 @@ try {
     await request('/account/whoami',{token:enrolled,status:401});
     await login('charlie',reissued,403);
     const current = (await login('charlie',reset)).access_token;
+    if (experimentalRooms) {
+      const create = (body,status=200) => request('/createRoom',{method:'POST',token:alice,body,status});
+      await create({visibility:'public'},400);
+      await create({invite:['@outside:localhost']},403);
+      const newRoom = (await create({name:'Family chat',visibility:'private',invite:['@bob:localhost']})).room_id;
+      const path = `/rooms/${encodeURIComponent(newRoom)}`;
+      const join = (token,status=200) => request(`/join/${encodeURIComponent(newRoom)}`,{method:'POST',token,body:{},status});
+      const invite = (token,user,status=200) => request(`${path}/invite`,{method:'POST',token,body:{user_id:user},status});
+      await join(current,403);
+      assert.ok(!(await request('/sync',{token:current})).rooms.invite[newRoom]);
+      await request(`${path}/state`,{token:current,status:403});
+      await invite(bob,'@charlie:localhost',403);
+      const before = (await request('/sync',{token:bob})).rooms;
+      assert.ok(before.invite[newRoom].invite_state.events.some(e => e.type==='m.room.encryption'));
+      assert.equal(before.join[newRoom],undefined);
+      await Promise.all([join(bob),join(bob)]);
+      await invite(bob,'@charlie:localhost',403);
+      await invite(alice,'@charlie:localhost');
+      await join(current);
+      await stop(); await start();
+      for (const token of [alice,bob,current]) {
+        assert.ok((await request('/joined_rooms',{token})).joined_rooms.includes(newRoom));
+        const entry = (await request('/sync',{token})).rooms.join[newRoom];
+        assert.ok(entry.state.events.some(e => e.type==='m.room.encryption' && e.content.algorithm==='m.megolm.v1.aes-sha2'));
+      }
+      console.log('PASS: private encrypted room setup, roster-only invitations, invite-gated concurrent join, and discovery after restart');
+    }
     const other = (await login('charlie',reset)).access_token;
     const newPassword = randomBytes(24).toString('base64url');
     const change = (token,body,status) => request('/account/password',{method:'POST',token,body,status});

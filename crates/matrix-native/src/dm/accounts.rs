@@ -26,9 +26,10 @@ pub(super) async fn display_name(State(app): State<Arc<App>>, headers: HeaderMap
 
 pub(super) async fn joined_rooms(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Json<Value>> {
     let session = app.auth(&headers).await?;
-    let rooms = if member(&session.user) {
+    let mut rooms = if member(&session.user) {
         vec![RoomId::parse(app.room_id()).map_err(|_| unavailable())?]
     } else { vec![] };
+    rooms.extend(rooms::list(&app,&session.user).await?.into_iter().filter_map(|(id,status)| (status == "join").then_some(id)));
     Ok(Json(json!({"joined_rooms":rooms})))
 }
 

@@ -50,10 +50,11 @@ resource "aws_lambdaweb_function_revision" "probe" {
   service_config {
     execution_role_arn = var.dm_test_server_name == null ? aws_iam_role.web.arn : aws_iam_role.dm_test[0].arn
     environment_variables = var.dm_test_server_name != null ? {
-      MATRIX_DM_TABLE      = aws_dynamodb_table.dm_test[0].name
-      MATRIX_DM_SERVER     = var.dm_test_server_name
-      MATRIX_DM_ENCRYPTED  = tostring(var.dm_test_encrypted)
-      MATRIX_MANAGED_USERS = tostring(var.users != null)
+      MATRIX_DM_TABLE           = aws_dynamodb_table.dm_test[0].name
+      MATRIX_DM_SERVER          = var.dm_test_server_name
+      MATRIX_DM_ENCRYPTED       = tostring(var.dm_test_encrypted)
+      MATRIX_MANAGED_USERS      = tostring(var.users != null)
+      MATRIX_EXPERIMENTAL_ROOMS = tostring(var.experimental_rooms)
       } : {
       G0_MEDIA_BUCKET       = aws_s3_bucket.media_probe.id
       APPSYNC_HTTP_HOST     = aws_appsync_api.probe.dns["HTTP"]

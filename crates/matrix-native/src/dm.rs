@@ -3,6 +3,7 @@ mod device_keys;
 mod to_device;
 mod password;
 mod accounts;
+mod rooms;
 
 use argon2::{Argon2, PasswordHash, PasswordVerifier};
 use aws_sdk_dynamodb::{Client, types::{AttributeValue as Av, Put, TransactWriteItem, Update}};
@@ -41,7 +42,7 @@ fn digest(s: &str) -> String { B64.encode(Sha256::digest(s.as_bytes())) }
 fn key(pk: &str, sk: &str) -> Item { Item::from([("pk".into(), string(pk)), ("sk".into(), string(sk))]) }
 fn member(user: &str) -> bool { matches!(user, "alice" | "bob") }
 
-struct App { table: String, server: String, encrypted: bool, managed_users: bool, client: OnceCell<Client>, passwords: Arc<Semaphore> }
+struct App { table: String, server: String, encrypted: bool, managed_users: bool, experimental_rooms: bool, client: OnceCell<Client>, passwords: Arc<Semaphore> }
 impl App {
     async fn db(&self) -> &Client {
         self.client.get_or_init(|| async { Client::new(crate::shared_aws_config().await) }).await
@@ -286,7 +287,9 @@ async fn sync(State(app): State<Arc<App>>, headers: HeaderMap, Query(query): Que
             tokio::time::sleep(Duration::from_millis(query.timeout.unwrap_or(0).min(5000))).await;
             app.auth(&headers).await?;
         }
-        return Ok(Json(json!({"next_batch":session.cursor("unjoined",0),"rooms":{"join":{}}})));
+        let (join,invite) = rooms::sync_snapshot(&app,&session.user).await?;
+        app.auth(&headers).await?;
+        return Ok(Json(json!({"next_batch":session.cursor("unjoined",0),"rooms":{"join":join,"invite":invite}})));
     }
     let initial = query.since.is_none();
     let full = initial || query.full_state.unwrap_or(false);
@@ -310,7 +313,7 @@ async fn sync(State(app): State<Arc<App>>, headers: HeaderMap, Query(query): Que
         (head,inbox_head,directory_head) = heads().await?;
     }
     let after = since.max(head.saturating_sub(50));
-    let joined = if full || head > since {
+    let fixture = if full || head > since {
         json!({app.room_id():{
             "state":{"events":if full { room_state(&app) } else { vec![] }},
             "timeline":{"events":app.events(after,head,&session).await?,"limited":after > since,"prev_batch":session.cursor("back",after)}
@@ -318,6 +321,8 @@ async fn sync(State(app): State<Arc<App>>, headers: HeaderMap, Query(query): Que
     } else { json!({}) };
     let (inbox_end,events) = to_device::batch(&app,&session,inbox_since,inbox_head).await?;
     let count = device_keys::count(&app,&session).await?;
+    let (mut joined,invited) = rooms::sync_snapshot(&app,&session.user).await?;
+    joined.extend(fixture.as_object().ok_or_else(unavailable)?.clone());
     app.auth(&headers).await?;
     // Store all inbox entries in the disposable fixture. Only a client that
     // received the response can advance its signed position. No TTL or garbage collection.
@@ -325,7 +330,7 @@ async fn sync(State(app): State<Arc<App>>, headers: HeaderMap, Query(query): Que
     // For two users a single directory generation suffices: invalidate both
     // cached key lists rather than retaining a change log.
     let changed = if directory_head > directory_since { vec![app.user_id("alice"), app.user_id("bob")] } else { vec![] };
-    Ok(Json(json!({"next_batch":cursor,"rooms":{"join":joined},"to_device":{"events":events},"device_lists":{"changed":changed,"left":[]},"device_one_time_keys_count":{"signed_curve25519":count}})))
+    Ok(Json(json!({"next_batch":cursor,"rooms":{"join":joined,"invite":invited},"to_device":{"events":events},"device_lists":{"changed":changed,"left":[]},"device_one_time_keys_count":{"signed_curve25519":count}})))
 }
 
 #[derive(Deserialize)]
@@ -350,7 +355,8 @@ async fn messages(State(app): State<Arc<App>>, headers: HeaderMap, Path(room): P
 pub(crate) fn router(table: String, server: String) -> Router {
     let encrypted = std::env::var("MATRIX_DM_ENCRYPTED").is_ok_and(|value| value == "true");
     let managed_users = std::env::var("MATRIX_MANAGED_USERS").is_ok_and(|value| value == "true");
-    let state = Arc::new(App {table,server,encrypted,managed_users,client:OnceCell::new(),passwords:Arc::new(Semaphore::new(2))});
+    let experimental_rooms = managed_users && std::env::var("MATRIX_EXPERIMENTAL_ROOMS").is_ok_and(|v| v == "true");
+    let state = Arc::new(App {table,server,encrypted,managed_users,experimental_rooms,client:OnceCell::new(),passwords:Arc::new(Semaphore::new(2))});
     let api = device_keys::routes()
         .route("/login", get(|| async { Json(json!({"flows":[{"type":"m.login.password"}]})) }).post(login))
         .route("/account/whoami", get(whoami))
@@ -369,6 +375,13 @@ pub(crate) fn router(table: String, server: String) -> Router {
         .route("/rooms/{room}/state/{kind}", get(state_default))
         .route("/rooms/{room}/state/{kind}/", get(state_default))
         .route("/rooms/{room}/state/{kind}/{key}", get(state_keyed));
+    let api = if experimental_rooms {
+        use axum::routing::post;
+        api.route("/createRoom",post(rooms::create))
+            .route("/rooms/{room}/invite",post(rooms::invite))
+            .route("/rooms/{room}/join",post(rooms::join))
+            .route("/join/{room}",post(rooms::join))
+    } else { api };
     let router = Router::new()
         .route("/_matrix/client/versions", get(|| async { Json(json!({"versions":["v1.1"]})) }))
         .nest("/_matrix/client/v3", api.clone()).nest("/_matrix/client/r0", api)

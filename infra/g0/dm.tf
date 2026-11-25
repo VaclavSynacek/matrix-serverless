@@ -8,6 +8,12 @@ variable "dm_test_server_name" {
   }
 }
 
+variable "experimental_rooms" {
+  description = "Enable local private room creation and invite/join experiments for managed users. These rooms cannot carry messages yet."
+  type        = bool
+  default     = false
+}
+
 variable "dm_test_encrypted" {
   description = "Serve the separate encrypted DM test room instead of the plaintext fixture."
   type        = bool
@@ -49,7 +55,8 @@ resource "aws_iam_role_policy" "dm_test" {
     { Effect = "Allow", Action = ["dynamodb:ConditionCheckItem"], Resource = aws_dynamodb_table.dm_test[0].arn, Condition = { "ForAllValues:StringEquals" = { "dynamodb:LeadingKeys" = ["roster"] } } },
     { Effect = "Allow", Action = ["dynamodb:PutItem"], Resource = aws_dynamodb_table.dm_test[0].arn, Condition = { "ForAllValues:StringEquals" = { "dynamodb:LeadingKeys" = ["session", "room", "room#encrypted", "txn", "device-keys#alice", "device-keys#bob", "one-time#alice", "one-time#bob"] } } },
     { Effect = "Allow", Action = ["dynamodb:UpdateItem"], Resource = aws_dynamodb_table.dm_test[0].arn, Condition = { "ForAllValues:StringEquals" = { "dynamodb:LeadingKeys" = ["room", "room#encrypted", "device-directory", "credential", "session"] } } },
-    { Effect = "Allow", Action = ["dynamodb:PutItem", "dynamodb:UpdateItem"], Resource = aws_dynamodb_table.dm_test[0].arn, Condition = { "ForAllValues:StringLike" = { "dynamodb:LeadingKeys" = ["txn", "inbox#alice#*", "inbox#bob#*"] } } }
+    { Effect = "Allow", Action = ["dynamodb:PutItem", "dynamodb:UpdateItem"], Resource = aws_dynamodb_table.dm_test[0].arn, Condition = { "ForAllValues:StringLike" = { "dynamodb:LeadingKeys" = ["txn", "inbox#alice#*", "inbox#bob#*"] } } },
+    { Effect = "Allow", Action = ["dynamodb:PutItem", "dynamodb:UpdateItem"], Resource = aws_dynamodb_table.dm_test[0].arn, Condition = { "ForAllValues:StringLike" = { "dynamodb:LeadingKeys" = ["rooms#*", "private#*"] } } }
   ] })
 }
 
