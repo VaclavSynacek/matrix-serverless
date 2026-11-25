@@ -1,0 +1,11 @@
+{
+  "scope": "Disposable two-user encrypted DM fixture, classic sync",
+  "region": "eu-central-1",
+  "client": "matrix-commander-rs 0.13.0, unmodified",
+  "verified": [
+    "Alice and Bob exchanged messages over staging HTTPS and each client decrypted the other's message.",
+    "Raw staging sync contained encrypted events and no message markers in plaintext; the encrypted room rejected a plaintext send.",
+    "Local tests verified atomic one-time key claims, repeat delivery after a discarded sync cursor and process restart, and recipient isolation."
+  ],
+  "not_verified": ["SyTest or Complement protocol conformance", "E2EE recovery and cross-signing", "Production readiness"]
+}
