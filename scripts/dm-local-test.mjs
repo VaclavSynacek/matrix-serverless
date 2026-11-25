@@ -223,6 +223,18 @@ try {
       }
       assert.equal((await request(`${path}/messages?dir=b`,{token:bob})).chunk.length,10);
       console.log('PASS: private rooms, gated membership, ciphertext-only sends, duplicate retry, incremental sync and durable back-pagination');
+      const updateState = (token,kind,body,status=200) => request(`${path}/state/${kind}/`,{method:'PUT',token,body,status});
+      const priorState = (await request('/sync',{token:bob})).next_batch;
+      await updateState(bob,'m.room.name',{name:'Unauthorized name'},403);
+      await updateState(alice,'m.room.encryption',{algorithm:'none'},403);
+      const [nameEvent,topicEvent] = await Promise.all([updateState(alice,'m.room.name',{name:'New family chat'}),updateState(alice,'m.room.topic',{topic:'Family topic'})]);
+      const stateUpdate = (await request(`/sync?since=${encodeURIComponent(priorState)}`,{token:bob})).rooms.join[newRoom].state.events;
+      assert.equal(stateUpdate.find(e=>e.type==='m.room.name').event_id,nameEvent.event_id);
+      assert.equal(stateUpdate.find(e=>e.type==='m.room.topic').event_id,topicEvent.event_id);
+      await stop(); await start();
+      assert.deepEqual(await request(`${path}/state/m.room.name`,{token:bob}),{name:'New family chat'});
+      assert.deepEqual(await request(`${path}/state/m.room.topic`,{token:bob}),{topic:'Family topic'});
+      console.log('PASS: creator-only name and topic changes, concurrent writes, incremental sync and restart');
       await upload(publicKeys('@charlie:localhost',charlieDevice).deviceKeys,200,current);
       const lookupCharlie = () => request('/keys/query',{method:'POST',token:bob,body:{device_keys:{'@charlie:localhost':[]}}});
       assert.ok((await lookupCharlie()).device_keys['@charlie:localhost'][charlieDevice]);

@@ -25,6 +25,7 @@ struct Room {
     topic: Option<String>,
     #[serde(default)] is_direct: bool,
     #[serde(default)] created_at: u64,
+    #[serde(default)] metadata_events: BTreeMap<String,Value>,
 }
 
 fn local_user<'a>(app: &App, id: &'a UserId) -> Result<&'a str> {
@@ -312,6 +313,43 @@ pub(super) async fn members(app: &App, session: &Session, room: &str) -> Result<
     membership_rows(app,&id).await?.iter().map(|row| member_event(app,&id,text(row,"sk").ok_or_else(unavailable)?,origin,row)).collect()
 }
 
+pub(super) async fn put_state(State(app): State<Arc<App>>, headers: HeaderMap, Path((room,kind)): Path<(String,String)>, Json(content): Json<Value>) -> Result<Json<Value>> {
+    let session = app.auth(&headers).await?;
+    let (_,experimental) = authorized_partition(&app,&session,&room).await?;
+    if !experimental { return Err(forbidden()); }
+    let room = RoomId::parse(room).map_err(|_|invalid())?;
+    let (field,limit) = match kind.as_str() {
+        "m.room.name" => ("name",255), "m.room.topic" => ("topic",1024),
+        _ => return Err(forbidden()),
+    };
+    let Some(value) = content.get(field).and_then(Value::as_str).filter(|s|s.len()<=limit) else { return Err(invalid()); };
+    if content.as_object().is_none_or(|data|data.len()!=1) { return Err(invalid()); }
+    let pk = room_partition(&room);
+    let event_id = format!("${}",random()?);
+    for _ in 0..5 {
+        let row = app.read(&pk,"state").await?.ok_or_else(not_found)?;
+        let old = text(&row,"json").ok_or_else(unavailable)?;
+        let mut state: Value = serde_json::from_str(old).map_err(|_|unavailable())?;
+        if state["creator"] != session.user { return Err(forbidden()); }
+        state[field] = json!(value);
+        state["metadata_events"][&kind] = json!({"type":kind,"state_key":"","sender":app.user_id(&session.user),
+            "content":content,"event_id":event_id,"origin_server_ts":now_ms()});
+        let change = Update::builder().table_name(&app.table).set_key(Some(key(&pk,"state")))
+            .condition_expression("#data = :old").update_expression("SET #data = :new")
+            .expression_attribute_names("#data","json").expression_attribute_values(":old",string(old))
+            .expression_attribute_values(":new",string(state.to_string())).build().map_err(|_|unavailable())?;
+        let wake = Update::builder().table_name(&app.table).set_key(Some(key("device-directory","head")))
+            .update_expression("ADD seq :one").expression_attribute_values(":one",number(1)).build().map_err(|_|unavailable())?;
+        let result = app.db().await.transact_write_items().transact_items(roster_check(&app,&session.user).await?)
+            .transact_items(membership_check(&app,&room,&session.user)?)
+            .transact_items(TransactWriteItem::builder().update(change).build())
+            .transact_items(TransactWriteItem::builder().update(wake).build()).send().await;
+        if result.is_ok() { return Ok(Json(json!({"event_id":event_id}))); }
+        authorized_partition(&app,&session,room.as_str()).await?;
+    }
+    Err(unavailable())
+}
+
 pub(super) async fn state(app: &App, session: &Session, room: &str) -> Result<Vec<Value>> {
     authorized_partition(app,session,room).await?;
     let (joined,_,_,_) = sync_snapshot(app,session,&Positions::new(),true).await?;
@@ -380,6 +418,8 @@ pub(super) async fn sync_snapshot(app: &App, session: &Session, prior: &Position
                 item["event_id"] = json!(format!("${}",digest(&signature)));
                 item["origin_server_ts"] = json!(state.created_at);
             }
+            events.retain(|event| !event["type"].as_str().is_some_and(|kind|state.metadata_events.contains_key(kind)));
+            events.extend(state.metadata_events.into_values());
             for row in &membership_rows(app,&room).await? {
                 events.push(member_event(app,&room,text(row,"sk").ok_or_else(unavailable)?,state.created_at,row)?);
             }

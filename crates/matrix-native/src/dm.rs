@@ -386,6 +386,7 @@ pub(crate) fn router(table: String, server: String) -> Router {
     let managed_users = std::env::var("MATRIX_MANAGED_USERS").is_ok_and(|value| value == "true");
     let experimental_rooms = managed_users && std::env::var("MATRIX_EXPERIMENTAL_ROOMS").is_ok_and(|v| v == "true");
     let state = Arc::new(App {table,server,encrypted,managed_users,experimental_rooms,client:OnceCell::new(),passwords:Arc::new(Semaphore::new(2))});
+    let state_route = if experimental_rooms { get(state_default).put(rooms::put_state) } else { get(state_default) };
     let api = device_keys::routes()
         .route("/login", get(|| async { Json(json!({"flows":[{"type":"m.login.password"}]})) }).post(login))
         .route("/account/whoami", get(whoami))
@@ -401,8 +402,8 @@ pub(crate) fn router(table: String, server: String) -> Router {
         .route("/rooms/{room}/messages", get(messages))
         .route("/rooms/{room}/members", get(members))
         .route("/rooms/{room}/state", get(state_all))
-        .route("/rooms/{room}/state/{kind}", get(state_default))
-        .route("/rooms/{room}/state/{kind}/", get(state_default))
+        .route("/rooms/{room}/state/{kind}", state_route.clone())
+        .route("/rooms/{room}/state/{kind}/", state_route)
         .route("/rooms/{room}/state/{kind}/{key}", get(state_keyed));
     let api = if experimental_rooms {
         use axum::routing::post;
