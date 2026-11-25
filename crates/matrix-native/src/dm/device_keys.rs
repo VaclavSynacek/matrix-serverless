@@ -1,3 +1,5 @@
+mod one_time;
+
 use super::*;
 use axum::routing::post;
 use base64::engine::general_purpose::STANDARD_NO_PAD;
@@ -8,6 +10,7 @@ pub(super) fn routes() -> Router<Arc<App>> {
     Router::new()
         .route("/keys/upload", post(upload))
         .route("/keys/query", post(query))
+        .route("/keys/claim", post(one_time::claim))
 }
 
 #[derive(Deserialize)]
@@ -53,8 +56,8 @@ fn device_signature(value: &Value, user_id: &str, device: &str) -> Result<String
 
 async fn upload(State(app): State<Arc<App>>, headers: HeaderMap, Json(body): Json<Upload>) -> Result<Json<Value>> {
     let session = app.auth(&headers).await?;
-    if !body.one_time_keys.is_empty() || !body.fallback_keys.is_empty() {
-        return Err(Error(StatusCode::NOT_IMPLEMENTED, "M_UNRECOGNIZED", "One-time and fallback keys are not implemented by this fixture"));
+    if !body.fallback_keys.is_empty() {
+        return Err(Error(StatusCode::NOT_IMPLEMENTED, "M_UNRECOGNIZED", "Fallback keys are not implemented by this fixture"));
     }
     if let Some(mut value) = body.device_keys {
         let user_id = app.user_id(&session.user);
@@ -77,7 +80,8 @@ async fn upload(State(app): State<Arc<App>>, headers: HeaderMap, Json(body): Jso
             }
         }
     }
-    Ok(Json(json!({"one_time_key_counts":{}})))
+    let counts = one_time::upload(&app, &session, body.one_time_keys).await?;
+    Ok(Json(json!({"one_time_key_counts":{"signed_curve25519":counts}})))
 }
 
 #[derive(Deserialize)]

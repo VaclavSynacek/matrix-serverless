@@ -72,14 +72,24 @@ try {
       user_id: '@alice:localhost',
     };
     const signature = sign(null, Buffer.from(JSON.stringify(data)), ed.privateKey).toString('base64').replace(/=+$/, '');
-    return {...data, signatures: {'@alice:localhost': {[signatureId]: signature}}};
+    const key = raw(generateKeyPairSync('x25519').publicKey);
+    const keySignature = sign(null, Buffer.from(JSON.stringify({key})), ed.privateKey).toString('base64').replace(/=+$/, '');
+    return {deviceKeys:{...data, signatures: {'@alice:localhost': {[signatureId]: signature}}},
+      oneTimeKeys:{'signed_curve25519:test':{key, signatures:{'@alice:localhost':{[signatureId]:keySignature}}}}};
   };
-  const signed = publicKeys();
+  const {deviceKeys:signed, oneTimeKeys} = publicKeys();
   const upload = (keys, status = 200, token = alice) => request('/keys/upload', {method:'POST', body:{device_keys:keys}, token, status});
   await upload({...signed, algorithms:['tampered']}, 400);
   await upload(signed, 400, bob);
   await Promise.all([upload(signed), upload(signed)]);
-  await upload(publicKeys(), 409);
+  await upload(publicKeys().deviceKeys, 409);
+  const uploadOneTime = () => request('/keys/upload', {method:'POST', body:{one_time_keys:oneTimeKeys}, token:alice});
+  assert.equal((await uploadOneTime()).one_time_key_counts.signed_curve25519, 1);
+  const claim = () => request('/keys/claim', {method:'POST', token:bob, body:{one_time_keys:{'@alice:localhost':{[aliceDevice]:'signed_curve25519'}}}});
+  const claims = await Promise.all([claim(),claim()]);
+  const claimed = claims.flatMap(result => Object.values(result.one_time_keys['@alice:localhost']?.[aliceDevice] ?? {}));
+  assert.deepEqual(claimed,Object.values(oneTimeKeys));
+  console.log('PASS: signed one-time key claimed exactly once under concurrency');
   const readKeys = () => request('/keys/query', {method:'POST', body:{device_keys:{'@alice:localhost':[]}}, token:bob});
   assert.deepEqual((await readKeys()).device_keys['@alice:localhost'][aliceDevice], signed);
   const room = '!dm-fixture:localhost';
@@ -96,6 +106,8 @@ try {
   const results = await Promise.all([send(alice, 'a', 'hello Bob'), send(alice, 'a', 'hello Bob')]);
   assert.equal(results[0].event_id, results[1].event_id);
   await stop(); await start();
+  assert.equal((await uploadOneTime()).one_time_key_counts.signed_curve25519, 0);
+  assert.deepEqual((await claim()).one_time_keys, {});
   assert.deepEqual((await readKeys()).device_keys['@alice:localhost'][aliceDevice], signed);
   console.log('PASS: signed public device keys, owner authorization, retry and immutable identity across restart');
   const synced = await request(`/sync?since=${initial.next_batch}`, { token: bob });
