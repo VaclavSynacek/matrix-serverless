@@ -30,15 +30,24 @@ case ${1:-} in
     golang@sha256:6e59e17a20f13c102e49d82dffab66d41cffe6c266b225d82794328aea859ab5 \
     go test -c -o /go/complement.test ./tests
   ;;
+ complement-build)
+  cargo build --locked -p matrix-native --lib --example dm_password_hash
+  context="$ROOT/tests/conformance/cache/image"
+  mkdir -p "$context"
+  cp "$ROOT/bootstrap/index.js" "$ROOT/target/debug/examples/dm_password_hash" "$context/"
+  cp "$ROOT/target/debug/libmatrix_native.so" "$context/matrix_native.node"
+  cp "$ROOT/tests/conformance/complement-fixture.mjs" "$ROOT/tests/conformance/Containerfile" "$context/"
+  docker build -f "$context/Containerfile" -t matrix-complement-local:dev "$context"
+  ;;
  complement-login)
   repo=$HOME/projects/complement; pin=2858e44b4fcd4a13b8dfe8c15056515cc76db34a
   [[ $(git -C "$repo" rev-parse HEAD) == "$pin" ]]
   image=${2:?Provide a disposable Complement-compatible homeserver image}
   docker image inspect "$image" >/dev/null
-  docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v "$repo:/src:ro" \
+  docker run --rm --network host -v /var/run/docker.sock:/var/run/docker.sock -v "$repo:/src:ro" \
     -v "$ROOT/tests/conformance/cache:/go" -e "COMPLEMENT_BASE_IMAGE=$image" -w /src \
     golang@sha256:6e59e17a20f13c102e49d82dffab66d41cffe6c266b225d82794328aea859ab5 \
     go test ./tests/csapi -run '^TestLogin$' -count=1 -v
   ;;
- *) echo 'Usage: scripts/conformance-run sytest|sytest-versions <origin>|complement|complement-login <local-image>'; exit 2;;
+ *) echo 'Usage: scripts/conformance-run sytest|sytest-versions <origin>|complement|complement-build|complement-login <local-image>'; exit 2;;
 esac

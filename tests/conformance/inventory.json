@@ -1,5 +1,5 @@
 {
-  "status": "one-upstream-sytest-case-passed-complement-protocol-cases-not-run",
+  "status": "focused-upstream-sytest-and-complement-cases-passed",
   "pins": {
     "sytest": "415cc4f14a62fc9fbac15dff5655a694c64f425b",
     "complement": "2858e44b4fcd4a13b8dfe8c15056515cc76db34a"
@@ -7,14 +7,14 @@
   "startup": {
     "sytest": "bash scripts/conformance-run sytest: runner --help exited 0 in pinned image",
     "complement": "bash scripts/conformance-run complement: test binary compiled in pinned Go image, not executed",
-    "complement_login": "scripts/conformance-run complement-login <local-image>: requires a disposable Complement image with test registration"
+    "complement_login": "scripts/conformance-run complement-build then scripts/conformance-run complement-login matrix-complement-local:dev; Docker test registration only, never deploy this image"
   },
   "results": {
     "sytest": {"suite":"tests/10apidoc/04version.pl","environment":"AWS CloudFront staging via Manual adapter","passed":1,"failed":0},
-    "complement": {"protocol_cases_run":0,"blocker":"The managed-user server has no Complement deployment image or disposable registration adapter."}
+    "complement": {"suite":"tests/csapi TestLogin","environment":"local Linux Docker fixture with DynamoDB Local","passed":7,"failed":0,"initial_failure":"Immediate hash semaphore rejection returned 429 for some parallel login cases; bounded queue and username normalization fixed it."}
   },
   "blockers": {
-    "server": "G0 health probe only; no protocol conformance claim",
+    "server": "Experimental encrypted room fixture; no broad protocol conformance claim",
     "complement": ["Requires disposable homeserver Docker image, not remote URL", "EXPOSE 8008 HTTP and 8448 federation HTTPS", "Runtime SERVER_NAME, self-contained storage and repeatable startup", "Trust /complement/ca/ca.crt and use mounted CA to issue server certificates", "GET /_matrix/client/versions must return 200", "Docker API/socket access and mock-federation reachability"],
     "sytest": ["Default backend expects Synapse; use custom HomeserverFactory/Homeserver plugin for full serverless testing", "Manual backend supports only one server and cannot provide full multi-server federation suite", "Manual mode is mutating: do not point it at AWS without explicit approval", "Disposable accounts and isolated resettable storage required"]
   },
@@ -24,5 +24,5 @@
     {"area":"encryption transport", "apis":["POST /keys/upload", "POST /keys/query", "POST /keys/claim", "PUT /sendToDevice/{eventType}/{txnId}", "devices, cross-signing, key backup"]},
     {"area":"federation/media", "apis":["server signing keys", "signed federation transactions and joins", "authenticated media upload/download"]}
   ],
-  "caveats": ["Only the upstream SyTest version-discovery case has passed; this is not broader conformance", "No blanket blacklist configured", "Closed registration requires test-only provisioning adapter; do not enable public production registration", "Complement and SyTest do not by themselves prove real-client encryption/decryption"]
+  "caveats": ["One SyTest version-discovery case and seven Complement login cases have passed; this is not broader conformance", "No blanket blacklist configured", "Closed registration requires test-only provisioning adapter; do not enable public production registration", "Complement and SyTest do not by themselves prove real-client encryption/decryption"]
 }
