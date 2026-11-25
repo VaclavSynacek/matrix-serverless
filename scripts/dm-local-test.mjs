@@ -116,7 +116,7 @@ try {
   assert.equal(initial.rooms.join[room].state.events.filter(e => e.type === 'm.room.member').length, 2);
   await request(`/sync?since=${initial.next_batch}`, { token: alice, status: 400 });
   const send = (token, txn, body, path = roomPath, status = 200) => request(`${path}/send/m.room.message/${txn}`, { method: 'PUT', token, body: { msgtype: 'm.text', body }, status });
-  await send(alice, 'outside', 'rejected', '/rooms/other', 403);
+  await send(alice, 'outside', 'rejected', `/rooms/${encodeURIComponent('!other:localhost')}`, 403);
   const results = await Promise.all([send(alice, 'a', 'hello Bob'), send(alice, 'a', 'hello Bob')]);
   assert.equal(results[0].event_id, results[1].event_id);
   const opaque = {algorithm:'m.olm.v1.curve25519-aes-sha2',ciphertext:{fixture:{type:0,body:'opaque test ciphertext'}}};
@@ -186,6 +186,10 @@ try {
       const join = (token,status=200) => request(`/join/${encodeURIComponent(newRoom)}`,{method:'POST',token,body:{},status});
       const invite = (token,user,status=200) => request(`${path}/invite`,{method:'POST',token,body:{user_id:user},status});
       await join(current,403);
+      await request(`${path}/messages?dir=b`,{token:current,status:403});
+      const encryptedSend = (token,txn,ciphertext,status=200) => request(`${path}/send/m.room.encrypted/${txn}`,{method:'PUT',token,status,
+        body:{algorithm:'m.megolm.v1.aes-sha2',session_id:'test',ciphertext}});
+      await encryptedSend(current,'outside','outsider',403);
       assert.ok(!(await request('/sync',{token:current})).rooms.invite[newRoom]);
       await request(`${path}/state`,{token:current,status:403});
       await invite(bob,'@charlie:localhost',403);
@@ -194,6 +198,18 @@ try {
       assert.equal(before.join[newRoom],undefined);
       await Promise.all([join(bob),join(bob)]);
       await invite(bob,'@charlie:localhost',403);
+      const bobCursor = (await request('/sync',{token:bob})).next_batch;
+      await send(alice,'plaintext','no plaintext',path,400);
+      const duplicate = await Promise.all([encryptedSend(alice,'same','first'),encryptedSend(alice,'same','first')]);
+      assert.equal(duplicate[0].event_id,duplicate[1].event_id);
+      for (let i=0;i<9;i++) await encryptedSend(alice,`new-${i}`,`encrypted-${i}`);
+      const delta = await request(`/sync?since=${encodeURIComponent(bobCursor)}`,{token:bob});
+      const tail = delta.rooms.join[newRoom].timeline;
+      assert.equal(tail.events.length,8);
+      assert.equal(tail.limited,true);
+      const older = await request(`${path}/messages?dir=b&from=${encodeURIComponent(tail.prev_batch)}`,{token:bob});
+      assert.deepEqual(older.chunk.map(e=>e.content.ciphertext),['encrypted-0','first']);
+      assert.equal((await request(`/sync?since=${encodeURIComponent(delta.next_batch)}`,{token:bob})).rooms.join[newRoom],undefined);
       await invite(alice,'@charlie:localhost');
       await join(current);
       await stop(); await start();
@@ -202,7 +218,8 @@ try {
         const entry = (await request('/sync',{token})).rooms.join[newRoom];
         assert.ok(entry.state.events.some(e => e.type==='m.room.encryption' && e.content.algorithm==='m.megolm.v1.aes-sha2'));
       }
-      console.log('PASS: private encrypted room setup, roster-only invitations, invite-gated concurrent join, and discovery after restart');
+      assert.equal((await request(`${path}/messages?dir=b`,{token:bob})).chunk.length,10);
+      console.log('PASS: private rooms, gated membership, ciphertext-only sends, duplicate retry, incremental sync and durable back-pagination');
     }
     const other = (await login('charlie',reset)).access_token;
     const newPassword = randomBytes(24).toString('base64url');

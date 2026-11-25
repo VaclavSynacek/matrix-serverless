@@ -2,6 +2,7 @@
 use super::*;
 use aws_sdk_dynamodb::types::ConditionCheck;
 use ruma_common::{OwnedRoomId, RoomId, UserId};
+use std::collections::BTreeMap;
 
 const ROOM_LIMIT: usize = 24;
 const INVITE_LIMIT: usize = 8;
@@ -145,10 +146,48 @@ pub(super) async fn list(app: &App, user: &str) -> Result<Vec<(OwnedRoomId,Strin
     Ok(rooms)
 }
 
-pub(super) async fn sync_snapshot(app: &App, user: &str) -> Result<(serde_json::Map<String,Value>, serde_json::Map<String,Value>)> {
+pub(super) async fn authorized_partition(app: &App, session: &Session, room: &str) -> Result<(String,bool)> {
+    if room == app.room_id() {
+        return if member(&session.user) { Ok((app.room_partition().into(),false)) } else { Err(forbidden()) };
+    }
+    if !app.experimental_rooms { return Err(forbidden()); }
+    let id = RoomId::parse(room).map_err(|_|invalid())?;
+    let joined = app.read(&user_partition(&session.user),id.as_str()).await?
+        .is_some_and(|row| text(&row,"membership") == Some("join"));
+    if !joined { return Err(forbidden()); }
+    Ok((room_partition(&id),true))
+}
+
+pub(super) type Positions = BTreeMap<String,u64>;
+pub(super) fn encode(session: &Session, positions: &Positions) -> Result<String> {
+    let body = B64.encode(serde_json::to_vec(positions).map_err(|_| unavailable())?);
+    Ok(format!("{body}.{}",session.cursor(&format!("rooms:{body}"),0)))
+}
+pub(super) fn decode(session: &Session, value: Option<&str>) -> Result<Positions> {
+    let Some(value) = value else { return Ok(Positions::new()); };
+    let (body,tag) = value.split_once('.').filter(|_| value.len() <= 12000).ok_or_else(invalid)?;
+    session.parse(&format!("rooms:{body}"),tag)?;
+    let positions: Positions = serde_json::from_slice(&B64.decode(body).map_err(|_|invalid())?).map_err(|_|invalid())?;
+    if positions.len() > ROOM_LIMIT { return Err(invalid()); }
+    Ok(positions)
+}
+
+pub(super) async fn sync_snapshot(app: &App, session: &Session, prior: &Positions, full: bool) -> Result<(serde_json::Map<String,Value>, serde_json::Map<String,Value>,Positions)> {
+    let user = session.user.as_str();
+    let mut positions = Positions::new();
     let mut joined = serde_json::Map::new();
     let mut invited = serde_json::Map::new();
     for (room,status) in list(app,user).await? {
+        let cursor = if status == "join" {
+            let partition = room_partition(&room);
+            let head = app.head(&partition).await?;
+            let since = prior.get(room.as_str()).copied().unwrap_or(0);
+            if since > head { return Err(invalid()); }
+            positions.insert(room.to_string(),head);
+            if !full && prior.contains_key(room.as_str()) && since == head { continue; }
+            let after = since.max(head.saturating_sub(8));
+            Some((partition,head,since,after))
+        } else { None };
         let state = read_room(app,&room).await?;
         let creator = app.user_id(&state.creator);
         let mxid = app.user_id(user);
@@ -164,15 +203,17 @@ pub(super) async fn sync_snapshot(app: &App, user: &str) -> Result<(serde_json::
         if status == "invite" {
             events.push(event("m.room.member",&mxid,json!({"membership":"invite","is_direct":state.is_direct})));
             invited.insert(room.to_string(),json!({"invite_state":{"events":events}}));
-        } else if status == "join" {
+        } else if let Some((partition,head,since,after)) = cursor {
             if user != state.creator { events.push(event("m.room.member",&mxid,json!({"membership":"join"}))); }
             for item in &mut events {
                 let signature = format!("{}:{}:{}",room,item["type"],item["state_key"]);
                 item["event_id"] = json!(format!("${}",digest(&signature)));
                 item["origin_server_ts"] = json!(state.created_at);
             }
-            joined.insert(room.to_string(),json!({"state":{"events":events},"timeline":{"events":[],"limited":false}}));
+            let timeline = app.events(&partition,after,head,session).await?;
+            let prev_batch = session.cursor(&format!("back:{room}"),after);
+            joined.insert(room.to_string(),json!({"state":{"events":events},"timeline":{"events":timeline,"limited":after>since,"prev_batch":prev_batch}}));
         }
     }
-    Ok((joined,invited))
+    Ok((joined,invited,positions))
 }

@@ -9,7 +9,7 @@ variable "dm_test_server_name" {
 }
 
 variable "experimental_rooms" {
-  description = "Enable local private room creation and invite/join experiments for managed users. These rooms cannot carry messages yet."
+  description = "Enable experimental local private rooms for managed users. Their timelines accept ciphertext only; general room key sharing is not enabled yet."
   type        = bool
   default     = false
 }

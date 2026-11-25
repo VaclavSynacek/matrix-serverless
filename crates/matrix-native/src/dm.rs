@@ -57,8 +57,8 @@ impl App {
         Ok(self.db().await.get_item().table_name(&self.table).set_key(Some(key(pk,sk)))
             .consistent_read(true).send().await.map_err(|_| unavailable())?.item)
     }
-    async fn head(&self) -> Result<u64> {
-        self.read(self.room_partition(), "head").await?.map_or(Ok(0), |row| integer(&row,"seq").ok_or_else(unavailable))
+    async fn head(&self, partition: &str) -> Result<u64> {
+        self.read(partition, "head").await?.map_or(Ok(0), |row| integer(&row,"seq").ok_or_else(unavailable))
     }
     async fn credential(&self, user: &str) -> Result<Option<Item>> {
         if !self.managed_users { return self.read("account",user).await; }
@@ -81,14 +81,14 @@ impl App {
         } else if !member(&user) { return Err(forbidden()); }
         Ok(Session { id, user, device:field("device")?, secret:field("cursor_secret")?, epoch:text(&row,"epoch").map(str::to_owned) })
     }
-    async fn events(&self, after: u64, upper: u64, session: &Session) -> Result<Vec<Value>> {
+    async fn events(&self, partition: &str, after: u64, upper: u64, session: &Session) -> Result<Vec<Value>> {
         if after >= upper { return Ok(vec![]); }
         let mut events = Vec::new();
         let mut next = None;
         loop {
             let page = self.db().await.query().table_name(&self.table).consistent_read(true)
                 .key_condition_expression("pk = :pk AND sk BETWEEN :lo AND :hi")
-                .expression_attribute_values(":pk",string(self.room_partition()))
+                .expression_attribute_values(":pk",string(partition))
                 .expression_attribute_values(":lo",string(event_key(after + 1)))
                 .expression_attribute_values(":hi",string(event_key(upper)))
                 .set_exclusive_start_key(next).send().await.map_err(|_| unavailable())?;
@@ -170,9 +170,9 @@ async fn whoami(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Json<
 
 async fn send(State(app): State<Arc<App>>, headers: HeaderMap, Path((room, kind, txn)): Path<(String,String,String)>, Json(content): Json<Value>) -> Result<Json<Value>> {
     let session = app.auth(&headers).await?;
-    if !member(&session.user) || room != app.room_id() { return Err(forbidden()); }
+    let (partition, experimental) = rooms::authorized_partition(&app,&session,&room).await?;
     let bounded_string = |field: &str, limit| content[field].as_str().is_some_and(|value| !value.is_empty() && value.len() <= limit);
-    let valid_content = if app.encrypted {
+    let valid_content = if app.encrypted || experimental {
         kind == "m.room.encrypted" && content["algorithm"] == "m.megolm.v1.aes-sha2"
             && bounded_string("ciphertext", 7800) && bounded_string("session_id", 128)
             && content.get("body").is_none()
@@ -180,21 +180,22 @@ async fn send(State(app): State<Arc<App>>, headers: HeaderMap, Path((room, kind,
         kind == "m.room.message" && content["msgtype"] == "m.text" && bounded_string("body",4096)
     };
     if !valid_content || txn.is_empty() || txn.len() > 128 || content.to_string().len() > 8192 { return Err(invalid()); }
-    let txn_key = if app.encrypted { format!("{}#encrypted#{}",session.id,digest(&txn)) }
+    let txn_key = if experimental { format!("{}#room#{}#{}",session.id,digest(&room),digest(&txn)) }
+        else if app.encrypted { format!("{}#encrypted#{}",session.id,digest(&txn)) }
         else { format!("{}#{}",session.id,digest(&txn)) };
     let event_id = format!("${}", random()?);
     for attempt in 0..5 {
         if let Some(row) = app.read("txn", &txn_key).await? {
             return Ok(Json(json!({"event_id":text(&row,"event_id").ok_or_else(unavailable)?})));
         }
-        let head = app.head().await?;
+        let head = app.head(&partition).await?;
         let seq = head.checked_add(1).ok_or_else(unavailable)?;
-        let update = Update::builder().table_name(&app.table).set_key(Some(key(app.room_partition(),"head")))
+        let update = Update::builder().table_name(&app.table).set_key(Some(key(&partition,"head")))
             .update_expression("SET seq = :next")
             .condition_expression(if head == 0 { "attribute_not_exists(pk)" } else { "seq = :old" })
             .expression_attribute_values(":next", number(seq));
         let update = if head == 0 { update } else { update.expression_attribute_values(":old",number(head)) };
-        let mut event = key(app.room_partition(), &event_key(seq));
+        let mut event = key(&partition, &event_key(seq));
         event.insert("json".into(), string(json!({"type":kind,"content":content,"event_id":event_id,"sender":app.user_id(&session.user),"origin_server_ts":now_ms()}).to_string()));
         event.insert("txn_scope".into(), string(&session.id));
         event.insert("txn_id".into(), string(&txn));
@@ -282,30 +283,34 @@ async fn state_keyed(State(app): State<Arc<App>>, headers: HeaderMap, Path((room
 async fn sync(State(app): State<Arc<App>>, headers: HeaderMap, Query(query): Query<SyncQuery>) -> Result<Json<Value>> {
     let session = app.auth(&headers).await?;
     if !member(&session.user) {
+        let mut prior = rooms::Positions::new();
         if let Some(token) = query.since.as_deref() {
-            session.parse("unjoined", token)?;
+            let (base, extension) = token.split_once('~').map_or((token,None),|(a,b)|(a,Some(b)));
+            session.parse("unjoined",base)?;
+            prior = rooms::decode(&session,extension)?;
             tokio::time::sleep(Duration::from_millis(query.timeout.unwrap_or(0).min(5000))).await;
-            app.auth(&headers).await?;
         }
-        let (join,invite) = rooms::sync_snapshot(&app,&session.user).await?;
+        let (join,invite,positions) = rooms::sync_snapshot(&app,&session,&prior,query.since.is_none() || query.full_state.unwrap_or(false)).await?;
         app.auth(&headers).await?;
-        return Ok(Json(json!({"next_batch":session.cursor("unjoined",0),"rooms":{"join":join,"invite":invite}})));
+        let next = format!("{}~{}",session.cursor("unjoined",0),rooms::encode(&session,&positions)?);
+        return Ok(Json(json!({"next_batch":next,"rooms":{"join":join,"invite":invite}})));
     }
     let initial = query.since.is_none();
     let full = initial || query.full_state.unwrap_or(false);
     let cursor_kind = if app.encrypted { "sync-encrypted" } else { "sync" };
-    let (since, inbox_since, directory_since) = match query.since.as_deref() {
-        None => (0,0,0),
+    let (since, inbox_since, directory_since, prior) = match query.since.as_deref() {
+        None => (0,0,0,rooms::Positions::new()),
         Some(token) => {
             let mut parts = token.split('~');
             let room = session.parse(cursor_kind,parts.next().ok_or_else(invalid)?)?;
             let inbox = parts.next().map(|part| session.parse("inbox",part)).transpose()?.unwrap_or(0);
             let devices = parts.next().map(|part| session.parse("directory",part)).transpose()?.unwrap_or(0);
+            let prior = rooms::decode(&session,parts.next())?;
             if parts.next().is_some() { return Err(invalid()); }
-            (room,inbox,devices)
+            (room,inbox,devices,prior)
         },
     };
-    let heads = || async { tokio::try_join!(app.head(),to_device::head(&app,&session),device_keys::head(&app)) };
+    let heads = || async { tokio::try_join!(app.head(app.room_partition()),to_device::head(&app,&session),device_keys::head(&app)) };
     let (mut head,mut inbox_head,mut directory_head) = heads().await?;
     if since > head || inbox_since > inbox_head || directory_since > directory_head { return Err(invalid()); }
     if !full && since == head && inbox_since == inbox_head && directory_since == directory_head {
@@ -316,17 +321,17 @@ async fn sync(State(app): State<Arc<App>>, headers: HeaderMap, Query(query): Que
     let fixture = if full || head > since {
         json!({app.room_id():{
             "state":{"events":if full { room_state(&app) } else { vec![] }},
-            "timeline":{"events":app.events(after,head,&session).await?,"limited":after > since,"prev_batch":session.cursor("back",after)}
+            "timeline":{"events":app.events(app.room_partition(),after,head,&session).await?,"limited":after > since,"prev_batch":session.cursor("back",after)}
         }})
     } else { json!({}) };
     let (inbox_end,events) = to_device::batch(&app,&session,inbox_since,inbox_head).await?;
     let count = device_keys::count(&app,&session).await?;
-    let (mut joined,invited) = rooms::sync_snapshot(&app,&session.user).await?;
+    let (mut joined,invited,positions) = rooms::sync_snapshot(&app,&session,&prior,full).await?;
     joined.extend(fixture.as_object().ok_or_else(unavailable)?.clone());
     app.auth(&headers).await?;
     // Store all inbox entries in the disposable fixture. Only a client that
     // received the response can advance its signed position. No TTL or garbage collection.
-    let cursor = format!("{}~{}~{}",session.cursor(cursor_kind,head),session.cursor("inbox",inbox_end),session.cursor("directory",directory_head));
+    let cursor = format!("{}~{}~{}~{}",session.cursor(cursor_kind,head),session.cursor("inbox",inbox_end),session.cursor("directory",directory_head),rooms::encode(&session,&positions)?);
     // For two users a single directory generation suffices: invalidate both
     // cached key lists rather than retaining a change log.
     let changed = if directory_head > directory_since { vec![app.user_id("alice"), app.user_id("bob")] } else { vec![] };
@@ -337,18 +342,20 @@ async fn sync(State(app): State<Arc<App>>, headers: HeaderMap, Query(query): Que
 struct Messages { from: Option<String>, dir: String, limit: Option<u64> }
 async fn messages(State(app): State<Arc<App>>, headers: HeaderMap, Path(room): Path<String>, Query(query): Query<Messages>) -> Result<Json<Value>> {
     let session = app.auth(&headers).await?;
-    if !member(&session.user) || room != app.room_id() { return Err(forbidden()); }
+    let (partition, experimental) = rooms::authorized_partition(&app,&session,&room).await?;
     if query.dir != "b" { return Err(invalid()); }
-    let head = app.head().await?;
-    let upper = query.from.as_deref().map(|s| session.parse("back",s)).transpose()?.unwrap_or(head);
+    let scope = if experimental { format!("back:{room}") } else { "back".into() };
+    let head = app.head(&partition).await?;
+    let upper = query.from.as_deref().map(|s| session.parse(&scope,s)).transpose()?.unwrap_or(head);
     if upper > head { return Err(invalid()); }
     let lower = upper.saturating_sub(query.limit.unwrap_or(10).clamp(1,50));
-    let mut events = app.events(lower,upper,&session).await?;
+    let mut events = app.events(&partition,lower,upper,&session).await?;
     // /messages returns room events; /sync instead identifies the room by map key.
     for event in &mut events { event["room_id"] = json!(&room); }
     events.reverse();
-    let mut response = json!({"start":session.cursor("back",upper),"chunk":events});
-    if lower > 0 { response["end"] = json!(session.cursor("back",lower)); }
+    let mut response = json!({"start":session.cursor(&scope,upper),"chunk":events});
+    if lower > 0 { response["end"] = json!(session.cursor(&scope,lower)); }
+    app.auth(&headers).await?;
     Ok(Json(response))
 }
 
