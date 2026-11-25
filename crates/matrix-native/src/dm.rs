@@ -1,5 +1,6 @@
 //! Disposable, non-federated fixture: exactly two users and one joined room.
 mod device_keys;
+mod to_device;
 
 use argon2::{Argon2, PasswordHash, PasswordVerifier};
 use aws_sdk_dynamodb::{Client, types::{AttributeValue as Av, Put, TransactWriteItem, Update}};
@@ -229,12 +230,18 @@ async fn sync(State(app): State<Arc<App>>, headers: HeaderMap, Query(query): Que
     let session = app.auth(&headers).await?;
     let initial = query.since.is_none();
     let full = initial || query.full_state.unwrap_or(false);
-    let since = query.since.as_deref().map(|s| session.parse("sync",s)).transpose()?.unwrap_or(0);
-    let mut head = app.head().await?;
-    if since > head { return Err(invalid()); }
-    if !full && since == head {
+    let (since, inbox_since) = match query.since.as_deref() {
+        None => (0,0),
+        Some(token) => match token.split_once('~') {
+            Some((room,inbox)) => (session.parse("sync",room)?,session.parse("inbox",inbox)?),
+            None => (session.parse("sync",token)?,0),
+        },
+    };
+    let (mut head,mut inbox_head) = tokio::try_join!(app.head(),to_device::head(&app,&session))?;
+    if since > head || inbox_since > inbox_head { return Err(invalid()); }
+    if !full && since == head && inbox_since == inbox_head {
         tokio::time::sleep(Duration::from_millis(query.timeout.unwrap_or(0).min(5000))).await;
-        head = app.head().await?;
+        (head,inbox_head) = tokio::try_join!(app.head(),to_device::head(&app,&session))?;
     }
     let after = since.max(head.saturating_sub(50));
     let joined = if full || head > since {
@@ -243,8 +250,13 @@ async fn sync(State(app): State<Arc<App>>, headers: HeaderMap, Query(query): Que
             "timeline":{"events":app.events(after,head,&session).await?,"limited":after > since,"prev_batch":session.cursor("back",after)}
         }})
     } else { json!({}) };
+    let (inbox_end,events) = to_device::batch(&app,&session,inbox_since,inbox_head).await?;
+    let count = device_keys::count(&app,&session).await?;
     app.auth(&headers).await?;
-    Ok(Json(json!({"next_batch":session.cursor("sync",head),"rooms":{"join":joined}})))
+    // Store all inbox entries in the disposable fixture. Only a client that
+    // received the response can advance its signed position. No TTL or garbage collection.
+    let cursor = format!("{}~{}",session.cursor("sync",head),session.cursor("inbox",inbox_end));
+    Ok(Json(json!({"next_batch":cursor,"rooms":{"join":joined},"to_device":{"events":events},"device_one_time_keys_count":{"signed_curve25519":count}})))
 }
 
 #[derive(Deserialize)]
@@ -272,6 +284,7 @@ pub(crate) fn router(table: String, server: String) -> Router {
         .route("/login", get(|| async { Json(json!({"flows":[{"type":"m.login.password"}]})) }).post(login))
         .route("/account/whoami", get(whoami))
         .route("/sync", get(sync))
+        .route("/sendToDevice/{kind}/{txn}", put(to_device::send))
         .route("/rooms/{room}/send/{kind}/{txn}", put(send))
         .route("/rooms/{room}/messages", get(messages))
         .route("/rooms/{room}/state", get(state_all))

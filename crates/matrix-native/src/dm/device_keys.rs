@@ -6,6 +6,10 @@ use base64::engine::general_purpose::STANDARD_NO_PAD;
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde_json::Map;
 
+pub(super) async fn count(app: &App, session: &Session) -> Result<usize> {
+    one_time::upload(app,session,Map::new()).await
+}
+
 pub(super) fn routes() -> Router<Arc<App>> {
     Router::new()
         .route("/keys/upload", post(upload))

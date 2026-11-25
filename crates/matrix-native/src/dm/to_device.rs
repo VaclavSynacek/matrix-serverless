@@ -1,0 +1,80 @@
+use super::*;
+
+fn partition(user: &str, device: &str) -> String { format!("inbox#{user}#{device}") }
+
+async fn head_for(app: &App, pk: &str) -> Result<u64> {
+    app.read(pk,"head").await?.map_or(Ok(0), |row| integer(&row,"seq").ok_or_else(unavailable))
+}
+
+pub(super) async fn head(app: &App, session: &Session) -> Result<u64> {
+    head_for(app,&partition(&session.user,&session.device)).await
+}
+
+pub(super) async fn batch(app: &App, session: &Session, since: u64, head: u64) -> Result<(u64,Vec<Value>)> {
+    if since > head { return Err(invalid()); }
+    if since == head { return Ok((since,vec![])); }
+    let pk = partition(&session.user,&session.device);
+    let page = app.db().await.query().table_name(&app.table).consistent_read(true)
+        .key_condition_expression("pk = :pk AND sk BETWEEN :lo AND :hi")
+        .expression_attribute_values(":pk",string(pk))
+        .expression_attribute_values(":lo",string(event_key(since+1)))
+        .expression_attribute_values(":hi",string(event_key(head)))
+        .limit(32).send().await.map_err(|_| unavailable())?;
+    let mut events = Vec::new();
+    let mut last = since;
+    for row in page.items() {
+        last += 1;
+        if text(row,"sk") != Some(event_key(last).as_str()) { return Err(unavailable()); }
+        events.push(serde_json::from_str(text(row,"json").ok_or_else(unavailable)?).map_err(|_| unavailable())?);
+    }
+    if events.is_empty() { return Err(unavailable()); }
+    Ok((last,events))
+}
+
+#[derive(Deserialize)]
+pub(super) struct SendToDevice { messages: HashMap<String,HashMap<String,Value>> }
+
+pub(super) async fn send(State(app): State<Arc<App>>, headers: HeaderMap, Path((kind,txn)): Path<(String,String)>, Json(body): Json<SendToDevice>) -> Result<Json<Value>> {
+    let session = app.auth(&headers).await?;
+    if !matches!(kind.as_str(),"m.room.encrypted" | "m.room_key_request") || txn.is_empty() || txn.len()>128 { return Err(invalid()); }
+    let mut deliveries = Vec::new();
+    for (user_id,devices) in body.messages {
+        let Some(user) = ["alice","bob"].into_iter().find(|user| app.user_id(user) == user_id) else { return Err(invalid()); };
+        for (device,content) in devices {
+            if device.is_empty() || device.len()>64 || !device.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') || !content.is_object() {
+                return Err(invalid());
+            }
+            // This fixture supports explicit recipients with registered keys only.
+            if app.read(&format!("device-keys#{user}"),&device).await?.is_none() { continue; }
+            let event = json!({"sender":app.user_id(&session.user),"type":kind,"content":content});
+            deliveries.push((partition(user,&device),event.to_string()));
+            if deliveries.len() > 8 { return Err(invalid()); }
+        }
+    }
+    let txn_key = format!("{}#device#{}",session.id,digest(&txn));
+    for attempt in 0..6 {
+        if app.read("txn",&txn_key).await?.is_some() { return Ok(Json(json!({}))); }
+        let put = |row| -> Result<TransactWriteItem> {
+            let put = Put::builder().table_name(&app.table).set_item(Some(row)).condition_expression("attribute_not_exists(pk)").build().map_err(|_| unavailable())?;
+            Ok(TransactWriteItem::builder().put(put).build())
+        };
+        let mut actions = vec![put(key("txn",&txn_key))?];
+        for (pk,event) in &deliveries {
+            let head = head_for(&app,pk).await?;
+            let next = head.checked_add(1).ok_or_else(unavailable)?;
+            let update = Update::builder().table_name(&app.table).set_key(Some(key(pk,"head")))
+                .update_expression("SET seq = :next").expression_attribute_values(":next",number(next));
+            let update = if head == 0 { update.condition_expression("attribute_not_exists(pk)") } else {
+                update.condition_expression("seq = :old").expression_attribute_values(":old",number(head))
+            }.build().map_err(|_| unavailable())?;
+            actions.push(TransactWriteItem::builder().update(update).build());
+            let mut row = key(pk,&event_key(next));
+            row.insert("json".into(),string(event));
+            actions.push(put(row)?);
+        }
+        if app.db().await.transact_write_items().set_transact_items(Some(actions)).send().await.is_ok() { return Ok(Json(json!({}))); }
+        tokio::time::sleep(Duration::from_millis(20 * (attempt+1))).await;
+    }
+    if app.read("txn",&txn_key).await?.is_some() { return Ok(Json(json!({}))); }
+    Err(unavailable())
+}

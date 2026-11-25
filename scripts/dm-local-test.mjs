@@ -59,23 +59,23 @@ try {
   await login('alice', 'wrong', 403);
   await request('/sync', { status: 401 });
   const { access_token: alice, device_id: aliceDevice } = await login('alice', passwords.alice);
-  const { access_token: bob } = await login('bob', passwords.bob);
-  const publicKeys = () => {
+  const { access_token: bob, device_id: bobDevice } = await login('bob', passwords.bob);
+  const publicKeys = (user = '@alice:localhost', device = aliceDevice) => {
     const ed = generateKeyPairSync('ed25519');
     const curve = generateKeyPairSync('x25519');
-    const signatureId = `ed25519:${aliceDevice}`;
+    const signatureId = `ed25519:${device}`;
     const raw = key => key.export({type:'spki', format:'der'}).subarray(-32).toString('base64').replace(/=+$/, '');
     const data = {
       algorithms: ['m.olm.v1.curve25519-aes-sha2', 'm.megolm.v1.aes-sha2'],
-      device_id: aliceDevice,
-      keys: { [`curve25519:${aliceDevice}`]: raw(curve.publicKey), [signatureId]: raw(ed.publicKey) },
-      user_id: '@alice:localhost',
+      device_id: device,
+      keys: { [`curve25519:${device}`]: raw(curve.publicKey), [signatureId]: raw(ed.publicKey) },
+      user_id: user,
     };
     const signature = sign(null, Buffer.from(JSON.stringify(data)), ed.privateKey).toString('base64').replace(/=+$/, '');
     const key = raw(generateKeyPairSync('x25519').publicKey);
     const keySignature = sign(null, Buffer.from(JSON.stringify({key})), ed.privateKey).toString('base64').replace(/=+$/, '');
-    return {deviceKeys:{...data, signatures: {'@alice:localhost': {[signatureId]: signature}}},
-      oneTimeKeys:{'signed_curve25519:test':{key, signatures:{'@alice:localhost':{[signatureId]:keySignature}}}}};
+    return {deviceKeys:{...data, signatures: {[user]: {[signatureId]: signature}}},
+      oneTimeKeys:{'signed_curve25519:test':{key, signatures:{[user]:{[signatureId]:keySignature}}}}};
   };
   const {deviceKeys:signed, oneTimeKeys} = publicKeys();
   const upload = (keys, status = 200, token = alice) => request('/keys/upload', {method:'POST', body:{device_keys:keys}, token, status});
@@ -92,6 +92,7 @@ try {
   console.log('PASS: signed one-time key claimed exactly once under concurrency');
   const readKeys = () => request('/keys/query', {method:'POST', body:{device_keys:{'@alice:localhost':[]}}, token:bob});
   assert.deepEqual((await readKeys()).device_keys['@alice:localhost'][aliceDevice], signed);
+  await upload(publicKeys('@bob:localhost',bobDevice).deviceKeys,200,bob);
   const room = '!dm-fixture:localhost';
   const roomPath = `/rooms/${encodeURIComponent(room)}`;
   const noEncryption = await request(`${roomPath}/state/m.room.encryption/`, { token: bob, status: 404 });
@@ -105,7 +106,18 @@ try {
   await send(alice, 'outside', 'rejected', '/rooms/other', 403);
   const results = await Promise.all([send(alice, 'a', 'hello Bob'), send(alice, 'a', 'hello Bob')]);
   assert.equal(results[0].event_id, results[1].event_id);
+  const opaque = {algorithm:'m.olm.v1.curve25519-aes-sha2',ciphertext:{fixture:{type:0,body:'opaque test ciphertext'}}};
+  const deliver = () => request('/sendToDevice/m.room.encrypted/retry', {method:'PUT', token:alice, body:{messages:{'@bob:localhost':{[bobDevice]:opaque}}}});
+  await Promise.all([deliver(),deliver()]);
+  const oldSync = token => request(`/sync?since=${encodeURIComponent(initial.next_batch)}`, {token});
+  const dropped = await oldSync(bob);
+  assert.deepEqual(dropped.to_device.events,[{type:'m.room.encrypted',sender:'@alice:localhost',content:opaque}]);
   await stop(); await start();
+  const replayed = await oldSync(bob);
+  assert.deepEqual(replayed.to_device.events,dropped.to_device.events);
+  assert.deepEqual((await request(`/sync?since=${encodeURIComponent(replayed.next_batch)}`, {token:bob})).to_device.events,[]);
+  assert.deepEqual((await request('/sync', {token:alice})).to_device.events,[]);
+  console.log('PASS: to-device delivery survives a lost sync response and restart, with no duplicate or cross-device leak');
   assert.equal((await uploadOneTime()).one_time_key_counts.signed_curve25519, 0);
   assert.deepEqual((await claim()).one_time_keys, {});
   assert.deepEqual((await readKeys()).device_keys['@alice:localhost'][aliceDevice], signed);
