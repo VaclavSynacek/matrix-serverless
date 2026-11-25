@@ -1,0 +1,14 @@
+{
+  "scope": "Disposable AWS staging proof for OpenTofu-managed accounts and dynamically created private encrypted rooms",
+  "region": "eu-central-1",
+  "server_source_commit": "47b54a2",
+  "client": "unmodified matrix-commander-rs 0.13.0",
+  "verified": [
+    "OpenTofu applied a managed roster for Charlie and Delta without password material. The account-password tool issued their initial credentials after the apply.",
+    "One account created a private room, the other could not join before invitation, and the invitation appeared in /sync before it was accepted.",
+    "Both upstream clients sent and decrypted a message over HTTPS in the newly created room.",
+    "Raw staging sync showed only ciphertext. A plaintext send to the encrypted room failed.",
+    "A follow-up OpenTofu plan reported no changes."
+  ],
+  "not_verified": ["SyTest and Complement conformance", "Room leave, kick and ban", "Default room version 12 and federation", "Production readiness"]
+}

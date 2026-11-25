@@ -4,13 +4,15 @@ import { randomUUID } from 'node:crypto';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { resolve } from 'node:path';
 
-const [origin, profiles, mode] = process.argv.slice(2);
-const encrypted = mode === '--encrypted';
-assert.ok(mode === undefined || encrypted, 'Use --encrypted for the encrypted staging fixture');
+const [origin, profiles, mode, extra] = process.argv.slice(2);
+const createdRoom = mode === '--created-room';
+const encrypted = mode === '--encrypted' || createdRoom;
+assert.ok(!extra && (mode === undefined || encrypted), 'Use --encrypted or --created-room for encrypted staging');
 const url = new URL(origin);
 assert.equal(url.protocol, 'https:');
 assert.ok(url.hostname.endsWith('.cloudfront.net'));
-const room = `!dm-${encrypted ? 'encrypted-' : ''}fixture:${url.hostname}`;
+let room = `!dm-${encrypted ? 'encrypted-' : ''}fixture:${url.hostname}`;
+const users = createdRoom ? ['charlie','delta'] : ['alice','bob'];
 const client = resolve('scripts/client-deps/matrix-commander-rs-0.13.0/matrix-commander-rs');
 const work = await mkdtemp(resolve('artifacts/staging-commander-'));
 const argv = (user, ...rest) => [client, '--credentials', `${work}/${user}.json`, '--store', `${work}/${user}-store`, ...rest];
@@ -46,11 +48,31 @@ function run(user, ...args) {
   try { return execFileSync(binary,rest,{env,encoding:'utf8',timeout:35000,stdio:['ignore','pipe','pipe']}); }
   catch (error) { throw Error(`Upstream client action failed for ${user} (${error.code ?? error.status})`); }
 }
+async function matrix(path,{method='GET',token,body,status=200}={}) {
+  const response = await fetch(`${url.origin}/_matrix/client/v3${path}`,{method,redirect:'error',signal:AbortSignal.timeout(15000),
+    headers:{...(token && {authorization:`Bearer ${token}`}),...(body && {'content-type':'application/json'})}, body:body && JSON.stringify(body)});
+  assert.equal(response.status,status,`${method} ${path.split('?')[0]}`);
+  return response.json();
+}
+async function tokenFor(user) {
+  const {access_token} = await matrix('/login',{method:'POST',body:{type:'m.login.password',identifier:{type:'m.id.user',user},password:await readFile(`${profiles}/${user}/password`,'utf8')}});
+  return access_token;
+}
 try {
-  for (const user of ['alice','bob']) await login(user);
-  if (encrypted) run('bob','--listen','once');
+  if (createdRoom) {
+    const [creator,guest] = await Promise.all(users.map(tokenFor));
+    const id = (await matrix('/createRoom',{method:'POST',token:creator,body:{name:'Disposable staged private room'}})).room_id;
+    await matrix(`/join/${encodeURIComponent(id)}`,{method:'POST',token:guest,status:403,body:{}});
+    await matrix(`/rooms/${encodeURIComponent(id)}/invite`,{method:'POST',token:creator,body:{user_id:`@${users[1]}:${url.hostname}`}});
+    assert.ok((await matrix('/sync',{token:guest})).rooms.invite[id]);
+    await matrix(`/join/${encodeURIComponent(id)}`,{method:'POST',token:guest,body:{}});
+    room = id;
+    console.log('PASS: managed accounts, private-room creation, visible invite and invite-only join');
+  }
+  for (const user of users) await login(user);
+  if (encrypted) run(users[1],'--listen','once');
   const markers = [];
-  for (const [sender, receiver] of [['alice','bob'],['bob','alice']]) {
+  for (const [sender, receiver] of [users,[...users].reverse()]) {
     const marker = `Upstream Matrix client ${sender}: ${randomUUID()}`;
     markers.push(marker);
     run(sender,'--message',marker);
@@ -58,13 +80,7 @@ try {
     assert.ok(run(receiver,'--listen','tail','--tail','15').includes(marker), `${receiver} missed ${sender}'s message`);
   }
   if (encrypted) {
-    const auth = await fetch(`${url.origin}/_matrix/client/v3/login`, {
-      method:'POST', redirect:'error', signal:AbortSignal.timeout(15000),
-      headers:{'content-type':'application/json'},
-      body:JSON.stringify({type:'m.login.password',identifier:{type:'m.id.user',user:'alice'},password:await readFile(`${profiles}/alice/password`,'utf8')}),
-    });
-    assert.equal(auth.status,200);
-    const {access_token: token} = await auth.json();
+    const token = await tokenFor(users[0]);
     const headers = {authorization:`Bearer ${token}`,'content-type':'application/json'};
     const plainly = await fetch(`${url.origin}/_matrix/client/v3/rooms/${encodeURIComponent(room)}/send/m.room.message/${randomUUID()}`, {
       method:'PUT', redirect:'error', signal:AbortSignal.timeout(15000), headers,
