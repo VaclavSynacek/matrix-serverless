@@ -42,7 +42,7 @@ fn digest(s: &str) -> String { B64.encode(Sha256::digest(s.as_bytes())) }
 fn key(pk: &str, sk: &str) -> Item { Item::from([("pk".into(), string(pk)), ("sk".into(), string(sk))]) }
 fn member(user: &str) -> bool { matches!(user, "alice" | "bob") }
 
-struct App { table: String, server: String, encrypted: bool, managed_users: bool, experimental_rooms: bool, client: OnceCell<Client>, passwords: Arc<Semaphore> }
+struct App { table: String, server: String, encrypted: bool, managed_users: bool, experimental_rooms: bool, client: OnceCell<Client>, passwords: Arc<Semaphore>, login_queue: Arc<Semaphore> }
 impl App {
     async fn db(&self) -> &Client {
         self.client.get_or_init(|| async { Client::new(crate::shared_aws_config().await) }).await
@@ -134,15 +134,18 @@ async fn login(State(app): State<Arc<App>>, Json(body): Json<Login>) -> Result<J
         Some(id) if id.kind == "m.id.user" => id.user,
         Some(_) => return Err(forbidden()), None => body.user.ok_or_else(forbidden)?,
     };
-    let user = user.strip_prefix('@').and_then(|s| s.strip_suffix(&format!(":{}",app.server))).unwrap_or(&user).to_owned();
+    let user = user.strip_prefix('@').and_then(|s| s.strip_suffix(&format!(":{}",app.server))).unwrap_or(&user).to_ascii_lowercase();
     if user.is_empty() || user.len() > 64 || !user.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._=-".contains(&b))
         || (!app.managed_users && !member(&user)) { return Err(forbidden()); }
-    let permit = app.passwords.clone().try_acquire_owned().map_err(|_| Error(StatusCode::TOO_MANY_REQUESTS,"M_LIMIT_EXCEEDED","Try again later"))?;
+    let limited = || Error(StatusCode::TOO_MANY_REQUESTS,"M_LIMIT_EXCEEDED","Try again later");
+    let queue = app.login_queue.clone().try_acquire_owned().map_err(|_| limited())?;
     let row = app.credential(&user).await?.ok_or_else(forbidden)?;
+    let permit = tokio::time::timeout(Duration::from_secs(4),app.passwords.clone().acquire_owned()).await
+        .map_err(|_| limited())?.map_err(|_| unavailable())?;
     let hash = text(&row,"password_hash").ok_or_else(unavailable)?.to_owned();
     let password = body.password;
     let valid = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
+        let (_permit,_queue) = (permit,queue);
         PasswordHash::new(&hash).is_ok_and(|hash| Argon2::default().verify_password(password.as_bytes(), &hash).is_ok())
     }).await.map_err(|_| unavailable())?;
     if !valid { return Err(forbidden()); }
@@ -385,7 +388,7 @@ pub(crate) fn router(table: String, server: String) -> Router {
     let encrypted = std::env::var("MATRIX_DM_ENCRYPTED").is_ok_and(|value| value == "true");
     let managed_users = std::env::var("MATRIX_MANAGED_USERS").is_ok_and(|value| value == "true");
     let experimental_rooms = managed_users && std::env::var("MATRIX_EXPERIMENTAL_ROOMS").is_ok_and(|v| v == "true");
-    let state = Arc::new(App {table,server,encrypted,managed_users,experimental_rooms,client:OnceCell::new(),passwords:Arc::new(Semaphore::new(2))});
+    let state = Arc::new(App {table,server,encrypted,managed_users,experimental_rooms,client:OnceCell::new(),passwords:Arc::new(Semaphore::new(2)),login_queue:Arc::new(Semaphore::new(8))});
     let state_route = if experimental_rooms { get(state_default).put(rooms::put_state) } else { get(state_default) };
     let api = device_keys::routes()
         .route("/login", get(|| async { Json(json!({"flows":[{"type":"m.login.password"}]})) }).post(login))
