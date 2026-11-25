@@ -11,6 +11,17 @@ case ${1:-} in
     matrixdotorg/sytest@sha256:4cd9d2d017ef5270ab9a8ad10a28905dafecb1d69a92b87971a03a5f3f777720 \
     run-tests.pl --help
   ;;
+ sytest-versions)
+  repo=$HOME/projects/sytest; pin=415cc4f14a62fc9fbac15dff5655a694c64f425b
+  [[ $(git -C "$repo" rev-parse HEAD) == "$pin" ]]
+  origin=${2:?Provide the disposable CloudFront origin}
+  [[ $origin =~ ^https://[a-z0-9]+\.cloudfront\.net$ ]] || exit 2
+  # This upstream case is read-only; no registration or test-account writes.
+  docker run --rm -v "$repo:/sytest:ro" -w /sytest --entrypoint perl \
+    matrixdotorg/sytest@sha256:4cd9d2d017ef5270ab9a8ad10a28905dafecb1d69a92b87971a03a5f3f777720 \
+    run-tests.pl -I Manual -L "$origin" --server-name "${origin#https://}" \
+    --work-directory /tmp/sytest -O tap tests/10apidoc/04version.pl
+  ;;
  complement)
   repo=$HOME/projects/complement; pin=2858e44b4fcd4a13b8dfe8c15056515cc76db34a
   [[ $(git -C "$repo" rev-parse HEAD) == "$pin" ]]
@@ -19,5 +30,15 @@ case ${1:-} in
     golang@sha256:6e59e17a20f13c102e49d82dffab66d41cffe6c266b225d82794328aea859ab5 \
     go test -c -o /go/complement.test ./tests
   ;;
- *) echo 'Usage: scripts/conformance-run sytest|complement'; exit 2;;
+ complement-login)
+  repo=$HOME/projects/complement; pin=2858e44b4fcd4a13b8dfe8c15056515cc76db34a
+  [[ $(git -C "$repo" rev-parse HEAD) == "$pin" ]]
+  image=${2:?Provide a disposable Complement-compatible homeserver image}
+  docker image inspect "$image" >/dev/null
+  docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v "$repo:/src:ro" \
+    -v "$ROOT/tests/conformance/cache:/go" -e "COMPLEMENT_BASE_IMAGE=$image" -w /src \
+    golang@sha256:6e59e17a20f13c102e49d82dffab66d41cffe6c266b225d82794328aea859ab5 \
+    go test ./tests/csapi -run '^TestLogin$' -count=1 -v
+  ;;
+ *) echo 'Usage: scripts/conformance-run sytest|sytest-versions <origin>|complement|complement-login <local-image>'; exit 2;;
 esac
