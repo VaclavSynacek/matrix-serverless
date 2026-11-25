@@ -60,9 +60,10 @@ fn reserve_slot(app: &App, partition: &str, limit: usize) -> Result<TransactWrit
 
 fn reverse_partition(room: &RoomId) -> String { format!("room-members#{room}") }
 
-fn reverse_membership(user: &str, room: &RoomId, status: &str) -> Item {
+fn reverse_membership(user: &str, room: &RoomId, status: &str, sender: &str) -> Item {
     let mut row = key(&reverse_partition(room),user);
     row.insert("membership".into(),string(status));
+    row.insert("sender".into(),string(sender));
     row
 }
 
@@ -83,7 +84,7 @@ pub(super) async fn create(State(app): State<Arc<App>>, headers: HeaderMap, Json
         || body.invite.len() > INVITE_LIMIT || body.name.as_ref().is_some_and(|s|s.len()>255) || body.topic.as_ref().is_some_and(|s|s.len()>1024) { return Err(invalid()); }
     let room = RoomId::parse(format!("!{}:{}",random()?,app.server)).map_err(|_| unavailable())?;
     let mut actions = vec![roster_check(&app,&session.user).await?, reserve_slot(&app,&user_partition(&session.user),ROOM_LIMIT)?, insert(&app,membership(&session.user,&room,"join"))?,
-        insert(&app,reverse_membership(&session.user,&room,"join"))?];
+        insert(&app,reverse_membership(&session.user,&room,"join",&session.user))?];
     let mut invitees = std::collections::BTreeSet::new();
     for id in &body.invite {
         let id = UserId::parse(id.as_str()).map_err(|_|invalid())?;
@@ -92,7 +93,7 @@ pub(super) async fn create(State(app): State<Arc<App>>, headers: HeaderMap, Json
         actions.push(roster_check(&app,&user).await?);
         actions.push(reserve_slot(&app,&user_partition(&user),ROOM_LIMIT)?);
         actions.push(insert(&app,membership(&user,&room,"invite"))?);
-        actions.push(insert(&app,reverse_membership(&user,&room,"invite"))?);
+        actions.push(insert(&app,reverse_membership(&user,&room,"invite",&session.user))?);
     }
     let mut count = key(&reverse_partition(&room),"#count");
     count.insert("room_count".into(),number((1+invitees.len()) as u64));
@@ -118,12 +119,22 @@ pub(super) async fn invite(State(app): State<Arc<App>>, headers: HeaderMap, Path
     let id = UserId::parse(body.user_id).map_err(|_| invalid())?;
     let user = local_user(&app,&id)?;
     let check = roster_check(&app,user).await?;
-    if app.read(&user_partition(user),room.as_str()).await?.is_some() { return Ok(Json(json!({}))); }
+    if let Some(row) = app.read(&user_partition(user),room.as_str()).await? {
+        match text(&row,"membership") {
+            Some("join" | "invite") => return Ok(Json(json!({}))),
+            Some("leave") => {
+                transition(&app,&session,&room,user,"leave","invite",None,true).await?;
+                return Ok(Json(json!({})));
+            },
+            _ => return Err(forbidden()),
+        }
+    }
     let result = app.db().await.transact_write_items().transact_items(check)
         .transact_items(roster_check(&app,&session.user).await?)
+        .transact_items(membership_check(&app,&room,&session.user)?)
         .transact_items(reserve_slot(&app,&user_partition(user),ROOM_LIMIT)?)
         .transact_items(reserve_slot(&app,&reverse_partition(&room),1+INVITE_LIMIT)?)
-        .transact_items(insert(&app,reverse_membership(user,&room,"invite"))?)
+        .transact_items(insert(&app,reverse_membership(user,&room,"invite",&session.user))?)
         .transact_items(insert(&app,membership(user,&room,"invite"))?).send().await;
     if result.is_err() && app.read(&user_partition(user),room.as_str()).await?.is_none() { return Err(unavailable()); }
     Ok(Json(json!({})))
@@ -135,18 +146,86 @@ pub(super) async fn join(State(app): State<Arc<App>>, headers: HeaderMap, Path(i
     let pk = user_partition(&session.user);
     let row = app.read(&pk,room.as_str()).await?.ok_or_else(forbidden)?;
     if text(&row,"membership") == Some("join") { return Ok(Json(json!({"room_id":room}))); }
+    if text(&row,"membership") != Some("invite") { return Err(forbidden()); }
+    transition(&app,&session,&room,&session.user,"invite","join",None,false).await?;
+    Ok(Json(json!({"room_id":room})))
+}
+
+pub(super) fn membership_check(app: &App, room: &RoomId, user: &str) -> Result<TransactWriteItem> {
+    let check = ConditionCheck::builder().table_name(&app.table).set_key(Some(key(&user_partition(user),room.as_str())))
+        .condition_expression("membership = :joined").expression_attribute_values(":joined",string("join"))
+        .build().map_err(|_|unavailable())?;
+    Ok(TransactWriteItem::builder().condition_check(check).build())
+}
+
+async fn transition(app: &App, actor: &Session, room: &RoomId, user: &str, old: &str, next: &str, reason: Option<&str>, require_owner: bool) -> Result<()> {
+    let pk = user_partition(user);
+    let change_id = format!("${}",random()?);
+    let timestamp = now_ms();
     let update = |pk: &str, sk: &str| Update::builder().table_name(&app.table).set_key(Some(key(pk,sk)))
-        .condition_expression("membership = :invite").update_expression("SET membership = :join")
-        .expression_attribute_values(":invite",string("invite")).expression_attribute_values(":join",string("join"))
-        .build().map_err(|_| unavailable());
+        .condition_expression("membership = :old")
+        .update_expression("SET membership = :next, event_id = :id, event_ts = :ts, sender = :sender, reason = :reason")
+        .expression_attribute_values(":old",string(old)).expression_attribute_values(":next",string(next))
+        .expression_attribute_values(":id",string(&change_id)).expression_attribute_values(":ts",number(timestamp))
+        .expression_attribute_values(":sender",string(&actor.user)).expression_attribute_values(":reason",string(reason.unwrap_or_default()))
+        .build().map_err(|_|unavailable());
     let directory = Update::builder().table_name(&app.table).set_key(Some(key("device-directory","head")))
         .update_expression("ADD seq :one").expression_attribute_values(":one",number(1)).build().map_err(|_|unavailable())?;
-    let result = app.db().await.transact_write_items().transact_items(roster_check(&app,&session.user).await?)
-        .transact_items(TransactWriteItem::builder().update(directory).build())
-        .transact_items(TransactWriteItem::builder().update(update(&pk,room.as_str())?).build())
-        .transact_items(TransactWriteItem::builder().update(update(&reverse_partition(&room),&session.user)?).build()).send().await;
-    if result.is_err() && !app.read(&pk,room.as_str()).await?.is_some_and(|row| text(&row,"membership") == Some("join")) { return Err(unavailable()); }
-    Ok(Json(json!({"room_id":room})))
+    let mut actions = vec![roster_check(app,&actor.user).await?,TransactWriteItem::builder().update(directory).build(),
+        TransactWriteItem::builder().update(update(&pk,room.as_str())?).build(),
+        TransactWriteItem::builder().update(update(&reverse_partition(room),user)?).build()];
+    if require_owner {
+        if actor.user == user || read_room(app,room).await?.creator != actor.user { return Err(forbidden()); }
+        actions.push(membership_check(app,room,&actor.user)?);
+    }
+    let result = app.db().await.transact_write_items().set_transact_items(Some(actions)).send().await;
+    if result.is_err() && !app.read(&pk,room.as_str()).await?.is_some_and(|row| text(&row,"membership") == Some(next)) { return Err(forbidden()); }
+    Ok(())
+}
+
+pub(super) async fn leave(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): Path<String>) -> Result<Json<Value>> {
+    let session = app.auth(&headers).await?;
+    let room = RoomId::parse(id).map_err(|_|invalid())?;
+    let row = app.read(&user_partition(&session.user),room.as_str()).await?.ok_or_else(forbidden)?;
+    match text(&row,"membership") {
+        Some(old @ ("join" | "invite")) => transition(&app,&session,&room,&session.user,old,"leave",None,false).await?,
+        Some("leave") => (),
+        _ => return Err(forbidden()),
+    }
+    Ok(Json(json!({})))
+}
+
+#[derive(Deserialize)]
+pub(super) struct Moderate { user_id: String, reason: Option<String> }
+
+async fn moderate(app: &App, headers: &HeaderMap, id: String, body: Moderate, action: &str) -> Result<Json<Value>> {
+    let actor = app.auth(headers).await?;
+    let room = RoomId::parse(id).map_err(|_|invalid())?;
+    if !app.read(&user_partition(&actor.user),room.as_str()).await?.is_some_and(|row|text(&row,"membership")==Some("join"))
+        || read_room(app,&room).await?.creator != actor.user { return Err(forbidden()); }
+    let id = UserId::parse(body.user_id).map_err(|_|invalid())?;
+    let user = local_user(app,&id)?;
+    if user == actor.user || body.reason.as_ref().is_some_and(|reason|reason.len()>512) { return Err(invalid()); }
+    let row = app.read(&user_partition(user),room.as_str()).await?.ok_or_else(forbidden)?;
+    let old = text(&row,"membership").ok_or_else(unavailable)?;
+    let next = match (action,old) {
+        ("kick","join" | "invite") | ("unban","ban") => "leave",
+        ("ban","join" | "invite" | "leave") => "ban",
+        ("ban","ban") => return Ok(Json(json!({}))),
+        _ => return Err(forbidden()),
+    };
+    transition(app,&actor,&room,user,old,next,body.reason.as_deref(),true).await?;
+    Ok(Json(json!({})))
+}
+
+pub(super) async fn kick(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): Path<String>, Json(body): Json<Moderate>) -> Result<Json<Value>> {
+    moderate(&app,&headers,id,body,"kick").await
+}
+pub(super) async fn ban(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): Path<String>, Json(body): Json<Moderate>) -> Result<Json<Value>> {
+    moderate(&app,&headers,id,body,"ban").await
+}
+pub(super) async fn unban(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): Path<String>, Json(body): Json<Moderate>) -> Result<Json<Value>> {
+    moderate(&app,&headers,id,body,"unban").await
 }
 
 pub(super) async fn list(app: &App, user: &str) -> Result<Vec<(OwnedRoomId,String)>> {
@@ -202,31 +281,40 @@ pub(super) fn key_features(app: &App, user: &str) -> Result<()> {
     if member(user) || app.experimental_rooms { Ok(()) } else { Err(forbidden()) }
 }
 
-async fn joined_users(app: &App, room: &RoomId) -> Result<Vec<String>> {
+async fn membership_rows(app: &App, room: &RoomId) -> Result<Vec<Item>> {
     let page = app.db().await.query().table_name(&app.table).consistent_read(true).limit((INVITE_LIMIT+3) as i32)
         .key_condition_expression("pk = :pk").expression_attribute_values(":pk",string(reverse_partition(room)))
         .send().await.map_err(|_|unavailable())?;
     if page.last_evaluated_key().is_some() { return Err(unavailable()); }
-    page.items().iter().filter(|row| text(row,"membership") == Some("join"))
-        .map(|row| text(row,"sk").map(str::to_owned).ok_or_else(unavailable)).collect()
+    Ok(page.items.unwrap_or_default().into_iter().filter(|row|text(row,"membership").is_some()).collect())
 }
 
-fn member_event(app: &App, room: &RoomId, user: &str, origin: u64) -> Value {
-    let sender = app.user_id(user);
-    json!({"type":"m.room.member","state_key":sender,"sender":sender,"content":{"membership":"join"},
-        "event_id":format!("${}",digest(&format!("{room}:m.room.member:{sender}"))),"origin_server_ts":origin})
+async fn joined_users(app: &App, room: &RoomId) -> Result<Vec<String>> {
+    membership_rows(app,room).await?.iter().filter(|row|text(row,"membership")==Some("join"))
+        .map(|row|text(row,"sk").map(str::to_owned).ok_or_else(unavailable)).collect()
+}
+
+fn member_event(app: &App, room: &RoomId, user: &str, origin: u64, row: &Item) -> Result<Value> {
+    let mxid = app.user_id(user);
+    let status = text(row,"membership").ok_or_else(unavailable)?;
+    let sender = app.user_id(text(row,"sender").unwrap_or(user));
+    let mut content = json!({"membership":status});
+    if let Some(reason) = text(row,"reason").filter(|value|!value.is_empty()) { content["reason"] = json!(reason); }
+    let fallback = format!("${}",digest(&format!("{room}:m.room.member:{mxid}:{status}")));
+    Ok(json!({"type":"m.room.member","state_key":mxid,"sender":sender,"content":content,
+        "event_id":text(row,"event_id").unwrap_or(&fallback),"origin_server_ts":integer(row,"event_ts").unwrap_or(origin)}))
 }
 
 pub(super) async fn members(app: &App, session: &Session, room: &str) -> Result<Vec<Value>> {
     authorized_partition(app,session,room).await?;
     let id = RoomId::parse(room).map_err(|_|invalid())?;
     let origin = read_room(app,&id).await?.created_at;
-    Ok(joined_users(app,&id).await?.iter().map(|user| member_event(app,&id,user,origin)).collect())
+    membership_rows(app,&id).await?.iter().map(|row| member_event(app,&id,text(row,"sk").ok_or_else(unavailable)?,origin,row)).collect()
 }
 
 pub(super) async fn state(app: &App, session: &Session, room: &str) -> Result<Vec<Value>> {
     authorized_partition(app,session,room).await?;
-    let (joined,_,_) = sync_snapshot(app,session,&Positions::new(),true).await?;
+    let (joined,_,_,_) = sync_snapshot(app,session,&Positions::new(),true).await?;
     joined.get(room).and_then(|entry| entry["state"]["events"].as_array()).cloned().ok_or_else(not_found)
 }
 
@@ -244,11 +332,12 @@ pub(super) fn decode(session: &Session, value: Option<&str>) -> Result<Positions
     Ok(positions)
 }
 
-pub(super) async fn sync_snapshot(app: &App, session: &Session, prior: &Positions, full: bool) -> Result<(serde_json::Map<String,Value>, serde_json::Map<String,Value>,Positions)> {
+pub(super) async fn sync_snapshot(app: &App, session: &Session, prior: &Positions, full: bool) -> Result<(serde_json::Map<String,Value>, serde_json::Map<String,Value>,serde_json::Map<String,Value>,Positions)> {
     let user = session.user.as_str();
     let mut positions = Positions::new();
     let mut joined = serde_json::Map::new();
     let mut invited = serde_json::Map::new();
+    let mut left = serde_json::Map::new();
     for (room,status) in list(app,user).await? {
         let cursor = if status == "join" {
             let partition = room_partition(&room);
@@ -261,12 +350,21 @@ pub(super) async fn sync_snapshot(app: &App, session: &Session, prior: &Position
             Some((partition,head,since,after))
         } else { None };
         let state = read_room(app,&room).await?;
+        if matches!(status.as_str(),"leave" | "ban") {
+            let row = app.read(&user_partition(user),room.as_str()).await?.ok_or_else(unavailable)?;
+            let event = member_event(app,&room,user,state.created_at,&row)?;
+            if matches!(event["content"]["membership"].as_str(),Some("leave" | "ban")) {
+                left.insert(room.to_string(),json!({"state":{"events":[]},"timeline":{"events":[event],"limited":false}}));
+            }
+            continue;
+        }
         let creator = app.user_id(&state.creator);
         let mxid = app.user_id(user);
         let event = |kind: &str, state_key: &str, content: Value| json!({"type":kind,"state_key":state_key,"sender":creator,"content":content});
         let mut events = vec![
             event("m.room.create","",json!({"creator":creator,"room_version":"6","m.federate":false})),
             event("m.room.join_rules","",json!({"join_rule":"invite"})),
+            event("m.room.power_levels","",json!({"users":{(creator.clone()):100},"users_default":0,"invite":50,"kick":50,"ban":50})),
             event("m.room.encryption","",json!({"algorithm":"m.megolm.v1.aes-sha2"})),
             event("m.room.member",&creator,json!({"membership":"join"})),
         ];
@@ -282,11 +380,16 @@ pub(super) async fn sync_snapshot(app: &App, session: &Session, prior: &Position
                 item["event_id"] = json!(format!("${}",digest(&signature)));
                 item["origin_server_ts"] = json!(state.created_at);
             }
-            events.extend(joined_users(app,&room).await?.iter().map(|user| member_event(app,&room,user,state.created_at)));
+            for row in &membership_rows(app,&room).await? {
+                events.push(member_event(app,&room,text(row,"sk").ok_or_else(unavailable)?,state.created_at,row)?);
+            }
             let timeline = app.events(&partition,after,head,session).await?;
+            let still_joined = app.read(&user_partition(user),room.as_str()).await?
+                .is_some_and(|row|text(&row,"membership")==Some("join"));
+            if !still_joined { positions.remove(room.as_str()); continue; }
             let prev_batch = session.cursor(&format!("back:{room}"),after);
             joined.insert(room.to_string(),json!({"state":{"events":events},"timeline":{"events":timeline,"limited":after>since,"prev_batch":prev_batch}}));
         }
     }
-    Ok((joined,invited,positions))
+    Ok((joined,invited,left,positions))
 }

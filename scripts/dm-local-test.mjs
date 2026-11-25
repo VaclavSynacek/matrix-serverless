@@ -176,7 +176,7 @@ try {
     const reset = issue('reset');
     await request('/account/whoami',{token:enrolled,status:401});
     await login('charlie',reissued,403);
-    const current = (await login('charlie',reset)).access_token;
+    const {access_token:current,device_id:charlieDevice} = await login('charlie',reset);
     if (experimentalRooms) {
       const create = (body,status=200) => request('/createRoom',{method:'POST',token:alice,body,status});
       await create({visibility:'public'},400);
@@ -223,6 +223,26 @@ try {
       }
       assert.equal((await request(`${path}/messages?dir=b`,{token:bob})).chunk.length,10);
       console.log('PASS: private rooms, gated membership, ciphertext-only sends, duplicate retry, incremental sync and durable back-pagination');
+      await upload(publicKeys('@charlie:localhost',charlieDevice).deviceKeys,200,current);
+      const lookupCharlie = () => request('/keys/query',{method:'POST',token:bob,body:{device_keys:{'@charlie:localhost':[]}}});
+      assert.ok((await lookupCharlie()).device_keys['@charlie:localhost'][charlieDevice]);
+      const action = (token,verb,user,status=200) => request(`${path}/${verb}`,{method:'POST',token,status,body:user ? {user_id:user,reason:'Test moderation'}:{}});
+      await action(bob,'kick','@charlie:localhost',403);
+      await action(alice,'kick','@charlie:localhost');
+      assert.equal((await request('/sync',{token:current})).rooms.leave[newRoom].timeline.events[0].content.membership,'leave');
+      assert.deepEqual((await lookupCharlie()).device_keys,{});
+      await encryptedSend(current,'after-kick','not allowed',403);
+      await request(`${path}/messages?dir=b`,{token:current,status:403});
+      await action(alice,'ban','@charlie:localhost');
+      await join(current,403);
+      await invite(alice,'@charlie:localhost',403);
+      await action(alice,'unban','@charlie:localhost');
+      await invite(alice,'@charlie:localhost');
+      await join(current);
+      await action(current,'leave');
+      await action(current,'leave');
+      assert.equal((await request('/sync',{token:current})).rooms.join[newRoom],undefined);
+      console.log('PASS: kick, ban, unban, re-invite and leave; removed members lose send, history and peer-key access');
     }
     const other = (await login('charlie',reset)).access_token;
     const newPassword = randomBytes(24).toString('base64url');

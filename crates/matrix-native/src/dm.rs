@@ -203,11 +203,16 @@ async fn send(State(app): State<Arc<App>>, headers: HeaderMap, Path((room, kind,
         txn_row.insert("event_id".into(), string(&event_id));
         let put = |row| Put::builder().table_name(&app.table).set_item(Some(row))
             .condition_expression("attribute_not_exists(pk)").build().map_err(|_| unavailable());
-        let result = app.db().await.transact_write_items()
+        let mut request = app.db().await.transact_write_items()
             .transact_items(TransactWriteItem::builder().update(update.build().map_err(|_| unavailable())?).build())
             .transact_items(TransactWriteItem::builder().put(put(event)?).build())
-            .transact_items(TransactWriteItem::builder().put(put(txn_row)?).build())
-            .send().await;
+            .transact_items(TransactWriteItem::builder().put(put(txn_row)?).build());
+        if experimental {
+            let id = ruma_common::RoomId::parse(room.as_str()).map_err(|_|invalid())?;
+            request = request.transact_items(rooms::membership_check(&app,&id,&session.user)?);
+        }
+        let result = request.send().await;
+        if experimental && result.is_err() { rooms::authorized_partition(&app,&session,&room).await?; }
         if result.is_ok() { return Ok(Json(json!({"event_id":event_id}))); }
         tokio::time::sleep(Duration::from_millis(20 * (attempt + 1))).await;
     }
@@ -253,11 +258,14 @@ async fn members(State(app): State<Arc<App>>, headers: HeaderMap, Path(room): Pa
     let session = app.auth(&headers).await?;
     let (_,experimental) = rooms::authorized_partition(&app,&session,&room).await?;
     let mut chunk = Vec::new();
-    if query.membership.as_deref().is_none_or(|value| value == "join") && query.not_membership.as_deref() != Some("join") {
+    {
         let events = if experimental { rooms::members(&app,&session,&room).await? } else {
             room_state(&app).into_iter().filter(|event| event["type"] == "m.room.member").collect()
         };
         for mut event in events {
+            let status = event["content"]["membership"].as_str();
+            if query.membership.as_deref().is_some_and(|required|status!=Some(required))
+                || query.not_membership.as_deref().is_some_and(|excluded|status==Some(excluded)) { continue; }
             event["room_id"] = json!(&room);
             chunk.push(event);
         }
@@ -295,10 +303,10 @@ async fn sync(State(app): State<Arc<App>>, headers: HeaderMap, Query(query): Que
             prior = rooms::decode(&session,extension)?;
             tokio::time::sleep(Duration::from_millis(query.timeout.unwrap_or(0).min(5000))).await;
         }
-        let (join,invite,positions) = rooms::sync_snapshot(&app,&session,&prior,query.since.is_none() || query.full_state.unwrap_or(false)).await?;
+        let (join,invite,left,positions) = rooms::sync_snapshot(&app,&session,&prior,query.since.is_none() || query.full_state.unwrap_or(false)).await?;
         app.auth(&headers).await?;
         let next = format!("{}~{}",session.cursor("unjoined",0),rooms::encode(&session,&positions)?);
-        return Ok(Json(json!({"next_batch":next,"rooms":{"join":join,"invite":invite}})));
+        return Ok(Json(json!({"next_batch":next,"rooms":{"join":join,"invite":invite,"leave":left}})));
     }
     let initial = query.since.is_none();
     let full = initial || query.full_state.unwrap_or(false);
@@ -337,7 +345,7 @@ async fn sync(State(app): State<Arc<App>>, headers: HeaderMap, Query(query): Que
     } else { json!({}) };
     let (inbox_end,events) = to_device::batch(&app,&session,inbox_since,inbox_head).await?;
     let count = device_keys::count(&app,&session).await?;
-    let (mut joined,invited,positions) = rooms::sync_snapshot(&app,&session,&prior,full || directory_head > directory_since).await?;
+    let (mut joined,invited,left,positions) = rooms::sync_snapshot(&app,&session,&prior,full || directory_head > directory_since).await?;
     joined.extend(fixture.as_object().ok_or_else(unavailable)?.clone());
     app.auth(&headers).await?;
     // Store all inbox entries in the disposable fixture. Only a client that
@@ -348,7 +356,7 @@ async fn sync(State(app): State<Arc<App>>, headers: HeaderMap, Query(query): Que
     let changed = if directory_head > directory_since || positions.keys().any(|room| !prior.contains_key(room)) {
         rooms::key_peers(&app,&session.user).await?.iter().map(|user| app.user_id(user)).collect::<Vec<_>>()
     } else { vec![] };
-    Ok(Json(json!({"next_batch":cursor,"rooms":{"join":joined,"invite":invited},"to_device":{"events":events},"device_lists":{"changed":changed,"left":[]},"device_one_time_keys_count":{"signed_curve25519":count}})))
+    Ok(Json(json!({"next_batch":cursor,"rooms":{"join":joined,"invite":invited,"leave":left},"to_device":{"events":events},"device_lists":{"changed":changed,"left":[]},"device_one_time_keys_count":{"signed_curve25519":count}})))
 }
 
 #[derive(Deserialize)]
@@ -369,6 +377,7 @@ async fn messages(State(app): State<Arc<App>>, headers: HeaderMap, Path(room): P
     let mut response = json!({"start":session.cursor(&scope,upper),"chunk":events});
     if lower > 0 { response["end"] = json!(session.cursor(&scope,lower)); }
     app.auth(&headers).await?;
+    if experimental { rooms::authorized_partition(&app,&session,&room).await?; }
     Ok(Json(response))
 }
 
@@ -400,6 +409,10 @@ pub(crate) fn router(table: String, server: String) -> Router {
         api.route("/createRoom",post(rooms::create))
             .route("/rooms/{room}/invite",post(rooms::invite))
             .route("/rooms/{room}/join",post(rooms::join))
+            .route("/rooms/{room}/leave",post(rooms::leave))
+            .route("/rooms/{room}/kick",post(rooms::kick))
+            .route("/rooms/{room}/ban",post(rooms::ban))
+            .route("/rooms/{room}/unban",post(rooms::unban))
             .route("/join/{room}",post(rooms::join))
     } else { api };
     let router = Router::new()
