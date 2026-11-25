@@ -7,7 +7,7 @@ import { resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 
 const localAws = { ...process.env, AWS_ACCESS_KEY_ID: 'local', AWS_SECRET_ACCESS_KEY: 'local', AWS_SESSION_TOKEN: '', AWS_REGION: 'us-east-1', AWS_DEFAULT_REGION: 'us-east-1', AWS_EC2_METADATA_DISABLED: 'true', AWS_ENDPOINT_URL: 'http://127.0.0.1:38080' };
-const table = 'matrix-test';
+let table = 'matrix-test';
 const serverName = 'localhost';
 const base = 'http://127.0.0.1:31988';
 const api = '/_matrix/client/v3';
@@ -16,7 +16,8 @@ const container = `matrix-dm-test-${process.pid}`;
 let server;
 let profiles;
 const interactive = process.argv.includes('--interactive');
-const commander = process.argv.includes('--commander');
+const encryptedCommander = process.argv.includes('--encrypted-commander');
+const commander = encryptedCommander || process.argv.includes('--commander');
 let encrypted = false;
 if (interactive && commander) throw Error('Choose --interactive or --commander, not both');
 async function start() {
@@ -48,12 +49,15 @@ try {
   for (let i = 0; ; i++) {
     try { aws('list-tables'); break; } catch (e) { if (i === 20) throw e; await sleep(300); }
   }
-  aws('create-table', '--table-name', table, '--attribute-definitions', 'AttributeName=pk,AttributeType=S', 'AttributeName=sk,AttributeType=S', '--key-schema', 'AttributeName=pk,KeyType=HASH', 'AttributeName=sk,KeyType=RANGE', '--billing-mode', 'PAY_PER_REQUEST');
+  const createTable = () => aws('create-table', '--table-name', table, '--attribute-definitions', 'AttributeName=pk,AttributeType=S', 'AttributeName=sk,AttributeType=S', '--key-schema', 'AttributeName=pk,KeyType=HASH', 'AttributeName=sk,KeyType=RANGE', '--billing-mode', 'PAY_PER_REQUEST');
+  const seed = (user, hash) => aws('put-item', '--table-name', table, '--item', JSON.stringify({ pk: { S: 'account' }, sk: { S: user }, password_hash: { S: hash } }), '--condition-expression', 'attribute_not_exists(pk)');
+  createTable();
   const passwords = {};
+  const hashes = {};
   for (const user of ['alice', 'bob']) {
     const password = passwords[user] = randomBytes(24).toString('base64url');
-    const hash = execFileSync('target/debug/examples/dm_password_hash', { input: password, encoding: 'utf8' }).trim();
-    aws('put-item', '--table-name', table, '--item', JSON.stringify({ pk: { S: 'account' }, sk: { S: user }, password_hash: { S: hash } }), '--condition-expression', 'attribute_not_exists(pk)');
+    hashes[user] = execFileSync('target/debug/examples/dm_password_hash', { input: password, encoding: 'utf8' }).trim();
+    seed(user,hashes[user]);
   }
   await start();
   const login = (user, password, status = 200) => request('/login', { method: 'POST', body: { type: 'm.login.password', identifier: { type: 'm.id.user', user }, password }, status });
@@ -134,13 +138,23 @@ try {
   assert.ok(history.chunk.every(event => event.room_id === room));
   console.log('PASS: password login, private membership, concurrent send retry, durable sync across restart, two-way messages and history');
   if (commander) {
+    let targetRoom = room;
+    if (encryptedCommander) {
+      await stop();
+      encrypted = true;
+      table = 'matrix-encrypted-test';
+      createTable();
+      for (const user of ['alice','bob']) seed(user,hashes[user]);
+      await start();
+      targetRoom = '!dm-encrypted-fixture:localhost';
+    }
     mkdirSync('artifacts', { recursive: true });
     profiles = mkdtempSync(resolve('artifacts/dm-commander-'));
     const executable = 'scripts/client-deps/matrix-commander-rs-0.13.0/matrix-commander-rs';
     const run = (user, ...args) => {
       try {
         return execFileSync(executable, ['--credentials', `${profiles}/${user}.json`, '--store', `${profiles}/${user}-store`, ...args], {
-          encoding: 'utf8', timeout: 20000, stdio: ['ignore', 'pipe', 'pipe'],
+          encoding: 'utf8', timeout: 35000, stdio: ['ignore', 'pipe', 'pipe'],
         });
       } catch (err) {
         // Don't print execFile's error: it includes the command line and password.
@@ -151,12 +165,23 @@ try {
     for (const user of ['alice', 'bob']) {
       // Ephemeral local passwords only: the client accepts passwords as arguments.
       run(user, '--login', 'password', '--homeserver', base, '--user-login', `@${user}:${serverName}`,
-        '--password', passwords[user], '--room-default', room);
+        `--password=${passwords[user]}`, '--room-default', targetRoom);
     }
-    run('alice', '--message', 'hello from matrix-commander-rs');
-    const received = run('bob', '--listen', 'tail', '--tail', '10');
-    assert.match(received, /hello from matrix-commander-rs/);
-    console.log('PASS: unmodified matrix-commander-rs logged in, sent, and read a message');
+    if (encryptedCommander) run('bob', '--listen', 'once'); // Drive key replenishment before Alice claims a key.
+    for (const [sender, receiver] of encryptedCommander ? [['alice','bob'],['bob','alice']] : [['alice','bob']]) {
+      const plaintext = `hello from matrix-commander-rs ${sender}`;
+      run(sender, '--message', plaintext);
+      if (encryptedCommander) run(receiver, '--listen', 'once'); // Ingest the to-device key before reading history.
+      assert.ok(run(receiver, '--listen', 'tail', '--tail', '10').includes(plaintext), `${receiver} could not read ${sender}'s message`);
+    }
+    if (encryptedCommander) {
+      const freshBob = await login('bob',passwords.bob);
+      const timeline = (await request('/sync',{token:freshBob.access_token})).rooms.join[targetRoom].timeline.events;
+      assert.equal(timeline.length, 2);
+      assert.ok(timeline.every(event => event.type === 'm.room.encrypted'));
+      assert.ok(!JSON.stringify(timeline).includes('hello from matrix-commander-rs'));
+    }
+    console.log(`PASS: unmodified matrix-commander-rs logged in, sent, and read a message${encryptedCommander ? ' with encryption' : ''}`);
   }
   if (process.argv.includes('--encrypted-room')) {
     await stop();
