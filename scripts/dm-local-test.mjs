@@ -157,6 +157,10 @@ try {
     const initialPassword = issue('issue');
     const charlie = (await login('charlie',initialPassword)).access_token;
     assert.deepEqual((await request('/sync',{token:charlie})).rooms.join,{});
+    assert.deepEqual((await request('/joined_rooms',{token:charlie})).joined_rooms,[]);
+    assert.deepEqual((await request('/joined_rooms',{token:alice})).joined_rooms,[room]);
+    assert.deepEqual(await request('/profile/%40charlie%3Alocalhost',{token:alice}),{displayname:'Charlie'});
+    await request('/profile/%40charlie%3Aother.example',{token:alice,status:404});
     await request(`${roomPath}/messages?dir=b`,{token:charlie,status:403});
     await send(charlie,'blocked','not a member',roomPath,403);
     aws('delete-item','--table-name',table,'--key',JSON.stringify({pk:{S:'roster'},sk:{S:'charlie'}}));
@@ -185,7 +189,16 @@ try {
     await request('/account/whoami',{token:other,status:401});
     await request('/account/whoami',{token:current});
     await login('charlie',reset,403);
+    const disposable = (await login('charlie',newPassword)).access_token;
+    await request('/logout',{token:disposable,method:'POST'});
+    await request('/account/whoami',{token:disposable,status:401});
+    await request('/account/whoami',{token:current});
+    const remaining = (await login('charlie',newPassword)).access_token;
+    await request('/logout/all',{token:current,method:'POST'});
+    await request('/account/whoami',{token:remaining,status:401});
+    await request('/account/whoami',{token:current,status:401});
     await login('charlie',newPassword);
+    console.log('PASS: managed profile, joined-room discovery and single/all session logout');
     console.log('PASS: client password change, session-bound UIA and other-session revocation');
     console.log('PASS: roster login, private room isolation, account removal, reactivation and reset invalidation');
   }

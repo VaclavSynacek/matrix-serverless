@@ -2,6 +2,7 @@
 mod device_keys;
 mod to_device;
 mod password;
+mod accounts;
 
 use argon2::{Argon2, PasswordHash, PasswordVerifier};
 use aws_sdk_dynamodb::{Client, types::{AttributeValue as Av, Put, TransactWriteItem, Update}};
@@ -354,6 +355,11 @@ pub(crate) fn router(table: String, server: String) -> Router {
         .route("/login", get(|| async { Json(json!({"flows":[{"type":"m.login.password"}]})) }).post(login))
         .route("/account/whoami", get(whoami))
         .route("/account/password", axum::routing::post(password::change))
+        .route("/logout", axum::routing::post(accounts::logout))
+        .route("/logout/all", axum::routing::post(accounts::logout_all))
+        .route("/profile/{user}", get(accounts::profile))
+        .route("/profile/{user}/displayname", get(accounts::display_name))
+        .route("/joined_rooms", get(accounts::joined_rooms))
         .route("/sync", get(sync))
         .route("/sendToDevice/{kind}/{txn}", put(to_device::send))
         .route("/rooms/{room}/send/{kind}/{txn}", put(send))

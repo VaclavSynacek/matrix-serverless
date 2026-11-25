@@ -1,0 +1,55 @@
+use super::*;
+use ruma_common::{RoomId, UserId};
+
+async fn public_profile(app: &App, headers: &HeaderMap, user_id: &str) -> Result<Value> {
+    app.auth(headers).await?;
+    let id = UserId::parse(user_id).map_err(|_| invalid())?;
+    let missing = || Error(StatusCode::NOT_FOUND,"M_NOT_FOUND","No such user");
+    if id.server_name().as_str() != app.server { return Err(missing()); }
+    let user = id.localpart();
+    let display_name = if app.managed_users {
+        let row = app.read("roster",user).await?.ok_or_else(missing)?;
+        text(&row,"display_name").ok_or_else(unavailable)?.to_owned()
+    } else {
+        match user { "alice" => "Alice", "bob" => "Bob", _ => return Err(missing()) }.to_owned()
+    };
+    Ok(json!({"displayname":display_name}))
+}
+
+pub(super) async fn profile(State(app): State<Arc<App>>, headers: HeaderMap, Path(user): Path<String>) -> Result<Json<Value>> {
+    Ok(Json(public_profile(&app,&headers,&user).await?))
+}
+
+pub(super) async fn display_name(State(app): State<Arc<App>>, headers: HeaderMap, Path(user): Path<String>) -> Result<Json<Value>> {
+    profile(State(app),headers,Path(user)).await
+}
+
+pub(super) async fn joined_rooms(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Json<Value>> {
+    let session = app.auth(&headers).await?;
+    let rooms = if member(&session.user) {
+        vec![RoomId::parse(app.room_id()).map_err(|_| unavailable())?]
+    } else { vec![] };
+    Ok(Json(json!({"joined_rooms":rooms})))
+}
+
+pub(super) async fn logout(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Json<Value>> {
+    let session = app.auth(&headers).await?;
+    app.db().await.delete_item().table_name(&app.table).set_key(Some(key("session",&session.id)))
+        .send().await.map_err(|_| unavailable())?;
+    Ok(Json(json!({})))
+}
+
+pub(super) async fn logout_all(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Json<Value>> {
+    let session = app.auth(&headers).await?;
+    let previous = session.epoch.ok_or(Error(StatusCode::NOT_IMPLEMENTED,"M_UNRECOGNIZED","Logout all requires a managed account"))?;
+    let next = random()?;
+    let result = app.db().await.update_item().table_name(&app.table).set_key(Some(key("credential",&session.user)))
+        .condition_expression("#epoch = :old").update_expression("SET #epoch = :next")
+        .expression_attribute_names("#epoch","epoch").expression_attribute_values(":old",string(previous))
+        .expression_attribute_values(":next",string(next)).send().await;
+    match result {
+        Ok(_) => Ok(Json(json!({}))),
+        Err(err) if err.as_service_error().is_some_and(|e| e.is_conditional_check_failed_exception()) => Err(unknown_token()),
+        Err(_) => Err(unavailable()),
+    }
+}
