@@ -4,11 +4,13 @@ import { randomUUID } from 'node:crypto';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { resolve } from 'node:path';
 
-const [origin, profiles] = process.argv.slice(2);
+const [origin, profiles, mode] = process.argv.slice(2);
+const encrypted = mode === '--encrypted';
+assert.ok(mode === undefined || encrypted, 'Use --encrypted for the encrypted staging fixture');
 const url = new URL(origin);
 assert.equal(url.protocol, 'https:');
 assert.ok(url.hostname.endsWith('.cloudfront.net'));
-const room = `!dm-fixture:${url.hostname}`;
+const room = `!dm-${encrypted ? 'encrypted-' : ''}fixture:${url.hostname}`;
 const client = resolve('scripts/client-deps/matrix-commander-rs-0.13.0/matrix-commander-rs');
 const work = await mkdtemp(resolve('artifacts/staging-commander-'));
 const argv = (user, ...rest) => [client, '--credentials', `${work}/${user}.json`, '--store', `${work}/${user}-store`, ...rest];
@@ -46,10 +48,12 @@ function run(user, ...args) {
 }
 try {
   for (const user of ['alice','bob']) await login(user);
+  if (encrypted) run('bob','--listen','once');
   for (const [sender, receiver] of [['alice','bob'],['bob','alice']]) {
     const marker = `Upstream Matrix client ${sender}: ${randomUUID()}`;
     run(sender,'--message',marker);
+    if (encrypted) run(receiver,'--listen','once');
     assert.ok(run(receiver,'--listen','tail','--tail','15').includes(marker), `${receiver} missed ${sender}'s message`);
   }
-  console.log('PASS: unmodified matrix-commander-rs 0.13.0 logged in and exchanged messages both ways against staging');
+  console.log('PASS: unmodified matrix-commander-rs 0.13.0 logged in and exchanged messages both ways against staging' + (encrypted ? ' with encryption' : ''));
 } finally { await rm(work,{recursive:true,force:true}); }

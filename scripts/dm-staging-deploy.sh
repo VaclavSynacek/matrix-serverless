@@ -42,4 +42,8 @@ tofu -chdir=infra/g0 apply -input=false -no-color tfplan
 url=$(tofu -chdir=infra/g0 output -raw public_url)
 curl -fsS --max-time 20 "$url/health/live"
 printf '\n'
-node scripts/dm-staging-smoke.mjs "$url" "$profiles"
+if node -e 'process.exit(require(process.argv[1]).dm_test_encrypted === true ? 0 : 1)' "$profiles/staging.tfvars.json"; then
+  node scripts/dm-staging-commander.mjs "$url" "$profiles" --encrypted
+else
+  node scripts/dm-staging-smoke.mjs "$url" "$profiles"
+fi
