@@ -226,6 +226,22 @@ async fn state_all(State(app): State<Arc<App>>, headers: HeaderMap, Path(room): 
     Ok(Json(json!(room_state(&app))))
 }
 
+#[derive(Deserialize)]
+struct MemberQuery { membership: Option<String>, not_membership: Option<String> }
+
+async fn members(State(app): State<Arc<App>>, headers: HeaderMap, Path(room): Path<String>, Query(query): Query<MemberQuery>) -> Result<Json<Value>> {
+    app.auth(&headers).await?;
+    if room != app.room_id() { return Err(forbidden()); }
+    let mut chunk = Vec::new();
+    if query.membership.as_deref().is_none_or(|value| value == "join") && query.not_membership.as_deref() != Some("join") {
+        for mut event in room_state(&app).into_iter().filter(|event| event["type"] == "m.room.member") {
+            event["room_id"] = json!(&room);
+            chunk.push(event);
+        }
+    }
+    Ok(Json(json!({"chunk":chunk})))
+}
+
 fn state_content(app: &App, kind: &str, key: &str) -> Result<Json<Value>> {
     room_state(app).into_iter()
         .find(|event| event["type"] == kind && event["state_key"] == key)
@@ -250,18 +266,23 @@ async fn sync(State(app): State<Arc<App>>, headers: HeaderMap, Query(query): Que
     let initial = query.since.is_none();
     let full = initial || query.full_state.unwrap_or(false);
     let cursor_kind = if app.encrypted { "sync-encrypted" } else { "sync" };
-    let (since, inbox_since) = match query.since.as_deref() {
-        None => (0,0),
-        Some(token) => match token.split_once('~') {
-            Some((room,inbox)) => (session.parse(cursor_kind,room)?,session.parse("inbox",inbox)?),
-            None => (session.parse(cursor_kind,token)?,0),
+    let (since, inbox_since, directory_since) = match query.since.as_deref() {
+        None => (0,0,0),
+        Some(token) => {
+            let mut parts = token.split('~');
+            let room = session.parse(cursor_kind,parts.next().ok_or_else(invalid)?)?;
+            let inbox = parts.next().map(|part| session.parse("inbox",part)).transpose()?.unwrap_or(0);
+            let devices = parts.next().map(|part| session.parse("directory",part)).transpose()?.unwrap_or(0);
+            if parts.next().is_some() { return Err(invalid()); }
+            (room,inbox,devices)
         },
     };
-    let (mut head,mut inbox_head) = tokio::try_join!(app.head(),to_device::head(&app,&session))?;
-    if since > head || inbox_since > inbox_head { return Err(invalid()); }
-    if !full && since == head && inbox_since == inbox_head {
+    let heads = || async { tokio::try_join!(app.head(),to_device::head(&app,&session),device_keys::head(&app)) };
+    let (mut head,mut inbox_head,mut directory_head) = heads().await?;
+    if since > head || inbox_since > inbox_head || directory_since > directory_head { return Err(invalid()); }
+    if !full && since == head && inbox_since == inbox_head && directory_since == directory_head {
         tokio::time::sleep(Duration::from_millis(query.timeout.unwrap_or(0).min(5000))).await;
-        (head,inbox_head) = tokio::try_join!(app.head(),to_device::head(&app,&session))?;
+        (head,inbox_head,directory_head) = heads().await?;
     }
     let after = since.max(head.saturating_sub(50));
     let joined = if full || head > since {
@@ -275,8 +296,11 @@ async fn sync(State(app): State<Arc<App>>, headers: HeaderMap, Query(query): Que
     app.auth(&headers).await?;
     // Store all inbox entries in the disposable fixture. Only a client that
     // received the response can advance its signed position. No TTL or garbage collection.
-    let cursor = format!("{}~{}",session.cursor(cursor_kind,head),session.cursor("inbox",inbox_end));
-    Ok(Json(json!({"next_batch":cursor,"rooms":{"join":joined},"to_device":{"events":events},"device_one_time_keys_count":{"signed_curve25519":count}})))
+    let cursor = format!("{}~{}~{}",session.cursor(cursor_kind,head),session.cursor("inbox",inbox_end),session.cursor("directory",directory_head));
+    // For two users a single directory generation suffices: invalidate both
+    // cached key lists rather than retaining a change log.
+    let changed = if directory_head > directory_since { vec![app.user_id("alice"), app.user_id("bob")] } else { vec![] };
+    Ok(Json(json!({"next_batch":cursor,"rooms":{"join":joined},"to_device":{"events":events},"device_lists":{"changed":changed,"left":[]},"device_one_time_keys_count":{"signed_curve25519":count}})))
 }
 
 #[derive(Deserialize)]
@@ -308,6 +332,7 @@ pub(crate) fn router(table: String, server: String) -> Router {
         .route("/sendToDevice/{kind}/{txn}", put(to_device::send))
         .route("/rooms/{room}/send/{kind}/{txn}", put(send))
         .route("/rooms/{room}/messages", get(messages))
+        .route("/rooms/{room}/members", get(members))
         .route("/rooms/{room}/state", get(state_all))
         .route("/rooms/{room}/state/{kind}", get(state_default))
         .route("/rooms/{room}/state/{kind}/", get(state_default))

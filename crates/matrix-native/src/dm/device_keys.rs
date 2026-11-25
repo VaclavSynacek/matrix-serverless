@@ -6,6 +6,10 @@ use base64::engine::general_purpose::STANDARD_NO_PAD;
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde_json::Map;
 
+pub(super) async fn head(app: &App) -> Result<u64> {
+    app.read("device-directory","head").await?.map_or(Ok(0),|row| integer(&row,"seq").ok_or_else(unavailable))
+}
+
 pub(super) async fn count(app: &App, session: &Session) -> Result<usize> {
     one_time::upload(app,session,Map::new()).await
 }
@@ -74,15 +78,33 @@ async fn upload(State(app): State<Arc<App>>, headers: HeaderMap, Json(body): Jso
         let mut row = key(&pk, &session.device);
         row.insert("json".into(), string(value.to_string()));
         row.insert("payload_hash".into(), string(&payload_hash));
-        let written = app.db().await.put_item().table_name(&app.table).set_item(Some(row))
-            .condition_expression("attribute_not_exists(pk)").send().await;
-        if written.is_err() {
-            match app.read(&pk,&session.device).await? {
-                Some(row) if text(&row,"payload_hash") == Some(&payload_hash) => (),
-                Some(_) => return Err(Error(StatusCode::CONFLICT,"M_INVALID_PARAM","Device keys are already registered")),
-                None => return Err(unavailable()),
+        let mut done = false;
+        for attempt in 0..6 {
+            if let Some(existing) = app.read(&pk,&session.device).await? {
+                if text(&existing,"payload_hash") != Some(&payload_hash) {
+                    return Err(Error(StatusCode::CONFLICT,"M_INVALID_PARAM","Device keys are already registered"));
+                }
+                done = true;
+                break;
             }
+            let old = head(&app).await?;
+            let next = old.checked_add(1).ok_or_else(unavailable)?;
+            let update = Update::builder().table_name(&app.table).set_key(Some(key("device-directory","head")))
+                .update_expression("SET seq = :next").expression_attribute_values(":next",number(next));
+            let update = if old == 0 { update.condition_expression("attribute_not_exists(pk)") } else {
+                update.condition_expression("seq = :old").expression_attribute_values(":old",number(old))
+            }.build().map_err(|_| unavailable())?;
+            let put = Put::builder().table_name(&app.table).set_item(Some(row.clone())).condition_expression("attribute_not_exists(pk)")
+                .build().map_err(|_| unavailable())?;
+            if app.db().await.transact_write_items()
+                .transact_items(TransactWriteItem::builder().update(update).build())
+                .transact_items(TransactWriteItem::builder().put(put).build()).send().await.is_ok() {
+                done = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20*(attempt+1))).await;
         }
+        if !done { return Err(unavailable()); }
     }
     let counts = one_time::upload(&app, &session, body.one_time_keys).await?;
     Ok(Json(json!({"one_time_key_counts":{"signed_curve25519":counts}})))
