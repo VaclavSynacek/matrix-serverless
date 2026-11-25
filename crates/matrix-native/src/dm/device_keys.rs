@@ -30,18 +30,14 @@ struct Upload {
     fallback_keys: Map<String, Value>,
 }
 
-fn canonical_numbers(value: &Value) -> bool {
-    match value {
-        Value::Number(n) => n.as_i64().is_some_and(|i| (-9_007_199_254_740_991..=9_007_199_254_740_991).contains(&i)),
-        Value::Array(values) => values.iter().all(canonical_numbers),
-        Value::Object(entries) => entries.values().all(canonical_numbers),
-        _ => true,
-    }
+fn canonical_bytes(value: Map<String,Value>) -> Result<Vec<u8>> {
+    let canonical = ruma_common::canonical_json::try_from_json_map(value).map_err(|_| invalid())?;
+    serde_json::to_vec(&canonical).map_err(|_| invalid())
 }
 
 fn device_signature(value: &Value, user_id: &str, device: &str) -> Result<String> {
     let mut canonical = value.as_object().ok_or_else(invalid)?.clone();
-    if value["user_id"] != user_id || value["device_id"] != device || !canonical_numbers(value) {
+    if value["user_id"] != user_id || value["device_id"] != device {
         return Err(invalid());
     }
     if !value["algorithms"].as_array().is_some_and(|items| !items.is_empty() && items.iter().all(Value::is_string)) {
@@ -57,7 +53,7 @@ fn device_signature(value: &Value, user_id: &str, device: &str) -> Result<String
     let key = VerifyingKey::from_bytes(&signing_bytes).map_err(|_| invalid())?;
     canonical.remove("unsigned");
     canonical.remove("signatures");
-    let payload = serde_json::to_vec(&Value::Object(canonical).sort_for_signing()).map_err(|_| invalid())?;
+    let payload = canonical_bytes(canonical)?;
     key.verify_strict(&payload, &signature).map_err(|_| invalid())?;
     Ok(B64.encode(Sha256::digest(payload)))
 }
@@ -147,10 +143,17 @@ async fn query(State(app): State<Arc<App>>, headers: HeaderMap, Json(body): Json
     Ok(Json(json!({"device_keys":response,"failures":{}})))
 }
 
-trait SortForSigning { fn sort_for_signing(self) -> Self; }
-impl SortForSigning for Value {
-    fn sort_for_signing(mut self) -> Self {
-        self.sort_all_objects();
-        self
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matrix_canonical_json_sorts_recursively_and_rejects_non_integer_numbers() {
+        let object = json!({"z":{"b":2,"a":1},"a":"héllo"});
+        assert_eq!(canonical_bytes(object.as_object().unwrap().clone()).ok().unwrap(),
+            "{\"a\":\"héllo\",\"z\":{\"a\":1,\"b\":2}}".as_bytes());
+        for value in [json!(1.5),json!(9_007_199_254_740_992u64)] {
+            assert!(canonical_bytes(Map::from_iter([(String::from("key"), value)])).is_err());
+        }
     }
 }

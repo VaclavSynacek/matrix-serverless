@@ -15,7 +15,7 @@ fn signed_key(value: &Value, user: &str, device: &str, identity: &Value) -> Resu
     let curve: [u8; 32] = decode(&value["key"])?.try_into().map_err(|_| invalid())?;
     if curve == [0; 32] || payload.keys().any(|k| !matches!(k.as_str(), "key" | "signatures")) { return Err(invalid()); }
     payload.remove("signatures");
-    let encoded = serde_json::to_vec(&Value::Object(payload).sort_for_signing()).map_err(|_| invalid())?;
+    let encoded = canonical_bytes(payload)?;
     VerifyingKey::from_bytes(&identity).map_err(|_| invalid())?.verify_strict(&encoded, &signature).map_err(|_| invalid())
 }
 
