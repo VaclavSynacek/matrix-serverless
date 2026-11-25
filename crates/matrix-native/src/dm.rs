@@ -250,10 +250,13 @@ struct MemberQuery { membership: Option<String>, not_membership: Option<String> 
 
 async fn members(State(app): State<Arc<App>>, headers: HeaderMap, Path(room): Path<String>, Query(query): Query<MemberQuery>) -> Result<Json<Value>> {
     let session = app.auth(&headers).await?;
-    if !member(&session.user) || room != app.room_id() { return Err(forbidden()); }
+    let (_,experimental) = rooms::authorized_partition(&app,&session,&room).await?;
     let mut chunk = Vec::new();
     if query.membership.as_deref().is_none_or(|value| value == "join") && query.not_membership.as_deref() != Some("join") {
-        for mut event in room_state(&app).into_iter().filter(|event| event["type"] == "m.room.member") {
+        let events = if experimental { rooms::members(&app,&session,&room).await? } else {
+            room_state(&app).into_iter().filter(|event| event["type"] == "m.room.member").collect()
+        };
+        for mut event in events {
             event["room_id"] = json!(&room);
             chunk.push(event);
         }

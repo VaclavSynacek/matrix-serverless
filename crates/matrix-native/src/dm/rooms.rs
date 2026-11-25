@@ -50,12 +50,20 @@ fn insert(app: &App, row: Item) -> Result<TransactWriteItem> {
     Ok(TransactWriteItem::builder().put(put).build())
 }
 
-fn reserve_slot(app: &App, user: &str) -> Result<TransactWriteItem> {
-    let update = Update::builder().table_name(&app.table).set_key(Some(key(&user_partition(user),"count")))
+fn reserve_slot(app: &App, partition: &str, limit: usize) -> Result<TransactWriteItem> {
+    let update = Update::builder().table_name(&app.table).set_key(Some(key(partition,"#count")))
         .update_expression("ADD room_count :one").condition_expression("attribute_not_exists(room_count) OR room_count < :cap")
-        .expression_attribute_values(":one",number(1)).expression_attribute_values(":cap",number(ROOM_LIMIT as u64))
+        .expression_attribute_values(":one",number(1)).expression_attribute_values(":cap",number(limit as u64))
         .build().map_err(|_| unavailable())?;
     Ok(TransactWriteItem::builder().update(update).build())
+}
+
+fn reverse_partition(room: &RoomId) -> String { format!("room-members#{room}") }
+
+fn reverse_membership(user: &str, room: &RoomId, status: &str) -> Item {
+    let mut row = key(&reverse_partition(room),user);
+    row.insert("membership".into(),string(status));
+    row
 }
 
 fn membership(user: &str, room: &RoomId, status: &str) -> Item {
@@ -74,16 +82,21 @@ pub(super) async fn create(State(app): State<Arc<App>>, headers: HeaderMap, Json
     if body.visibility.as_deref().is_some_and(|v| v != "private") || body.preset.as_deref().is_some_and(|p| p != "private_chat")
         || body.invite.len() > INVITE_LIMIT || body.name.as_ref().is_some_and(|s|s.len()>255) || body.topic.as_ref().is_some_and(|s|s.len()>1024) { return Err(invalid()); }
     let room = RoomId::parse(format!("!{}:{}",random()?,app.server)).map_err(|_| unavailable())?;
-    let mut actions = vec![roster_check(&app,&session.user).await?, reserve_slot(&app,&session.user)?, insert(&app,membership(&session.user,&room,"join"))?];
+    let mut actions = vec![roster_check(&app,&session.user).await?, reserve_slot(&app,&user_partition(&session.user),ROOM_LIMIT)?, insert(&app,membership(&session.user,&room,"join"))?,
+        insert(&app,reverse_membership(&session.user,&room,"join"))?];
     let mut invitees = std::collections::BTreeSet::new();
     for id in &body.invite {
         let id = UserId::parse(id.as_str()).map_err(|_|invalid())?;
         let user = local_user(&app,&id)?.to_owned();
         if user == session.user || !invitees.insert(user.clone()) { continue; }
         actions.push(roster_check(&app,&user).await?);
-        actions.push(reserve_slot(&app,&user)?);
+        actions.push(reserve_slot(&app,&user_partition(&user),ROOM_LIMIT)?);
         actions.push(insert(&app,membership(&user,&room,"invite"))?);
+        actions.push(insert(&app,reverse_membership(&user,&room,"invite"))?);
     }
+    let mut count = key(&reverse_partition(&room),"#count");
+    count.insert("room_count".into(),number((1+invitees.len()) as u64));
+    actions.push(insert(&app,count)?);
     let mut state = key(&room_partition(&room),"state");
     let data = json!({"creator":session.user,"name":body.name,"topic":body.topic,"is_direct":body.is_direct,"created_at":now_ms()});
     state.insert("json".into(),string(data.to_string()));
@@ -108,7 +121,9 @@ pub(super) async fn invite(State(app): State<Arc<App>>, headers: HeaderMap, Path
     if app.read(&user_partition(user),room.as_str()).await?.is_some() { return Ok(Json(json!({}))); }
     let result = app.db().await.transact_write_items().transact_items(check)
         .transact_items(roster_check(&app,&session.user).await?)
-        .transact_items(reserve_slot(&app,user)?)
+        .transact_items(reserve_slot(&app,&user_partition(user),ROOM_LIMIT)?)
+        .transact_items(reserve_slot(&app,&reverse_partition(&room),1+INVITE_LIMIT)?)
+        .transact_items(insert(&app,reverse_membership(user,&room,"invite"))?)
         .transact_items(insert(&app,membership(user,&room,"invite"))?).send().await;
     if result.is_err() && app.read(&user_partition(user),room.as_str()).await?.is_none() { return Err(unavailable()); }
     Ok(Json(json!({})))
@@ -120,12 +135,13 @@ pub(super) async fn join(State(app): State<Arc<App>>, headers: HeaderMap, Path(i
     let pk = user_partition(&session.user);
     let row = app.read(&pk,room.as_str()).await?.ok_or_else(forbidden)?;
     if text(&row,"membership") == Some("join") { return Ok(Json(json!({"room_id":room}))); }
-    let update = Update::builder().table_name(&app.table).set_key(Some(key(&pk,room.as_str())))
+    let update = |pk: &str, sk: &str| Update::builder().table_name(&app.table).set_key(Some(key(pk,sk)))
         .condition_expression("membership = :invite").update_expression("SET membership = :join")
         .expression_attribute_values(":invite",string("invite")).expression_attribute_values(":join",string("join"))
-        .build().map_err(|_| unavailable())?;
+        .build().map_err(|_| unavailable());
     let result = app.db().await.transact_write_items().transact_items(roster_check(&app,&session.user).await?)
-        .transact_items(TransactWriteItem::builder().update(update).build()).send().await;
+        .transact_items(TransactWriteItem::builder().update(update(&pk,room.as_str())?).build())
+        .transact_items(TransactWriteItem::builder().update(update(&reverse_partition(&room),&session.user)?).build()).send().await;
     if result.is_err() && !app.read(&pk,room.as_str()).await?.is_some_and(|row| text(&row,"membership") == Some("join")) { return Err(unavailable()); }
     Ok(Json(json!({"room_id":room})))
 }
@@ -156,6 +172,28 @@ pub(super) async fn authorized_partition(app: &App, session: &Session, room: &st
         .is_some_and(|row| text(&row,"membership") == Some("join"));
     if !joined { return Err(forbidden()); }
     Ok((room_partition(&id),true))
+}
+
+async fn joined_users(app: &App, room: &RoomId) -> Result<Vec<String>> {
+    let page = app.db().await.query().table_name(&app.table).consistent_read(true).limit((INVITE_LIMIT+3) as i32)
+        .key_condition_expression("pk = :pk").expression_attribute_values(":pk",string(reverse_partition(room)))
+        .send().await.map_err(|_|unavailable())?;
+    if page.last_evaluated_key().is_some() { return Err(unavailable()); }
+    page.items().iter().filter(|row| text(row,"membership") == Some("join"))
+        .map(|row| text(row,"sk").map(str::to_owned).ok_or_else(unavailable)).collect()
+}
+
+fn member_event(app: &App, room: &RoomId, user: &str, origin: u64) -> Value {
+    let sender = app.user_id(user);
+    json!({"type":"m.room.member","state_key":sender,"sender":sender,"content":{"membership":"join"},
+        "event_id":format!("${}",digest(&format!("{room}:m.room.member:{sender}"))),"origin_server_ts":origin})
+}
+
+pub(super) async fn members(app: &App, session: &Session, room: &str) -> Result<Vec<Value>> {
+    authorized_partition(app,session,room).await?;
+    let id = RoomId::parse(room).map_err(|_|invalid())?;
+    let origin = read_room(app,&id).await?.created_at;
+    Ok(joined_users(app,&id).await?.iter().map(|user| member_event(app,&id,user,origin)).collect())
 }
 
 pub(super) type Positions = BTreeMap<String,u64>;
@@ -204,12 +242,13 @@ pub(super) async fn sync_snapshot(app: &App, session: &Session, prior: &Position
             events.push(event("m.room.member",&mxid,json!({"membership":"invite","is_direct":state.is_direct})));
             invited.insert(room.to_string(),json!({"invite_state":{"events":events}}));
         } else if let Some((partition,head,since,after)) = cursor {
-            if user != state.creator { events.push(event("m.room.member",&mxid,json!({"membership":"join"}))); }
+            events.retain(|event| event["type"] != "m.room.member");
             for item in &mut events {
                 let signature = format!("{}:{}:{}",room,item["type"],item["state_key"]);
                 item["event_id"] = json!(format!("${}",digest(&signature)));
                 item["origin_server_ts"] = json!(state.created_at);
             }
+            events.extend(joined_users(app,&room).await?.iter().map(|user| member_event(app,&room,user,state.created_at)));
             let timeline = app.events(&partition,after,head,session).await?;
             let prev_batch = session.cursor(&format!("back:{room}"),after);
             joined.insert(room.to_string(),json!({"state":{"events":events},"timeline":{"events":timeline,"limited":after>since,"prev_batch":prev_batch}}));

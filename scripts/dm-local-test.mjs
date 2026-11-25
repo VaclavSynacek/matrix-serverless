@@ -212,6 +212,9 @@ try {
       assert.equal((await request(`/sync?since=${encodeURIComponent(delta.next_batch)}`,{token:bob})).rooms.join[newRoom],undefined);
       await invite(alice,'@charlie:localhost');
       await join(current);
+      const members = await request(`${path}/members?membership=join`,{token:bob});
+      assert.deepEqual(members.chunk.map(e=>e.state_key).sort(),['@alice:localhost','@bob:localhost','@charlie:localhost']);
+      assert.deepEqual((await request(`${path}/members?not_membership=join`,{token:bob})).chunk,[]);
       await stop(); await start();
       for (const token of [alice,bob,current]) {
         assert.ok((await request('/joined_rooms',{token})).joined_rooms.includes(newRoom));
