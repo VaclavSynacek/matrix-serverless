@@ -111,7 +111,7 @@ try {
   const noEncryption = await request(`${roomPath}/state/m.room.encryption/`, { token: bob, status: 404 });
   assert.equal(noEncryption.errcode, 'M_NOT_FOUND');
   assert.equal((await request(`${roomPath}/state/m.room.member/${encodeURIComponent('@alice:localhost')}`, { token: bob })).membership, 'join');
-  await request('/rooms/other/state', { token: bob, status: 403 });
+  await request(`/rooms/${encodeURIComponent('!other:localhost')}/state`, { token: bob, status: 403 });
   const initial = await request('/sync', { token: bob });
   assert.equal(initial.rooms.join[room].state.events.filter(e => e.type === 'm.room.member').length, 2);
   await request(`/sync?since=${initial.next_batch}`, { token: alice, status: 400 });
@@ -253,6 +253,7 @@ try {
   }
   if (commander) {
     let targetRoom = room;
+    let clients = ['alice','bob'];
     if (encryptedCommander) {
       await stop();
       encrypted = true;
@@ -261,6 +262,19 @@ try {
       for (const user of ['alice','bob']) seed(user,hashes[user]);
       await start();
       targetRoom = '!dm-encrypted-fixture:localhost';
+      if (experimentalRooms) {
+        clients = ['charlie','delta'];
+        for (const [newUser,oldUser] of [['charlie','alice'],['delta','bob']]) {
+          seed(newUser,hashes[oldUser]);
+          passwords[newUser] = passwords[oldUser];
+        }
+        const owner = (await login(clients[0],passwords[clients[0]])).access_token;
+        const invited = (await login(clients[1],passwords[clients[1]])).access_token;
+        targetRoom = (await request('/createRoom',{method:'POST',token:owner,body:{name:'Encrypted group',invite:[`@${clients[1]}:localhost`]}})).room_id;
+        await request(`/join/${encodeURIComponent(targetRoom)}`,{method:'POST',token:invited,body:{}});
+        const unrelated = (await login('alice',passwords.alice)).access_token;
+        assert.deepEqual((await request('/keys/query',{method:'POST',token:unrelated,body:{device_keys:{'@charlie:localhost':[]}}})).device_keys,{});
+      }
     }
     mkdirSync('artifacts', { recursive: true });
     profiles = mkdtempSync(resolve('artifacts/dm-commander-'));
@@ -276,20 +290,20 @@ try {
         throw Error(`matrix-commander-rs failed for ${user}: ${detail || err.code || err.status}`);
       }
     };
-    for (const user of ['alice', 'bob']) {
+    for (const user of clients) {
       // Ephemeral local passwords only: the client accepts passwords as arguments.
       run(user, '--login', 'password', '--homeserver', base, '--user-login', `@${user}:${serverName}`,
         `--password=${passwords[user]}`, '--room-default', targetRoom);
     }
-    if (encryptedCommander) run('bob', '--listen', 'once'); // Drive key replenishment before Alice claims a key.
-    for (const [sender, receiver] of encryptedCommander ? [['alice','bob'],['bob','alice']] : [['alice','bob']]) {
+    if (encryptedCommander) run(clients[1], '--listen', 'once'); // Drive key replenishment before Alice claims a key.
+    for (const [sender, receiver] of encryptedCommander ? [clients,[...clients].reverse()] : [clients]) {
       const plaintext = `hello from matrix-commander-rs ${sender}`;
       run(sender, '--message', plaintext);
       if (encryptedCommander) run(receiver, '--listen', 'once'); // Ingest the to-device key before reading history.
       assert.ok(run(receiver, '--listen', 'tail', '--tail', '10').includes(plaintext), `${receiver} could not read ${sender}'s message`);
     }
     if (encryptedCommander) {
-      const freshBob = await login('bob',passwords.bob);
+      const freshBob = await login(clients[1],passwords[clients[1]]);
       const timeline = (await request('/sync',{token:freshBob.access_token})).rooms.join[targetRoom].timeline.events;
       assert.equal(timeline.length, 2);
       assert.ok(timeline.every(event => event.type === 'm.room.encrypted'));

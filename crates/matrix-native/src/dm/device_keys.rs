@@ -60,7 +60,7 @@ fn device_signature(value: &Value, user_id: &str, device: &str) -> Result<String
 
 async fn upload(State(app): State<Arc<App>>, headers: HeaderMap, Json(body): Json<Upload>) -> Result<Json<Value>> {
     let session = app.auth(&headers).await?;
-    if !member(&session.user) { return Err(forbidden()); }
+    rooms::key_features(&app,&session.user)?;
     if !body.fallback_keys.is_empty() {
         return Err(Error(StatusCode::NOT_IMPLEMENTED, "M_UNRECOGNIZED", "Fallback keys are not implemented by this fixture"));
     }
@@ -112,11 +112,14 @@ struct QueryKeys { device_keys: HashMap<String, Vec<String>> }
 
 async fn query(State(app): State<Arc<App>>, headers: HeaderMap, Json(body): Json<QueryKeys>) -> Result<Json<Value>> {
     let session = app.auth(&headers).await?;
-    if !member(&session.user) { return Err(forbidden()); }
-    if body.device_keys.len() > 2 || body.device_keys.values().any(|ids| ids.len() > 32) { return Err(invalid()); }
+    rooms::key_features(&app,&session.user)?;
+    if body.device_keys.len() > 16 || body.device_keys.values().any(|ids| ids.len() > 32) { return Err(invalid()); }
+    let peers = rooms::key_peers(&app,&session.user).await?;
     let mut response = Map::new();
     for (user_id, ids) in body.device_keys {
-        let Some(user) = ["alice", "bob"].into_iter().find(|user| app.user_id(user) == user_id) else { return Err(invalid()); };
+        let id = ruma_common::UserId::parse(user_id.as_str()).map_err(|_|invalid())?;
+        let user = rooms::account_localpart(&app,&id)?;
+        if !peers.contains(user) { continue; }
         let pk = format!("device-keys#{user}");
         let mut devices = Map::new();
         let too_many = || Error(StatusCode::BAD_REQUEST,"M_LIMIT_EXCEEDED","Too many test devices");

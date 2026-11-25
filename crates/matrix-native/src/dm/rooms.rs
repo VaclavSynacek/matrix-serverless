@@ -139,7 +139,10 @@ pub(super) async fn join(State(app): State<Arc<App>>, headers: HeaderMap, Path(i
         .condition_expression("membership = :invite").update_expression("SET membership = :join")
         .expression_attribute_values(":invite",string("invite")).expression_attribute_values(":join",string("join"))
         .build().map_err(|_| unavailable());
+    let directory = Update::builder().table_name(&app.table).set_key(Some(key("device-directory","head")))
+        .update_expression("ADD seq :one").expression_attribute_values(":one",number(1)).build().map_err(|_|unavailable())?;
     let result = app.db().await.transact_write_items().transact_items(roster_check(&app,&session.user).await?)
+        .transact_items(TransactWriteItem::builder().update(directory).build())
         .transact_items(TransactWriteItem::builder().update(update(&pk,room.as_str())?).build())
         .transact_items(TransactWriteItem::builder().update(update(&reverse_partition(&room),&session.user)?).build()).send().await;
     if result.is_err() && !app.read(&pk,room.as_str()).await?.is_some_and(|row| text(&row,"membership") == Some("join")) { return Err(unavailable()); }
@@ -174,6 +177,31 @@ pub(super) async fn authorized_partition(app: &App, session: &Session, room: &st
     Ok((room_partition(&id),true))
 }
 
+pub(super) fn account_localpart<'a>(app: &App, mxid: &'a UserId) -> Result<&'a str> {
+    let user = local_user(app,mxid)?;
+    if user.is_empty() || user.len() > 64 || !user.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._=-".contains(&b)) { return Err(invalid()); }
+    Ok(user)
+}
+
+pub(super) async fn key_peers(app: &App, user: &str) -> Result<std::collections::BTreeSet<String>> {
+    let mut users = std::collections::BTreeSet::from([user.to_owned()]);
+    if member(user) { users.extend(["alice".into(),"bob".into()]); }
+    for (room,status) in list(app,user).await? {
+        if status == "join" { users.extend(joined_users(app,&room).await?); }
+    }
+    if app.managed_users {
+        let mut active = std::collections::BTreeSet::new();
+        for peer in users {
+            if peer == user || app.read("roster",&peer).await?.is_some() { active.insert(peer); }
+        }
+        Ok(active)
+    } else { Ok(users) }
+}
+
+pub(super) fn key_features(app: &App, user: &str) -> Result<()> {
+    if member(user) || app.experimental_rooms { Ok(()) } else { Err(forbidden()) }
+}
+
 async fn joined_users(app: &App, room: &RoomId) -> Result<Vec<String>> {
     let page = app.db().await.query().table_name(&app.table).consistent_read(true).limit((INVITE_LIMIT+3) as i32)
         .key_condition_expression("pk = :pk").expression_attribute_values(":pk",string(reverse_partition(room)))
@@ -194,6 +222,12 @@ pub(super) async fn members(app: &App, session: &Session, room: &str) -> Result<
     let id = RoomId::parse(room).map_err(|_|invalid())?;
     let origin = read_room(app,&id).await?.created_at;
     Ok(joined_users(app,&id).await?.iter().map(|user| member_event(app,&id,user,origin)).collect())
+}
+
+pub(super) async fn state(app: &App, session: &Session, room: &str) -> Result<Vec<Value>> {
+    authorized_partition(app,session,room).await?;
+    let (joined,_,_) = sync_snapshot(app,session,&Positions::new(),true).await?;
+    joined.get(room).and_then(|entry| entry["state"]["events"].as_array()).cloned().ok_or_else(not_found)
 }
 
 pub(super) type Positions = BTreeMap<String,u64>;

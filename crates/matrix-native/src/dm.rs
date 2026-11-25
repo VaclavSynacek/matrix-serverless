@@ -241,8 +241,9 @@ fn room_state(app: &App) -> Vec<Value> {
 }
 async fn state_all(State(app): State<Arc<App>>, headers: HeaderMap, Path(room): Path<String>) -> Result<Json<Value>> {
     let session = app.auth(&headers).await?;
-    if !member(&session.user) || room != app.room_id() { return Err(forbidden()); }
-    Ok(Json(json!(room_state(&app))))
+    let (_,experimental) = rooms::authorized_partition(&app,&session,&room).await?;
+    let events = if experimental { rooms::state(&app,&session,&room).await? } else { room_state(&app) };
+    Ok(Json(json!(events)))
 }
 
 #[derive(Deserialize)]
@@ -264,8 +265,10 @@ async fn members(State(app): State<Arc<App>>, headers: HeaderMap, Path(room): Pa
     Ok(Json(json!({"chunk":chunk})))
 }
 
-fn state_content(app: &App, kind: &str, key: &str) -> Result<Json<Value>> {
-    room_state(app).into_iter()
+async fn state_content(app: &App, session: &Session,room: &str,kind: &str, key: &str) -> Result<Json<Value>> {
+    let (_,experimental) = rooms::authorized_partition(app,session,room).await?;
+    let events = if experimental { rooms::state(app,session,room).await? } else { room_state(app) };
+    events.into_iter()
         .find(|event| event["type"] == kind && event["state_key"] == key)
         .map(|event| Json(event["content"].clone()))
         .ok_or(Error(StatusCode::NOT_FOUND,"M_NOT_FOUND","Room state event does not exist"))
@@ -273,19 +276,18 @@ fn state_content(app: &App, kind: &str, key: &str) -> Result<Json<Value>> {
 
 async fn state_default(State(app): State<Arc<App>>, headers: HeaderMap, Path((room, kind)): Path<(String,String)>) -> Result<Json<Value>> {
     let session = app.auth(&headers).await?;
-    if !member(&session.user) || room != app.room_id() { return Err(forbidden()); }
-    state_content(&app,&kind,"")
+    state_content(&app,&session,&room,&kind,"").await
 }
 
 async fn state_keyed(State(app): State<Arc<App>>, headers: HeaderMap, Path((room, kind, key)): Path<(String,String,String)>) -> Result<Json<Value>> {
     let session = app.auth(&headers).await?;
-    if !member(&session.user) || room != app.room_id() { return Err(forbidden()); }
-    state_content(&app,&kind,&key)
+    state_content(&app,&session,&room,&kind,&key).await
 }
 
 async fn sync(State(app): State<Arc<App>>, headers: HeaderMap, Query(query): Query<SyncQuery>) -> Result<Json<Value>> {
     let session = app.auth(&headers).await?;
-    if !member(&session.user) {
+    let fixture_member = member(&session.user);
+    if !fixture_member && !app.experimental_rooms {
         let mut prior = rooms::Positions::new();
         if let Some(token) = query.since.as_deref() {
             let (base, extension) = token.split_once('~').map_or((token,None),|(a,b)|(a,Some(b)));
@@ -300,9 +302,14 @@ async fn sync(State(app): State<Arc<App>>, headers: HeaderMap, Query(query): Que
     }
     let initial = query.since.is_none();
     let full = initial || query.full_state.unwrap_or(false);
-    let cursor_kind = if app.encrypted { "sync-encrypted" } else { "sync" };
+    let cursor_kind = if !fixture_member { "unjoined" } else if app.encrypted { "sync-encrypted" } else { "sync" };
     let (since, inbox_since, directory_since, prior) = match query.since.as_deref() {
         None => (0,0,0,rooms::Positions::new()),
+        Some(token) if !fixture_member && token.split('~').count() <= 2 => {
+            let (base,extension) = token.split_once('~').map_or((token,None),|(a,b)|(a,Some(b)));
+            session.parse(cursor_kind,base)?;
+            (0,0,0,rooms::decode(&session,extension)?)
+        },
         Some(token) => {
             let mut parts = token.split('~');
             let room = session.parse(cursor_kind,parts.next().ok_or_else(invalid)?)?;
@@ -313,7 +320,8 @@ async fn sync(State(app): State<Arc<App>>, headers: HeaderMap, Query(query): Que
             (room,inbox,devices,prior)
         },
     };
-    let heads = || async { tokio::try_join!(app.head(app.room_partition()),to_device::head(&app,&session),device_keys::head(&app)) };
+    let fixture_head = || async { if fixture_member { app.head(app.room_partition()).await } else { Ok(0) } };
+    let heads = || async { tokio::try_join!(fixture_head(),to_device::head(&app,&session),device_keys::head(&app)) };
     let (mut head,mut inbox_head,mut directory_head) = heads().await?;
     if since > head || inbox_since > inbox_head || directory_since > directory_head { return Err(invalid()); }
     if !full && since == head && inbox_since == inbox_head && directory_since == directory_head {
@@ -321,7 +329,7 @@ async fn sync(State(app): State<Arc<App>>, headers: HeaderMap, Query(query): Que
         (head,inbox_head,directory_head) = heads().await?;
     }
     let after = since.max(head.saturating_sub(50));
-    let fixture = if full || head > since {
+    let fixture = if fixture_member && (full || head > since) {
         json!({app.room_id():{
             "state":{"events":if full { room_state(&app) } else { vec![] }},
             "timeline":{"events":app.events(app.room_partition(),after,head,&session).await?,"limited":after > since,"prev_batch":session.cursor("back",after)}
@@ -329,7 +337,7 @@ async fn sync(State(app): State<Arc<App>>, headers: HeaderMap, Query(query): Que
     } else { json!({}) };
     let (inbox_end,events) = to_device::batch(&app,&session,inbox_since,inbox_head).await?;
     let count = device_keys::count(&app,&session).await?;
-    let (mut joined,invited,positions) = rooms::sync_snapshot(&app,&session,&prior,full).await?;
+    let (mut joined,invited,positions) = rooms::sync_snapshot(&app,&session,&prior,full || directory_head > directory_since).await?;
     joined.extend(fixture.as_object().ok_or_else(unavailable)?.clone());
     app.auth(&headers).await?;
     // Store all inbox entries in the disposable fixture. Only a client that
@@ -337,7 +345,9 @@ async fn sync(State(app): State<Arc<App>>, headers: HeaderMap, Query(query): Que
     let cursor = format!("{}~{}~{}~{}",session.cursor(cursor_kind,head),session.cursor("inbox",inbox_end),session.cursor("directory",directory_head),rooms::encode(&session,&positions)?);
     // For two users a single directory generation suffices: invalidate both
     // cached key lists rather than retaining a change log.
-    let changed = if directory_head > directory_since { vec![app.user_id("alice"), app.user_id("bob")] } else { vec![] };
+    let changed = if directory_head > directory_since || positions.keys().any(|room| !prior.contains_key(room)) {
+        rooms::key_peers(&app,&session.user).await?.iter().map(|user| app.user_id(user)).collect::<Vec<_>>()
+    } else { vec![] };
     Ok(Json(json!({"next_batch":cursor,"rooms":{"join":joined,"invite":invited},"to_device":{"events":events},"device_lists":{"changed":changed,"left":[]},"device_one_time_keys_count":{"signed_curve25519":count}})))
 }
 

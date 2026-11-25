@@ -95,21 +95,25 @@ pub(super) struct Claim { one_time_keys: HashMap<String,HashMap<String,String>> 
 
 pub(super) async fn claim(State(app): State<Arc<App>>, headers: HeaderMap, Json(body): Json<Claim>) -> Result<Json<Value>> {
     let session = app.auth(&headers).await?;
-    if !member(&session.user) { return Err(forbidden()); }
-    if body.one_time_keys.len() > 2 { return Err(invalid()); }
+    rooms::key_features(&app,&session.user)?;
+    if body.one_time_keys.len() > 8 { return Err(invalid()); }
+    let peers = rooms::key_peers(&app,&session.user).await?;
     let mut requests = Vec::new();
     for (user_id, devices) in body.one_time_keys {
-        let Some(user) = ["alice","bob"].into_iter().find(|user| app.user_id(user) == user_id) else { return Err(invalid()); };
+        let id = ruma_common::UserId::parse(user_id.as_str()).map_err(|_|invalid())?;
+        let user = rooms::account_localpart(&app,&id)?;
+        if !peers.contains(user) { continue; }
         if devices.len() > 8 { return Err(invalid()); }
         for (device,algorithm) in devices {
             if device.is_empty() || device.len() > 64 || algorithm != ALG { return Err(invalid()); }
-            requests.push((user,device));
+            requests.push((user.to_owned(),device));
+            if requests.len() > 16 { return Err(invalid()); }
         }
     }
     let mut response = json!({});
     for (user,device) in requests {
-        if let Some((id,value)) = consume(&app,user,&device).await? {
-            response[app.user_id(user)][device][id] = value;
+        if let Some((id,value)) = consume(&app,&user,&device).await? {
+            response[app.user_id(&user)][device][id] = value;
         }
     }
     Ok(Json(json!({"one_time_keys":response,"failures":{}})))

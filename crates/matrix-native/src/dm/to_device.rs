@@ -36,11 +36,15 @@ pub(super) struct SendToDevice { messages: HashMap<String,HashMap<String,Value>>
 
 pub(super) async fn send(State(app): State<Arc<App>>, headers: HeaderMap, Path((kind,txn)): Path<(String,String)>, Json(body): Json<SendToDevice>) -> Result<Json<Value>> {
     let session = app.auth(&headers).await?;
-    if !member(&session.user) { return Err(forbidden()); }
+    rooms::key_features(&app,&session.user)?;
     if !matches!(kind.as_str(),"m.room.encrypted" | "m.room_key_request" | "m.room_key.withheld") || txn.is_empty() || txn.len()>128 { return Err(invalid()); }
+    if body.messages.len() > 8 || body.messages.values().map(HashMap::len).sum::<usize>() > 16 { return Err(invalid()); }
+    let peers = rooms::key_peers(&app,&session.user).await?;
     let mut deliveries = Vec::new();
     for (user_id,devices) in body.messages {
-        let Some(user) = ["alice","bob"].into_iter().find(|user| app.user_id(user) == user_id) else { return Err(invalid()); };
+        let id = ruma_common::UserId::parse(user_id.as_str()).map_err(|_|invalid())?;
+        let user = rooms::account_localpart(&app,&id)?;
+        if !peers.contains(user) { return Err(forbidden()); }
         for (device,content) in devices {
             if device.is_empty() || device.len()>64 || !device.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') || !content.is_object() {
                 return Err(invalid());
