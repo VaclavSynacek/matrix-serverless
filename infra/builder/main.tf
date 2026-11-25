@@ -12,6 +12,11 @@ data "aws_ssm_parameter" "ami" {
   name = "/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64"
 }
 data "aws_vpc" "default" { default = true }
+variable "session_builder" {
+  description = "Keep the ARM builder running for iterative builds via SSM; auto-stop after six hours."
+  type        = bool
+  default     = false
+}
 resource "aws_s3_bucket" "build" {
   bucket        = "matrix-g0-build-${data.aws_caller_identity.current.account_id}"
   force_destroy = true
@@ -36,9 +41,14 @@ resource "aws_iam_role" "builder" {
 resource "aws_iam_role_policy" "builder" {
   role = aws_iam_role.builder.id
   policy = jsonencode({ Version = "2012-10-17", Statement = [
-    { Effect = "Allow", Action = ["s3:GetObject"], Resource = aws_s3_object.source.arn },
+    { Effect = "Allow", Action = ["s3:GetObject"], Resource = var.session_builder ? "${aws_s3_bucket.build.arn}/source/*" : aws_s3_object.source.arn },
     { Effect = "Allow", Action = ["s3:PutObject"], Resource = "${aws_s3_bucket.build.arn}/results/*" }
   ] })
+}
+resource "aws_iam_role_policy_attachment" "session_manager" {
+  count      = var.session_builder ? 1 : 0
+  role       = aws_iam_role.builder.name
+  policy_arn = "arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore"
 }
 resource "aws_iam_instance_profile" "builder" { role = aws_iam_role.builder.name }
 resource "aws_security_group" "builder" {
@@ -62,16 +72,22 @@ resource "aws_instance" "builder" {
   user_data_replace_on_change          = true
   metadata_options { http_tokens = "required" }
   root_block_device {
-    volume_size = 24
+    volume_size = var.session_builder ? 40 : 24
     encrypted   = true
   }
-  user_data = templatefile("build.sh.tftpl", {
+  # Session bootstrap deliberately does not include the archive hash. Uploading a
+  # new archive updates only the object, not this instance or its Cargo cache.
+  user_data = var.session_builder ? templatefile("session.sh.tftpl", {
+    build_command = file("build-next.sh")
+    bucket        = aws_s3_bucket.build.id
+    }) : templatefile("build.sh.tftpl", {
     bucket        = aws_s3_bucket.build.id
     source_key    = aws_s3_object.source.key
     source_digest = filesha256("../../artifacts/source.tar.gz")
   })
   tags       = { Name = "matrix-g0-arm-builder" }
-  depends_on = [aws_iam_role_policy.builder]
+  depends_on = [aws_iam_role_policy.builder, aws_iam_role_policy_attachment.session_manager]
 }
 output "bucket" { value = aws_s3_bucket.build.id }
 output "instance_id" { value = aws_instance.builder.id }
+output "session_builder" { value = var.session_builder }

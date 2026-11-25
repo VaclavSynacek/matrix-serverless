@@ -6,6 +6,7 @@ umask 077
 : "${1:?Provide the generated staging profile directory}"
 profiles=$1
 bucket=$(tofu -chdir=infra/builder output -raw bucket)
+session_builder=$(tofu -chdir=infra/builder output -raw session_builder 2>/dev/null || printf false)
 digest=$(awk '{print $1}' artifacts/source.sha256)
 source_path="s3://$bucket/results/$digest"
 aws sts get-caller-identity >/dev/null
@@ -32,8 +33,10 @@ test "$(sha256sum artifacts/dm-matrix-native.zip | awk '{print $1}')" = "$(awk '
 # Keep the previous local archive for repeatable rollback inspection.
 cp -n artifacts/matrix-native.zip artifacts/pre-dm-matrix-native.zip
 cp artifacts/dm-matrix-native.zip artifacts/matrix-native.zip
-tofu -chdir=infra/builder plan -destroy -input=false -out=tfplan -no-color > artifacts/dm-builder-destroy-plan.log
-tofu -chdir=infra/builder apply -input=false -no-color tfplan
+if [[ "$session_builder" != true ]]; then
+  tofu -chdir=infra/builder plan -destroy -input=false -out=tfplan -no-color > artifacts/dm-builder-destroy-plan.log
+  tofu -chdir=infra/builder apply -input=false -no-color tfplan
+fi
 tofu -chdir=infra/g0 plan -input=false -var-file="$profiles/staging.tfvars.json" -out=tfplan -no-color > artifacts/dm-staging-plan.log
 tofu -chdir=infra/g0 apply -input=false -no-color tfplan
 url=$(tofu -chdir=infra/g0 output -raw public_url)

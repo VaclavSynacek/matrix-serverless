@@ -1,0 +1,22 @@
+#!/bin/bash
+set -euo pipefail
+export HOME=/root
+exec >/var/log/matrix-builder-bootstrap.log 2>&1
+shutdown -h +360
+systemctl enable --now amazon-ssm-agent
+install -d -m 0700 /opt/matrix-build /opt/matrix-build/node
+printf '%s\n' '${bucket}' >/opt/matrix-build/bucket
+cat >/usr/local/sbin/matrix-build-next <<'MATRIX_BUILD_SCRIPT'
+${build_command}
+MATRIX_BUILD_SCRIPT
+chmod 0755 /usr/local/sbin/matrix-build-next
+dnf install -y gcc gcc-c++ make zip tar gzip xz libatomic
+cd /opt/matrix-build/node
+version=v26.13.1
+archive="node-$version-linux-arm64.tar.xz"
+curl -fsSLO "https://nodejs.org/dist/$version/SHASUMS256.txt"
+curl -fsSLO "https://nodejs.org/dist/$version/$archive"
+grep " $archive$" SHASUMS256.txt | sha256sum -c -
+tar xf "$archive" --strip-components=1
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.98.0
+touch /opt/matrix-build/ready
