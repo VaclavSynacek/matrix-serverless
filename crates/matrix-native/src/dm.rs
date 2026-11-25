@@ -1,4 +1,6 @@
 //! Disposable, non-federated fixture: exactly two users and one joined room.
+mod device_keys;
+
 use argon2::{Argon2, PasswordHash, PasswordVerifier};
 use aws_sdk_dynamodb::{Client, types::{AttributeValue as Av, Put, TransactWriteItem, Update}};
 use axum::{Json, Router, extract::{Path, Query, State}, http::{HeaderMap, StatusCode}, response::{IntoResponse, Response}, routing::{get, put}};
@@ -266,7 +268,7 @@ async fn messages(State(app): State<Arc<App>>, headers: HeaderMap, Path(room): P
 
 pub(crate) fn router(table: String, server: String) -> Router {
     let state = Arc::new(App {table,server,client:OnceCell::new(),passwords:Arc::new(Semaphore::new(2))});
-    let api = Router::new()
+    let api = device_keys::routes()
         .route("/login", get(|| async { Json(json!({"flows":[{"type":"m.login.password"}]})) }).post(login))
         .route("/account/whoami", get(whoami))
         .route("/sync", get(sync))

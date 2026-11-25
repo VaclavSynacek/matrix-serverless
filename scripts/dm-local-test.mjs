@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn, execFileSync } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
+import { generateKeyPairSync, randomBytes, sign } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -58,8 +58,30 @@ try {
   const login = (user, password, status = 200) => request('/login', { method: 'POST', body: { type: 'm.login.password', identifier: { type: 'm.id.user', user }, password }, status });
   await login('alice', 'wrong', 403);
   await request('/sync', { status: 401 });
-  const { access_token: alice } = await login('alice', passwords.alice);
+  const { access_token: alice, device_id: aliceDevice } = await login('alice', passwords.alice);
   const { access_token: bob } = await login('bob', passwords.bob);
+  const publicKeys = () => {
+    const ed = generateKeyPairSync('ed25519');
+    const curve = generateKeyPairSync('x25519');
+    const signatureId = `ed25519:${aliceDevice}`;
+    const raw = key => key.export({type:'spki', format:'der'}).subarray(-32).toString('base64').replace(/=+$/, '');
+    const data = {
+      algorithms: ['m.olm.v1.curve25519-aes-sha2', 'm.megolm.v1.aes-sha2'],
+      device_id: aliceDevice,
+      keys: { [`curve25519:${aliceDevice}`]: raw(curve.publicKey), [signatureId]: raw(ed.publicKey) },
+      user_id: '@alice:localhost',
+    };
+    const signature = sign(null, Buffer.from(JSON.stringify(data)), ed.privateKey).toString('base64').replace(/=+$/, '');
+    return {...data, signatures: {'@alice:localhost': {[signatureId]: signature}}};
+  };
+  const signed = publicKeys();
+  const upload = (keys, status = 200, token = alice) => request('/keys/upload', {method:'POST', body:{device_keys:keys}, token, status});
+  await upload({...signed, algorithms:['tampered']}, 400);
+  await upload(signed, 400, bob);
+  await Promise.all([upload(signed), upload(signed)]);
+  await upload(publicKeys(), 409);
+  const readKeys = () => request('/keys/query', {method:'POST', body:{device_keys:{'@alice:localhost':[]}}, token:bob});
+  assert.deepEqual((await readKeys()).device_keys['@alice:localhost'][aliceDevice], signed);
   const room = '!dm-fixture:localhost';
   const roomPath = `/rooms/${encodeURIComponent(room)}`;
   const noEncryption = await request(`${roomPath}/state/m.room.encryption/`, { token: bob, status: 404 });
@@ -74,6 +96,8 @@ try {
   const results = await Promise.all([send(alice, 'a', 'hello Bob'), send(alice, 'a', 'hello Bob')]);
   assert.equal(results[0].event_id, results[1].event_id);
   await stop(); await start();
+  assert.deepEqual((await readKeys()).device_keys['@alice:localhost'][aliceDevice], signed);
+  console.log('PASS: signed public device keys, owner authorization, retry and immutable identity across restart');
   const synced = await request(`/sync?since=${initial.next_batch}`, { token: bob });
   const timeline = synced.rooms.join[room].timeline.events;
   assert.deepEqual(timeline.map(e => e.content.body), ['hello Bob']);

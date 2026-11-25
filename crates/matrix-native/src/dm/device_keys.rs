@@ -1,0 +1,124 @@
+use super::*;
+use axum::routing::post;
+use base64::engine::general_purpose::STANDARD_NO_PAD;
+use ed25519_dalek::{Signature, VerifyingKey};
+use serde_json::Map;
+
+pub(super) fn routes() -> Router<Arc<App>> {
+    Router::new()
+        .route("/keys/upload", post(upload))
+        .route("/keys/query", post(query))
+}
+
+#[derive(Deserialize)]
+struct Upload {
+    device_keys: Option<Value>,
+    #[serde(default)]
+    one_time_keys: Map<String, Value>,
+    #[serde(default)]
+    fallback_keys: Map<String, Value>,
+}
+
+fn canonical_numbers(value: &Value) -> bool {
+    match value {
+        Value::Number(n) => n.as_i64().is_some_and(|i| (-9_007_199_254_740_991..=9_007_199_254_740_991).contains(&i)),
+        Value::Array(values) => values.iter().all(canonical_numbers),
+        Value::Object(entries) => entries.values().all(canonical_numbers),
+        _ => true,
+    }
+}
+
+fn device_signature(value: &Value, user_id: &str, device: &str) -> Result<String> {
+    let mut canonical = value.as_object().ok_or_else(invalid)?.clone();
+    if value["user_id"] != user_id || value["device_id"] != device || !canonical_numbers(value) {
+        return Err(invalid());
+    }
+    if !value["algorithms"].as_array().is_some_and(|items| !items.is_empty() && items.iter().all(Value::is_string)) {
+        return Err(invalid());
+    }
+    let signing_id = format!("ed25519:{device}");
+    let curve_id = format!("curve25519:{device}");
+    let decode = |value: &Value| STANDARD_NO_PAD.decode(value.as_str().ok_or_else(invalid)?).map_err(|_| invalid());
+    let signing_bytes: [u8; 32] = decode(&value["keys"][&signing_id])?.try_into().map_err(|_| invalid())?;
+    let curve_bytes: [u8; 32] = decode(&value["keys"][&curve_id])?.try_into().map_err(|_| invalid())?;
+    if curve_bytes == [0; 32] { return Err(invalid()); }
+    let signature = Signature::from_slice(&decode(&value["signatures"][user_id][&signing_id])?).map_err(|_| invalid())?;
+    let key = VerifyingKey::from_bytes(&signing_bytes).map_err(|_| invalid())?;
+    canonical.remove("unsigned");
+    canonical.remove("signatures");
+    let payload = serde_json::to_vec(&Value::Object(canonical).sort_for_signing()).map_err(|_| invalid())?;
+    key.verify_strict(&payload, &signature).map_err(|_| invalid())?;
+    Ok(B64.encode(Sha256::digest(payload)))
+}
+
+async fn upload(State(app): State<Arc<App>>, headers: HeaderMap, Json(body): Json<Upload>) -> Result<Json<Value>> {
+    let session = app.auth(&headers).await?;
+    if !body.one_time_keys.is_empty() || !body.fallback_keys.is_empty() {
+        return Err(Error(StatusCode::NOT_IMPLEMENTED, "M_UNRECOGNIZED", "One-time and fallback keys are not implemented by this fixture"));
+    }
+    if let Some(mut value) = body.device_keys {
+        let user_id = app.user_id(&session.user);
+        let payload_hash = device_signature(&value, &user_id, &session.device)?;
+        let key_id = format!("ed25519:{}",session.device);
+        let self_signature = value["signatures"][&user_id][&key_id].clone();
+        value["signatures"] = json!({ (user_id): {(key_id): self_signature} });
+        value.as_object_mut().ok_or_else(invalid)?.remove("unsigned");
+        let pk = format!("device-keys#{}", session.user);
+        let mut row = key(&pk, &session.device);
+        row.insert("json".into(), string(value.to_string()));
+        row.insert("payload_hash".into(), string(&payload_hash));
+        let written = app.db().await.put_item().table_name(&app.table).set_item(Some(row))
+            .condition_expression("attribute_not_exists(pk)").send().await;
+        if written.is_err() {
+            match app.read(&pk,&session.device).await? {
+                Some(row) if text(&row,"payload_hash") == Some(&payload_hash) => (),
+                Some(_) => return Err(Error(StatusCode::CONFLICT,"M_INVALID_PARAM","Device keys are already registered")),
+                None => return Err(unavailable()),
+            }
+        }
+    }
+    Ok(Json(json!({"one_time_key_counts":{}})))
+}
+
+#[derive(Deserialize)]
+struct QueryKeys { device_keys: HashMap<String, Vec<String>> }
+
+async fn query(State(app): State<Arc<App>>, headers: HeaderMap, Json(body): Json<QueryKeys>) -> Result<Json<Value>> {
+    app.auth(&headers).await?;
+    if body.device_keys.len() > 2 || body.device_keys.values().any(|ids| ids.len() > 32) { return Err(invalid()); }
+    let mut response = Map::new();
+    for (user_id, ids) in body.device_keys {
+        let Some(user) = ["alice", "bob"].into_iter().find(|user| app.user_id(user) == user_id) else { return Err(invalid()); };
+        let pk = format!("device-keys#{user}");
+        let mut devices = Map::new();
+        let too_many = || Error(StatusCode::BAD_REQUEST,"M_LIMIT_EXCEEDED","Too many test devices");
+        let mut rows = Vec::new();
+        if ids.is_empty() {
+            let page = app.db().await.query().table_name(&app.table).consistent_read(true)
+                .key_condition_expression("pk = :pk").expression_attribute_values(":pk",string(&pk))
+                .limit(33).send().await.map_err(|_| unavailable())?;
+            if page.items().len() > 32 || page.last_evaluated_key().is_some_and(|key| !key.is_empty()) { return Err(too_many()); }
+            rows = page.items.unwrap_or_default();
+        } else {
+            for id in ids {
+                if id.is_empty() || id.len() > 64 { return Err(invalid()); }
+                if let Some(row) = app.read(&pk,&id).await? { rows.push(row); }
+            }
+        }
+        for row in &rows {
+            let id = text(row,"sk").ok_or_else(unavailable)?;
+            let value = serde_json::from_str(text(row,"json").ok_or_else(unavailable)?).map_err(|_| unavailable())?;
+            devices.insert(id.to_owned(), value);
+        }
+        response.insert(user_id, Value::Object(devices));
+    }
+    Ok(Json(json!({"device_keys":response,"failures":{}})))
+}
+
+trait SortForSigning { fn sort_for_signing(self) -> Self; }
+impl SortForSigning for Value {
+    fn sort_for_signing(mut self) -> Self {
+        self.sort_all_objects();
+        self
+    }
+}
