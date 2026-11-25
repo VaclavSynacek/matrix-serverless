@@ -94,5 +94,22 @@ try {
     assert.ok(markers.every(marker => !JSON.stringify(events).includes(marker)));
     console.log('PASS: raw staging sync exposes ciphertext only, and rejects plaintext sends');
   }
+  if (createdRoom && process.env.DM_TEST_MODERATION === '1') {
+    const [creator,guest] = await Promise.all(users.map(tokenFor));
+    const roomPath = `/rooms/${encodeURIComponent(room)}`;
+    const target = {user_id:`@${users[1]}:${url.hostname}`};
+    const act = (verb,token,body={},status=200) => matrix(`${roomPath}/${verb}`,{method:'POST',token,body,status});
+    await act('kick',creator,target);
+    await matrix(`${roomPath}/messages?dir=b`,{token:guest,status:403});
+    await act('ban',creator,target);
+    await act('join',guest,{},403);
+    await act('invite',creator,target,403);
+    await act('unban',creator,target);
+    await act('invite',creator,target);
+    await act('join',guest);
+    await act('leave',guest);
+    assert.equal((await matrix('/sync',{token:guest})).rooms.leave[room].timeline.events[0].content.membership,'leave');
+    console.log('PASS: staged kick, ban, unban, re-invite, leave and history access enforcement');
+  }
   console.log('PASS: unmodified matrix-commander-rs 0.13.0 logged in and exchanged messages both ways against staging' + (encrypted ? ' with encryption' : ''));
 } finally { await rm(work,{recursive:true,force:true}); }
