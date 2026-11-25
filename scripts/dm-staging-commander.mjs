@@ -89,7 +89,7 @@ try {
     assert.equal(plainly.status,400,'The encrypted room must reject plaintext');
     const raw = await fetch(`${url.origin}/_matrix/client/v3/sync`, {redirect:'error',signal:AbortSignal.timeout(15000),headers});
     assert.equal(raw.status,200);
-    const events = (await raw.json()).rooms.join[room].timeline.events;
+    const events = (await raw.json()).rooms.join[room].timeline.events.filter(event=>event.type!=='m.room.member');
     assert.ok(events.length >= 2 && events.every(e => e.type === 'm.room.encrypted' && typeof e.content.ciphertext === 'string'));
     assert.ok(markers.every(marker => !JSON.stringify(events).includes(marker)));
     console.log('PASS: raw staging sync exposes ciphertext only, and rejects plaintext sends');

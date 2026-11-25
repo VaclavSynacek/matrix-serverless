@@ -68,6 +68,24 @@ fn reverse_membership(user: &str, room: &RoomId, status: &str, sender: &str) -> 
     row
 }
 
+async fn append_membership(app: &App,room: &RoomId,entries: Vec<Value>,actions: &mut Vec<TransactWriteItem>) -> Result<()> {
+    let pk = room_partition(room);
+    let old = app.head(&pk).await?;
+    let next = old.checked_add(entries.len() as u64).ok_or_else(unavailable)?;
+    let update = Update::builder().table_name(&app.table).set_key(Some(key(&pk,"head")))
+        .update_expression("SET seq = :next").expression_attribute_values(":next",number(next));
+    let update = if old == 0 { update.condition_expression("attribute_not_exists(pk)") } else {
+        update.condition_expression("seq = :old").expression_attribute_values(":old",number(old))
+    }.build().map_err(|_|unavailable())?;
+    actions.push(TransactWriteItem::builder().update(update).build());
+    for (index,event) in entries.into_iter().enumerate() {
+        let mut row = key(&pk,&event_key(old+index as u64+1));
+        row.insert("json".into(),string(event.to_string()));
+        actions.push(insert(app,row)?);
+    }
+    Ok(())
+}
+
 fn membership(user: &str, room: &RoomId, status: &str) -> Item {
     let mut row = key(&user_partition(user),room.as_str());
     row.insert("membership".into(),string(status));
@@ -86,6 +104,8 @@ pub(super) async fn create(State(app): State<Arc<App>>, headers: HeaderMap, Json
     let room = RoomId::parse(format!("!{}:{}",random()?,app.server)).map_err(|_| unavailable())?;
     let mut actions = vec![roster_check(&app,&session.user).await?, reserve_slot(&app,&user_partition(&session.user),ROOM_LIMIT)?, insert(&app,membership(&session.user,&room,"join"))?,
         insert(&app,reverse_membership(&session.user,&room,"join",&session.user))?];
+    let created_at = now_ms();
+    let mut history = vec![member_event(&app,&room,&session.user,created_at,&reverse_membership(&session.user,&room,"join",&session.user))?];
     let mut invitees = std::collections::BTreeSet::new();
     for id in &body.invite {
         let id = UserId::parse(id.as_str()).map_err(|_|invalid())?;
@@ -94,15 +114,18 @@ pub(super) async fn create(State(app): State<Arc<App>>, headers: HeaderMap, Json
         actions.push(roster_check(&app,&user).await?);
         actions.push(reserve_slot(&app,&user_partition(&user),ROOM_LIMIT)?);
         actions.push(insert(&app,membership(&user,&room,"invite"))?);
-        actions.push(insert(&app,reverse_membership(&user,&room,"invite",&session.user))?);
+        let row = reverse_membership(&user,&room,"invite",&session.user);
+        history.push(member_event(&app,&room,&user,created_at,&row)?);
+        actions.push(insert(&app,row)?);
     }
     let mut count = key(&reverse_partition(&room),"#count");
     count.insert("room_count".into(),number((1+invitees.len()) as u64));
     actions.push(insert(&app,count)?);
     let mut state = key(&room_partition(&room),"state");
-    let data = json!({"creator":session.user,"name":body.name,"topic":body.topic,"is_direct":body.is_direct,"created_at":now_ms()});
+    let data = json!({"creator":session.user,"name":body.name,"topic":body.topic,"is_direct":body.is_direct,"created_at":created_at});
     state.insert("json".into(),string(data.to_string()));
     actions.push(insert(&app,state)?);
+    append_membership(&app,&room,history,&mut actions).await?;
     app.db().await.transact_write_items().set_transact_items(Some(actions)).send().await.map_err(|_|unavailable())?;
     Ok(Json(json!({"room_id":room})))
 }
@@ -111,12 +134,33 @@ pub(super) async fn create(State(app): State<Arc<App>>, headers: HeaderMap, Json
 #[serde(deny_unknown_fields)]
 pub(super) struct Invite { user_id: String }
 
+fn power(app: &App,state: &Room,user: &str) -> i64 {
+    match state.metadata_events.get("m.room.power_levels") {
+        None if state.creator == user => 100,
+        Some(event) => event["content"]["users"][app.user_id(user)].as_i64().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+fn authority(app: &App,room: &RoomId,actor: &str,row: &Item,action: &str, target: Option<&str>) -> Result<TransactWriteItem> {
+    let original = text(row,"json").ok_or_else(unavailable)?;
+    let state: Room = serde_json::from_str(original).map_err(|_|unavailable())?;
+    let level = power(app,&state,actor);
+    if target.is_some_and(|user|power(app,&state,user)>=level) { return Err(forbidden()); }
+    let minimum = if action == "invite" || action == "moderate" { 50 } else { 100 };
+    if level < minimum { return Err(forbidden()); }
+    let check = ConditionCheck::builder().table_name(&app.table).set_key(Some(key(&room_partition(room),"state")))
+        .condition_expression("#data = :expected").expression_attribute_names("#data","json")
+        .expression_attribute_values(":expected",string(original)).build().map_err(|_|unavailable())?;
+    Ok(TransactWriteItem::builder().condition_check(check).build())
+}
+
 pub(super) async fn invite(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): Path<String>, Json(body): Json<Invite>) -> Result<Json<Value>> {
     let session = app.auth(&headers).await?;
     let room = RoomId::parse(id).map_err(|_| invalid())?;
     if !app.read(&user_partition(&session.user),room.as_str()).await?.is_some_and(|row| text(&row,"membership") == Some("join")) { return Err(forbidden()); }
-    let state = read_room(&app,&room).await?;
-    if state.creator != session.user { return Err(forbidden()); }
+    let state = app.read(&room_partition(&room),"state").await?.ok_or_else(not_found)?;
+    let permission = authority(&app,&room,&session.user,&state,"invite",None)?;
     let id = UserId::parse(body.user_id).map_err(|_| invalid())?;
     let user = local_user(&app,&id)?;
     let check = roster_check(&app,user).await?;
@@ -131,21 +175,26 @@ pub(super) async fn invite(State(app): State<Arc<App>>, headers: HeaderMap, Path
             _ => return Err(forbidden()),
         }
     }
-    let result = app.db().await.transact_write_items().transact_items(check)
-        .transact_items(roster_check(&app,&session.user).await?)
-        .transact_items(membership_check(&app,&room,&session.user)?)
-        .transact_items(reserve_slot(&app,&user_partition(user),ROOM_LIMIT)?)
-        .transact_items(reserve_slot(&app,&reverse_partition(&room),1+INVITE_LIMIT)?)
-        .transact_items(insert(&app,reverse_membership(user,&room,"invite",&session.user))?)
-        .transact_items(insert(&app,membership(user,&room,"invite"))?).send().await;
-    if result.is_err() {
+    let mut row = reverse_membership(user,&room,"invite",&session.user);
+    let now = now_ms();
+    let event_id = format!("${}",random()?);
+    row.insert("event_id".into(),string(event_id));
+    row.insert("event_ts".into(),number(now));
+    let event = member_event(&app,&room,user,now,&row)?;
+    let base = vec![check,permission,roster_check(&app,&session.user).await?,membership_check(&app,&room,&session.user)?,
+        reserve_slot(&app,&user_partition(user),ROOM_LIMIT)?,reserve_slot(&app,&reverse_partition(&room),1+INVITE_LIMIT)?,
+        insert(&app,row)?,insert(&app,membership(user,&room,"invite"))?];
+    for attempt in 0..6 {
+        let mut actions = base.clone();
+        append_membership(&app,&room,vec![event.clone()],&mut actions).await?;
+        if app.db().await.transact_write_items().set_transact_items(Some(actions)).send().await.is_ok() { return Ok(Json(json!({}))); }
         match app.read(&user_partition(user),room.as_str()).await?.as_ref().and_then(|row|text(row,"membership")) {
-            Some("invite") => (),
+            Some("invite") => return Ok(Json(json!({}))),
             Some(_) => return Err(forbidden()),
-            None => return Err(unavailable()),
+            None => tokio::time::sleep(Duration::from_millis(20*(attempt+1))).await,
         }
     }
-    Ok(Json(json!({})))
+    Err(unavailable())
 }
 
 pub(super) async fn join(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): Path<String>) -> Result<Json<Value>> {
@@ -183,12 +232,28 @@ async fn transition(app: &App, actor: &Session, room: &RoomId, user: &str, old: 
         TransactWriteItem::builder().update(update(&pk,room.as_str())?).build(),
         TransactWriteItem::builder().update(update(&reverse_partition(room),user)?).build()];
     if require_owner {
-        if actor.user == user || read_room(app,room).await?.creator != actor.user { return Err(forbidden()); }
+        if actor.user == user { return Err(forbidden()); }
+        let state = app.read(&room_partition(room),"state").await?.ok_or_else(not_found)?;
+        actions.push(authority(app,room,&actor.user,&state,if next == "invite" { "invite" } else { "moderate" },(next!="invite").then_some(user))?);
         actions.push(membership_check(app,room,&actor.user)?);
     }
-    let result = app.db().await.transact_write_items().set_transact_items(Some(actions)).send().await;
-    if result.is_err() && !app.read(&pk,room.as_str()).await?.is_some_and(|row| text(&row,"membership") == Some(next)) { return Err(forbidden()); }
-    Ok(())
+    let mut event_row = reverse_membership(user,room,next,&actor.user);
+    event_row.insert("event_id".into(),string(&change_id));
+    event_row.insert("event_ts".into(),number(timestamp));
+    event_row.insert("reason".into(),string(reason.unwrap_or_default()));
+    let event = member_event(app,room,user,timestamp,&event_row)?;
+    for attempt in 0..6 {
+        let mut transaction = actions.clone();
+        append_membership(app,room,vec![event.clone()],&mut transaction).await?;
+        if app.db().await.transact_write_items().set_transact_items(Some(transaction)).send().await.is_ok() { return Ok(()); }
+        let current = app.read(&pk,room.as_str()).await?;
+        match current.as_ref().and_then(|row|text(row,"membership")) {
+            Some(status) if status == next => return Ok(()),
+            Some(status) if status == old => tokio::time::sleep(Duration::from_millis(20*(attempt+1))).await,
+            _ => return Err(forbidden()),
+        }
+    }
+    Err(unavailable())
 }
 
 pub(super) async fn leave(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): Path<String>) -> Result<Json<Value>> {
@@ -209,8 +274,9 @@ pub(super) struct Moderate { user_id: String, reason: Option<String> }
 async fn moderate(app: &App, headers: &HeaderMap, id: String, body: Moderate, action: &str) -> Result<Json<Value>> {
     let actor = app.auth(headers).await?;
     let room = RoomId::parse(id).map_err(|_|invalid())?;
-    if !app.read(&user_partition(&actor.user),room.as_str()).await?.is_some_and(|row|text(&row,"membership")==Some("join"))
-        || read_room(app,&room).await?.creator != actor.user { return Err(forbidden()); }
+    if !app.read(&user_partition(&actor.user),room.as_str()).await?.is_some_and(|row|text(&row,"membership")==Some("join")) { return Err(forbidden()); }
+    let state = app.read(&room_partition(&room),"state").await?.ok_or_else(not_found)?;
+    authority(app,&room,&actor.user,&state,"moderate",None)?;
     let id = UserId::parse(body.user_id).map_err(|_|invalid())?;
     let user = local_user(app,&id)?;
     if user == actor.user || body.reason.as_ref().is_some_and(|reason|reason.len()>512) { return Err(invalid()); }
@@ -325,11 +391,23 @@ pub(super) async fn put_state(State(app): State<Arc<App>>, headers: HeaderMap, P
     let (_,experimental) = authorized_partition(&app,&session,&room).await?;
     if !experimental { return Err(forbidden()); }
     let room = RoomId::parse(room).map_err(|_|invalid())?;
-    let (field,limit) = match kind.as_str() {
-        "m.room.name" => ("name",255), "m.room.topic" => ("topic",1024),
+    let field = match kind.as_str() {
+        "m.room.name" | "m.room.topic" => {
+            let (field,limit) = if kind=="m.room.name" { ("name",255) } else { ("topic",1024) };
+            if !content.get(field).and_then(Value::as_str).is_some_and(|s|s.len()<=limit) { return Err(invalid()); }
+            Some(field)
+        },
+        "m.room.power_levels" => {
+            let users = content.get("users").and_then(Value::as_object).ok_or_else(invalid)?;
+            if users.is_empty() || users.len()>INVITE_LIMIT+1 || !users.values().any(|level|level.as_i64()==Some(100)) { return Err(invalid()); }
+            let members = joined_users(&app,&room).await?;
+            for (id,level) in users {
+                if !level.as_i64().is_some_and(|level|(0..=100).contains(&level)) || !members.iter().any(|user|app.user_id(user)==*id) { return Err(invalid()); }
+            }
+            None
+        },
         _ => return Err(forbidden()),
     };
-    let Some(value) = content.get(field).and_then(Value::as_str).filter(|s|s.len()<=limit) else { return Err(invalid()); };
     if content.as_object().is_none_or(|data|data.len()!=1) { return Err(invalid()); }
     let pk = room_partition(&room);
     let event_id = format!("${}",random()?);
@@ -337,8 +415,9 @@ pub(super) async fn put_state(State(app): State<Arc<App>>, headers: HeaderMap, P
         let row = app.read(&pk,"state").await?.ok_or_else(not_found)?;
         let old = text(&row,"json").ok_or_else(unavailable)?;
         let mut state: Value = serde_json::from_str(old).map_err(|_|unavailable())?;
-        if state["creator"] != session.user { return Err(forbidden()); }
-        state[field] = json!(value);
+        // The update below compares the same JSON field checked for permission.
+        authority(&app,&room,&session.user,&row,"state",None)?;
+        if let Some(field) = field { state[field] = content[field].clone(); }
         state["metadata_events"][&kind] = json!({"type":kind,"state_key":"","sender":app.user_id(&session.user),
             "content":content,"event_id":event_id,"origin_server_ts":now_ms()});
         let change = Update::builder().table_name(&app.table).set_key(Some(key(&pk,"state")))

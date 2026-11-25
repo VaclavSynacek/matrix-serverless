@@ -210,7 +210,8 @@ try {
       assert.equal(tail.events.length,8);
       assert.equal(tail.limited,true);
       const older = await request(`${path}/messages?dir=b&from=${encodeURIComponent(tail.prev_batch)}`,{token:bob});
-      assert.deepEqual(older.chunk.map(e=>e.content.ciphertext),['encrypted-0','first']);
+      assert.deepEqual(older.chunk.filter(e=>e.type==='m.room.encrypted').map(e=>e.content.ciphertext),['encrypted-0','first']);
+      assert.deepEqual(older.chunk.filter(e=>e.type==='m.room.member' && e.state_key==='@bob:localhost').map(e=>e.content.membership),['join','invite']);
       assert.equal((await request(`/sync?since=${encodeURIComponent(delta.next_batch)}`,{token:bob})).rooms.join[newRoom],undefined);
       await invite(alice,'@charlie:localhost');
       await join(current);
@@ -223,7 +224,7 @@ try {
         const entry = (await request('/sync',{token})).rooms.join[newRoom];
         assert.ok(entry.state.events.some(e => e.type==='m.room.encryption' && e.content.algorithm==='m.megolm.v1.aes-sha2'));
       }
-      assert.equal((await request(`${path}/messages?dir=b`,{token:bob})).chunk.length,10);
+      assert.equal((await request(`${path}/messages?dir=b&limit=50`,{token:bob})).chunk.filter(e=>e.type==='m.room.encrypted').length,10);
       console.log('PASS: private rooms, gated membership, ciphertext-only sends, duplicate retry, incremental sync and durable back-pagination');
       const updateState = (token,kind,body,status=200) => request(`${path}/state/${kind}/`,{method:'PUT',token,body,status});
       const priorState = (await request('/sync',{token:bob})).next_batch;
@@ -339,8 +340,9 @@ try {
     if (encryptedCommander) {
       const freshBob = await login(clients[1],passwords[clients[1]]);
       const timeline = (await request('/sync',{token:freshBob.access_token})).rooms.join[targetRoom].timeline.events;
-      assert.equal(timeline.length, 2);
-      assert.ok(timeline.every(event => event.type === 'm.room.encrypted'));
+      const messages = timeline.filter(event=>event.type!=='m.room.member');
+      assert.equal(messages.length, 2);
+      assert.ok(messages.every(event => event.type === 'm.room.encrypted'));
       assert.ok(!JSON.stringify(timeline).includes('hello from matrix-commander-rs'));
     }
     console.log(`PASS: unmodified matrix-commander-rs logged in, sent, and read a message${encryptedCommander ? ' with encryption' : ''}`);
