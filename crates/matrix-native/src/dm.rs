@@ -39,19 +39,23 @@ fn digest(s: &str) -> String { B64.encode(Sha256::digest(s.as_bytes())) }
 fn key(pk: &str, sk: &str) -> Item { Item::from([("pk".into(), string(pk)), ("sk".into(), string(sk))]) }
 fn member(user: &str) -> bool { matches!(user, "alice" | "bob") }
 
-struct App { table: String, server: String, client: OnceCell<Client>, passwords: Arc<Semaphore> }
+struct App { table: String, server: String, encrypted: bool, client: OnceCell<Client>, passwords: Arc<Semaphore> }
 impl App {
     async fn db(&self) -> &Client {
         self.client.get_or_init(|| async { Client::new(crate::shared_aws_config().await) }).await
     }
     fn user_id(&self, user: &str) -> String { format!("@{user}:{}",self.server) }
-    fn room_id(&self) -> String { format!("!dm-fixture:{}",self.server) }
+    fn room_id(&self) -> String {
+        let localpart = if self.encrypted { "dm-encrypted-fixture" } else { "dm-fixture" };
+        format!("!{localpart}:{}",self.server)
+    }
+    fn room_partition(&self) -> &'static str { if self.encrypted { "room#encrypted" } else { "room" } }
     async fn read(&self, pk: &str, sk: &str) -> Result<Option<Item>> {
         Ok(self.db().await.get_item().table_name(&self.table).set_key(Some(key(pk,sk)))
             .consistent_read(true).send().await.map_err(|_| unavailable())?.item)
     }
     async fn head(&self) -> Result<u64> {
-        self.read("room", "head").await?.map_or(Ok(0), |row| integer(&row,"seq").ok_or_else(unavailable))
+        self.read(self.room_partition(), "head").await?.map_or(Ok(0), |row| integer(&row,"seq").ok_or_else(unavailable))
     }
     async fn auth(&self, headers: &HeaderMap) -> Result<Session> {
         let token = headers.get("authorization").ok_or(Error(StatusCode::UNAUTHORIZED,"M_MISSING_TOKEN","Missing access token"))?
@@ -71,7 +75,7 @@ impl App {
         loop {
             let page = self.db().await.query().table_name(&self.table).consistent_read(true)
                 .key_condition_expression("pk = :pk AND sk BETWEEN :lo AND :hi")
-                .expression_attribute_values(":pk",string("room"))
+                .expression_attribute_values(":pk",string(self.room_partition()))
                 .expression_attribute_values(":lo",string(event_key(after + 1)))
                 .expression_attribute_values(":hi",string(event_key(upper)))
                 .set_exclusive_start_key(next).send().await.map_err(|_| unavailable())?;
@@ -149,9 +153,17 @@ async fn whoami(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Json<
 async fn send(State(app): State<Arc<App>>, headers: HeaderMap, Path((room, kind, txn)): Path<(String,String,String)>, Json(content): Json<Value>) -> Result<Json<Value>> {
     let session = app.auth(&headers).await?;
     if room != app.room_id() { return Err(forbidden()); }
-    if kind != "m.room.message" || txn.is_empty() || txn.len() > 128 || content.get("msgtype").and_then(Value::as_str) != Some("m.text")
-        || !content.get("body").and_then(Value::as_str).is_some_and(|body| body.len() <= 4096) || content.to_string().len() > 8192 { return Err(invalid()); }
-    let txn_key = format!("{}#{}", session.id, digest(&txn));
+    let bounded_string = |field: &str, limit| content[field].as_str().is_some_and(|value| !value.is_empty() && value.len() <= limit);
+    let valid_content = if app.encrypted {
+        kind == "m.room.encrypted" && content["algorithm"] == "m.megolm.v1.aes-sha2"
+            && bounded_string("ciphertext", 7800) && bounded_string("session_id", 128)
+            && content.get("body").is_none()
+    } else {
+        kind == "m.room.message" && content["msgtype"] == "m.text" && bounded_string("body",4096)
+    };
+    if !valid_content || txn.is_empty() || txn.len() > 128 || content.to_string().len() > 8192 { return Err(invalid()); }
+    let txn_key = if app.encrypted { format!("{}#encrypted#{}",session.id,digest(&txn)) }
+        else { format!("{}#{}",session.id,digest(&txn)) };
     let event_id = format!("${}", random()?);
     for attempt in 0..5 {
         if let Some(row) = app.read("txn", &txn_key).await? {
@@ -159,12 +171,12 @@ async fn send(State(app): State<Arc<App>>, headers: HeaderMap, Path((room, kind,
         }
         let head = app.head().await?;
         let seq = head.checked_add(1).ok_or_else(unavailable)?;
-        let update = Update::builder().table_name(&app.table).set_key(Some(key("room","head")))
+        let update = Update::builder().table_name(&app.table).set_key(Some(key(app.room_partition(),"head")))
             .update_expression("SET seq = :next")
             .condition_expression(if head == 0 { "attribute_not_exists(pk)" } else { "seq = :old" })
             .expression_attribute_values(":next", number(seq));
         let update = if head == 0 { update } else { update.expression_attribute_values(":old",number(head)) };
-        let mut event = key("room", &event_key(seq));
+        let mut event = key(app.room_partition(), &event_key(seq));
         event.insert("json".into(), string(json!({"type":kind,"content":content,"event_id":event_id,"sender":app.user_id(&session.user),"origin_server_ts":now_ms()}).to_string()));
         event.insert("txn_scope".into(), string(&session.id));
         event.insert("txn_id".into(), string(&txn));
@@ -196,10 +208,17 @@ fn room_state(app: &App) -> Vec<Value> {
         "event_id":format!("$fixture-{id}"),"origin_server_ts":0
     });
     let bob = app.user_id("bob");
-    vec![event("create","m.room.create","",&alice,json!({"creator":alice,"room_version":"6","m.federate":false})),
+    let mut events = vec![event("create","m.room.create","",&alice,json!({"creator":alice,"room_version":"6","m.federate":false})),
         event("alice","m.room.member",&alice,&alice,json!({"membership":"join","displayname":"Alice"})),
         event("bob","m.room.member",&bob,&bob,json!({"membership":"join","displayname":"Bob"})),
-        event("name","m.room.name","",&alice,json!({"name":"Alice & Bob (test only)"}))]
+        event("name","m.room.name","",&alice,json!({"name":"Alice & Bob (test only)"}))];
+    if app.encrypted {
+        events.push(event("encryption","m.room.encryption","",&alice,json!({"algorithm":"m.megolm.v1.aes-sha2"})));
+        for state in &mut events {
+            if let Some(id) = state["event_id"].as_str() { state["event_id"] = json!(format!("{id}-encrypted")); }
+        }
+    }
+    events
 }
 async fn state_all(State(app): State<Arc<App>>, headers: HeaderMap, Path(room): Path<String>) -> Result<Json<Value>> {
     app.auth(&headers).await?;
@@ -230,11 +249,12 @@ async fn sync(State(app): State<Arc<App>>, headers: HeaderMap, Query(query): Que
     let session = app.auth(&headers).await?;
     let initial = query.since.is_none();
     let full = initial || query.full_state.unwrap_or(false);
+    let cursor_kind = if app.encrypted { "sync-encrypted" } else { "sync" };
     let (since, inbox_since) = match query.since.as_deref() {
         None => (0,0),
         Some(token) => match token.split_once('~') {
-            Some((room,inbox)) => (session.parse("sync",room)?,session.parse("inbox",inbox)?),
-            None => (session.parse("sync",token)?,0),
+            Some((room,inbox)) => (session.parse(cursor_kind,room)?,session.parse("inbox",inbox)?),
+            None => (session.parse(cursor_kind,token)?,0),
         },
     };
     let (mut head,mut inbox_head) = tokio::try_join!(app.head(),to_device::head(&app,&session))?;
@@ -255,7 +275,7 @@ async fn sync(State(app): State<Arc<App>>, headers: HeaderMap, Query(query): Que
     app.auth(&headers).await?;
     // Store all inbox entries in the disposable fixture. Only a client that
     // received the response can advance its signed position. No TTL or garbage collection.
-    let cursor = format!("{}~{}",session.cursor("sync",head),session.cursor("inbox",inbox_end));
+    let cursor = format!("{}~{}",session.cursor(cursor_kind,head),session.cursor("inbox",inbox_end));
     Ok(Json(json!({"next_batch":cursor,"rooms":{"join":joined},"to_device":{"events":events},"device_one_time_keys_count":{"signed_curve25519":count}})))
 }
 
@@ -279,7 +299,8 @@ async fn messages(State(app): State<Arc<App>>, headers: HeaderMap, Path(room): P
 }
 
 pub(crate) fn router(table: String, server: String) -> Router {
-    let state = Arc::new(App {table,server,client:OnceCell::new(),passwords:Arc::new(Semaphore::new(2))});
+    let encrypted = std::env::var("MATRIX_DM_ENCRYPTED").is_ok_and(|value| value == "true");
+    let state = Arc::new(App {table,server,encrypted,client:OnceCell::new(),passwords:Arc::new(Semaphore::new(2))});
     let api = device_keys::routes()
         .route("/login", get(|| async { Json(json!({"flows":[{"type":"m.login.password"}]})) }).post(login))
         .route("/account/whoami", get(whoami))

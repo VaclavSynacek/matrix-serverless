@@ -17,9 +17,10 @@ let server;
 let profiles;
 const interactive = process.argv.includes('--interactive');
 const commander = process.argv.includes('--commander');
+let encrypted = false;
 if (interactive && commander) throw Error('Choose --interactive or --commander, not both');
 async function start() {
-  server = spawn(process.execPath, ['bootstrap/index.js'], { env: { ...localAws, AWS_LAMBDA_HTTP_ENDPOINT: '127.0.0.1:31988', MATRIX_DM_TABLE: table, MATRIX_DM_SERVER: serverName, ...(commander && { MATRIX_DM_TRACE_LOCAL: '1' }) }, stdio: 'inherit' });
+  server = spawn(process.execPath, ['bootstrap/index.js'], { env: { ...localAws, AWS_LAMBDA_HTTP_ENDPOINT: '127.0.0.1:31988', MATRIX_DM_TABLE: table, MATRIX_DM_SERVER: serverName, MATRIX_DM_ENCRYPTED: String(encrypted), ...(commander && { MATRIX_DM_TRACE_LOCAL: '1' }) }, stdio: 'inherit' });
   for (let i = 0; i < 60; i++) {
     if (server.exitCode !== null) throw Error('DM server exited');
     try { if ((await fetch(base + '/health/live', { signal: AbortSignal.timeout(1000) })).ok) return; } catch {}
@@ -156,6 +157,24 @@ try {
     const received = run('bob', '--listen', 'tail', '--tail', '10');
     assert.match(received, /hello from matrix-commander-rs/);
     console.log('PASS: unmodified matrix-commander-rs logged in, sent, and read a message');
+  }
+  if (process.argv.includes('--encrypted-room')) {
+    await stop();
+    encrypted = true;
+    await start();
+    const encryptedRoom = '!dm-encrypted-fixture:localhost';
+    const encryptedPath = `/rooms/${encodeURIComponent(encryptedRoom)}`;
+    const snapshot = await request('/sync', {token:bob});
+    assert.deepEqual(Object.keys(snapshot.rooms.join),[encryptedRoom]);
+    assert.deepEqual(snapshot.rooms.join[encryptedRoom].timeline.events,[]);
+    assert.equal((await request(`${encryptedPath}/state/m.room.encryption`, {token:bob})).algorithm,'m.megolm.v1.aes-sha2');
+    await request(`${roomPath}/messages?dir=b`, {token:bob,status:403});
+    await send(alice,'plaintext-rejected','must not be stored',encryptedPath,400);
+    const ciphertext = {algorithm:'m.megolm.v1.aes-sha2',ciphertext:'opaque fixture value, not real Megolm',session_id:'fixture'};
+    await request(`${encryptedPath}/send/m.room.encrypted/one`, {method:'PUT',token:alice,body:ciphertext});
+    const next = await request(`/sync?since=${encodeURIComponent(snapshot.next_batch)}`, {token:bob});
+    assert.deepEqual(next.rooms.join[encryptedRoom].timeline.events.map(e => [e.type,e.content]),[['m.room.encrypted',ciphertext]]);
+    console.log('PASS: encrypted fixture exposes separate room state, rejects plaintext and persists opaque ciphertext');
   }
   if (interactive) {
     mkdirSync('artifacts', { recursive: true });
