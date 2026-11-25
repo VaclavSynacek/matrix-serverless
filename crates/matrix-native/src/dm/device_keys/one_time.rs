@@ -94,7 +94,8 @@ async fn consume(app: &App, user: &str, device: &str) -> Result<Option<(String,V
 pub(super) struct Claim { one_time_keys: HashMap<String,HashMap<String,String>> }
 
 pub(super) async fn claim(State(app): State<Arc<App>>, headers: HeaderMap, Json(body): Json<Claim>) -> Result<Json<Value>> {
-    app.auth(&headers).await?;
+    let session = app.auth(&headers).await?;
+    if !member(&session.user) { return Err(forbidden()); }
     if body.one_time_keys.len() > 2 { return Err(invalid()); }
     let mut requests = Vec::new();
     for (user_id, devices) in body.one_time_keys {

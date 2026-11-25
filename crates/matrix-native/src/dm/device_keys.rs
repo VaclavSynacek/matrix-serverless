@@ -64,6 +64,7 @@ fn device_signature(value: &Value, user_id: &str, device: &str) -> Result<String
 
 async fn upload(State(app): State<Arc<App>>, headers: HeaderMap, Json(body): Json<Upload>) -> Result<Json<Value>> {
     let session = app.auth(&headers).await?;
+    if !member(&session.user) { return Err(forbidden()); }
     if !body.fallback_keys.is_empty() {
         return Err(Error(StatusCode::NOT_IMPLEMENTED, "M_UNRECOGNIZED", "Fallback keys are not implemented by this fixture"));
     }
@@ -114,7 +115,8 @@ async fn upload(State(app): State<Arc<App>>, headers: HeaderMap, Json(body): Jso
 struct QueryKeys { device_keys: HashMap<String, Vec<String>> }
 
 async fn query(State(app): State<Arc<App>>, headers: HeaderMap, Json(body): Json<QueryKeys>) -> Result<Json<Value>> {
-    app.auth(&headers).await?;
+    let session = app.auth(&headers).await?;
+    if !member(&session.user) { return Err(forbidden()); }
     if body.device_keys.len() > 2 || body.device_keys.values().any(|ids| ids.len() > 32) { return Err(invalid()); }
     let mut response = Map::new();
     for (user_id, ids) in body.device_keys {

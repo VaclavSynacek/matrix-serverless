@@ -51,6 +51,19 @@ resource "aws_iam_role_policy" "dm_test" {
   ] })
 }
 
+variable "users" {
+  description = "Managed Matrix account roster. Null selects the legacy Alice/Bob staging fixture only."
+  type        = map(object({ display_name = string }))
+  default     = null
+}
+
+module "users" {
+  count      = var.dm_test_server_name != null && var.users != null ? 1 : 0
+  source     = "../modules/users"
+  table_name = aws_dynamodb_table.dm_test[0].name
+  users      = var.users
+}
+
 variable "dm_test_password_hashes" {
   description = "Argon2id verifiers for generated, disposable Alice and Bob passwords. Verifiers are stored in local OpenTofu state; never reuse real passwords."
   type        = map(string)
@@ -59,7 +72,7 @@ variable "dm_test_password_hashes" {
 }
 
 resource "aws_dynamodb_table_item" "dm_test_account" {
-  for_each   = var.dm_test_server_name == null ? toset([]) : toset(["alice", "bob"])
+  for_each   = var.dm_test_server_name == null || var.users != null ? toset([]) : toset(["alice", "bob"])
   table_name = aws_dynamodb_table.dm_test[0].name
   hash_key   = aws_dynamodb_table.dm_test[0].hash_key
   range_key  = aws_dynamodb_table.dm_test[0].range_key

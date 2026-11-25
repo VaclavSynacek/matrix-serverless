@@ -39,7 +39,7 @@ fn digest(s: &str) -> String { B64.encode(Sha256::digest(s.as_bytes())) }
 fn key(pk: &str, sk: &str) -> Item { Item::from([("pk".into(), string(pk)), ("sk".into(), string(sk))]) }
 fn member(user: &str) -> bool { matches!(user, "alice" | "bob") }
 
-struct App { table: String, server: String, encrypted: bool, client: OnceCell<Client>, passwords: Arc<Semaphore> }
+struct App { table: String, server: String, encrypted: bool, managed_users: bool, client: OnceCell<Client>, passwords: Arc<Semaphore> }
 impl App {
     async fn db(&self) -> &Client {
         self.client.get_or_init(|| async { Client::new(crate::shared_aws_config().await) }).await
@@ -57,6 +57,12 @@ impl App {
     async fn head(&self) -> Result<u64> {
         self.read(self.room_partition(), "head").await?.map_or(Ok(0), |row| integer(&row,"seq").ok_or_else(unavailable))
     }
+    async fn credential(&self, user: &str) -> Result<Option<Item>> {
+        if !self.managed_users { return self.read("account",user).await; }
+        let Some(roster) = self.read("roster",user).await? else { return Ok(None); };
+        let activation = text(&roster,"activation").ok_or_else(unavailable)?;
+        Ok(self.read("credential",user).await?.filter(|row| text(row,"activation") == Some(activation)))
+    }
     async fn auth(&self, headers: &HeaderMap) -> Result<Session> {
         let token = headers.get("authorization").ok_or(Error(StatusCode::UNAUTHORIZED,"M_MISSING_TOKEN","Missing access token"))?
             .to_str().ok().and_then(|s| s.strip_prefix("Bearer ")).filter(|s| s.len() == 43).ok_or_else(unknown_token)?;
@@ -65,7 +71,11 @@ impl App {
         if integer(&row,"expires").unwrap_or(0) <= now_ms()/1000 { return Err(unknown_token()); }
         let field = |k| text(&row,k).map(str::to_owned).ok_or_else(unavailable);
         let user = field("user")?;
-        if !member(&user) { return Err(forbidden()); }
+        if self.managed_users {
+            let current = self.credential(&user).await?.ok_or_else(unknown_token)?;
+            let epoch = text(&current,"epoch").ok_or_else(unavailable)?;
+            if text(&row,"epoch") != Some(epoch) { return Err(unknown_token()); }
+        } else if !member(&user) { return Err(forbidden()); }
         Ok(Session { id, user, device:field("device")?, secret:field("cursor_secret")? })
     }
     async fn events(&self, after: u64, upper: u64, session: &Session) -> Result<Vec<Value>> {
@@ -122,9 +132,10 @@ async fn login(State(app): State<Arc<App>>, Json(body): Json<Login>) -> Result<J
         Some(_) => return Err(forbidden()), None => body.user.ok_or_else(forbidden)?,
     };
     let user = user.strip_prefix('@').and_then(|s| s.strip_suffix(&format!(":{}",app.server))).unwrap_or(&user).to_owned();
-    if !member(&user) { return Err(forbidden()); }
+    if user.is_empty() || user.len() > 64 || !user.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._=-".contains(&b))
+        || (!app.managed_users && !member(&user)) { return Err(forbidden()); }
     let permit = app.passwords.clone().try_acquire_owned().map_err(|_| Error(StatusCode::TOO_MANY_REQUESTS,"M_LIMIT_EXCEEDED","Try again later"))?;
-    let row = app.read("account", &user).await?.ok_or_else(forbidden)?;
+    let row = app.credential(&user).await?.ok_or_else(forbidden)?;
     let hash = text(&row,"password_hash").ok_or_else(unavailable)?.to_owned();
     let password = body.password;
     let valid = tokio::task::spawn_blocking(move || {
@@ -137,7 +148,11 @@ async fn login(State(app): State<Arc<App>>, Json(body): Json<Login>) -> Result<J
         Some(_) => return Err(invalid()), None => random()?,
     };
     let token = random()?;
+    let epoch = text(&row,"epoch").map(str::to_owned);
     let mut row = key("session",&digest(&token));
+    if app.managed_users {
+        row.insert("epoch".into(),string(epoch.ok_or_else(unavailable)?));
+    }
     row.extend([("user".into(), string(&user)), ("device".into(),string(&device)),
         ("cursor_secret".into(),string(random()?)), ("expires".into(), number(now_ms()/1000 + 86_400))]);
     app.db().await.put_item().table_name(&app.table).set_item(Some(row)).condition_expression("attribute_not_exists(pk)")
@@ -152,7 +167,7 @@ async fn whoami(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Json<
 
 async fn send(State(app): State<Arc<App>>, headers: HeaderMap, Path((room, kind, txn)): Path<(String,String,String)>, Json(content): Json<Value>) -> Result<Json<Value>> {
     let session = app.auth(&headers).await?;
-    if room != app.room_id() { return Err(forbidden()); }
+    if !member(&session.user) || room != app.room_id() { return Err(forbidden()); }
     let bounded_string = |field: &str, limit| content[field].as_str().is_some_and(|value| !value.is_empty() && value.len() <= limit);
     let valid_content = if app.encrypted {
         kind == "m.room.encrypted" && content["algorithm"] == "m.megolm.v1.aes-sha2"
@@ -221,8 +236,8 @@ fn room_state(app: &App) -> Vec<Value> {
     events
 }
 async fn state_all(State(app): State<Arc<App>>, headers: HeaderMap, Path(room): Path<String>) -> Result<Json<Value>> {
-    app.auth(&headers).await?;
-    if room != app.room_id() { return Err(forbidden()); }
+    let session = app.auth(&headers).await?;
+    if !member(&session.user) || room != app.room_id() { return Err(forbidden()); }
     Ok(Json(json!(room_state(&app))))
 }
 
@@ -230,8 +245,8 @@ async fn state_all(State(app): State<Arc<App>>, headers: HeaderMap, Path(room): 
 struct MemberQuery { membership: Option<String>, not_membership: Option<String> }
 
 async fn members(State(app): State<Arc<App>>, headers: HeaderMap, Path(room): Path<String>, Query(query): Query<MemberQuery>) -> Result<Json<Value>> {
-    app.auth(&headers).await?;
-    if room != app.room_id() { return Err(forbidden()); }
+    let session = app.auth(&headers).await?;
+    if !member(&session.user) || room != app.room_id() { return Err(forbidden()); }
     let mut chunk = Vec::new();
     if query.membership.as_deref().is_none_or(|value| value == "join") && query.not_membership.as_deref() != Some("join") {
         for mut event in room_state(&app).into_iter().filter(|event| event["type"] == "m.room.member") {
@@ -250,19 +265,27 @@ fn state_content(app: &App, kind: &str, key: &str) -> Result<Json<Value>> {
 }
 
 async fn state_default(State(app): State<Arc<App>>, headers: HeaderMap, Path((room, kind)): Path<(String,String)>) -> Result<Json<Value>> {
-    app.auth(&headers).await?;
-    if room != app.room_id() { return Err(forbidden()); }
+    let session = app.auth(&headers).await?;
+    if !member(&session.user) || room != app.room_id() { return Err(forbidden()); }
     state_content(&app,&kind,"")
 }
 
 async fn state_keyed(State(app): State<Arc<App>>, headers: HeaderMap, Path((room, kind, key)): Path<(String,String,String)>) -> Result<Json<Value>> {
-    app.auth(&headers).await?;
-    if room != app.room_id() { return Err(forbidden()); }
+    let session = app.auth(&headers).await?;
+    if !member(&session.user) || room != app.room_id() { return Err(forbidden()); }
     state_content(&app,&kind,&key)
 }
 
 async fn sync(State(app): State<Arc<App>>, headers: HeaderMap, Query(query): Query<SyncQuery>) -> Result<Json<Value>> {
     let session = app.auth(&headers).await?;
+    if !member(&session.user) {
+        if let Some(token) = query.since.as_deref() {
+            session.parse("unjoined", token)?;
+            tokio::time::sleep(Duration::from_millis(query.timeout.unwrap_or(0).min(5000))).await;
+            app.auth(&headers).await?;
+        }
+        return Ok(Json(json!({"next_batch":session.cursor("unjoined",0),"rooms":{"join":{}}})));
+    }
     let initial = query.since.is_none();
     let full = initial || query.full_state.unwrap_or(false);
     let cursor_kind = if app.encrypted { "sync-encrypted" } else { "sync" };
@@ -307,7 +330,7 @@ async fn sync(State(app): State<Arc<App>>, headers: HeaderMap, Query(query): Que
 struct Messages { from: Option<String>, dir: String, limit: Option<u64> }
 async fn messages(State(app): State<Arc<App>>, headers: HeaderMap, Path(room): Path<String>, Query(query): Query<Messages>) -> Result<Json<Value>> {
     let session = app.auth(&headers).await?;
-    if room != app.room_id() { return Err(forbidden()); }
+    if !member(&session.user) || room != app.room_id() { return Err(forbidden()); }
     if query.dir != "b" { return Err(invalid()); }
     let head = app.head().await?;
     let upper = query.from.as_deref().map(|s| session.parse("back",s)).transpose()?.unwrap_or(head);
@@ -324,7 +347,8 @@ async fn messages(State(app): State<Arc<App>>, headers: HeaderMap, Path(room): P
 
 pub(crate) fn router(table: String, server: String) -> Router {
     let encrypted = std::env::var("MATRIX_DM_ENCRYPTED").is_ok_and(|value| value == "true");
-    let state = Arc::new(App {table,server,encrypted,client:OnceCell::new(),passwords:Arc::new(Semaphore::new(2))});
+    let managed_users = std::env::var("MATRIX_MANAGED_USERS").is_ok_and(|value| value == "true");
+    let state = Arc::new(App {table,server,encrypted,managed_users,client:OnceCell::new(),passwords:Arc::new(Semaphore::new(2))});
     let api = device_keys::routes()
         .route("/login", get(|| async { Json(json!({"flows":[{"type":"m.login.password"}]})) }).post(login))
         .route("/account/whoami", get(whoami))

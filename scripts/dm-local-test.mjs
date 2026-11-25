@@ -19,9 +19,10 @@ const interactive = process.argv.includes('--interactive');
 const encryptedCommander = process.argv.includes('--encrypted-commander');
 const commander = encryptedCommander || process.argv.includes('--commander');
 let encrypted = false;
+const managed = process.argv.includes('--managed-users');
 if (interactive && commander) throw Error('Choose --interactive or --commander, not both');
 async function start() {
-  server = spawn(process.execPath, ['bootstrap/index.js'], { env: { ...localAws, AWS_LAMBDA_HTTP_ENDPOINT: '127.0.0.1:31988', MATRIX_DM_TABLE: table, MATRIX_DM_SERVER: serverName, MATRIX_DM_ENCRYPTED: String(encrypted), ...(commander && { MATRIX_DM_TRACE_LOCAL: '1' }) }, stdio: 'inherit' });
+  server = spawn(process.execPath, ['bootstrap/index.js'], { env: { ...localAws, AWS_LAMBDA_HTTP_ENDPOINT: '127.0.0.1:31988', MATRIX_DM_TABLE: table, MATRIX_DM_SERVER: serverName, MATRIX_DM_ENCRYPTED: String(encrypted), MATRIX_MANAGED_USERS: String(managed), ...(commander && { MATRIX_DM_TRACE_LOCAL: '1' }) }, stdio: 'inherit' });
   for (let i = 0; i < 60; i++) {
     if (server.exitCode !== null) throw Error('DM server exited');
     try { if ((await fetch(base + '/health/live', { signal: AbortSignal.timeout(1000) })).ok) return; } catch {}
@@ -50,7 +51,12 @@ try {
     try { aws('list-tables'); break; } catch (e) { if (i === 20) throw e; await sleep(300); }
   }
   const createTable = () => aws('create-table', '--table-name', table, '--attribute-definitions', 'AttributeName=pk,AttributeType=S', 'AttributeName=sk,AttributeType=S', '--key-schema', 'AttributeName=pk,KeyType=HASH', 'AttributeName=sk,KeyType=RANGE', '--billing-mode', 'PAY_PER_REQUEST');
-  const seed = (user, hash) => aws('put-item', '--table-name', table, '--item', JSON.stringify({ pk: { S: 'account' }, sk: { S: user }, password_hash: { S: hash } }), '--condition-expression', 'attribute_not_exists(pk)');
+  const put = (pk,user,attributes) => aws('put-item','--table-name',table,'--item',JSON.stringify({pk:{S:pk},sk:{S:user},...Object.fromEntries(Object.entries(attributes).map(([k,v])=>[k,{S:v}]))}));
+  const seed = (user, hash) => {
+    if (!managed) return put('account',user,{password_hash:hash});
+    put('roster',user,{activation:'original',display_name:user});
+    put('credential',user,{activation:'original',epoch:'first',password_hash:hash});
+  };
   createTable();
   const passwords = {};
   const hashes = {};
@@ -137,6 +143,36 @@ try {
   assert.equal(history.chunk[1].unsigned.transaction_id, 'a');
   assert.ok(history.chunk.every(event => event.room_id === room));
   console.log('PASS: password login, private membership, concurrent send retry, durable sync across restart, two-way messages and history');
+  if (managed) {
+    const issue = mode => {
+      const stdout = execFileSync('script',['-q','-e','--echo','never','-c',`node scripts/account-password.mjs ${mode} ${table} charlie`,'/dev/null'], {
+        env:localAws, encoding:'utf8', stdio:['ignore','pipe','ignore'], timeout:15000,
+      });
+      const password = stdout.match(/^Password: ([A-Za-z0-9_-]+)\r?$/m)?.[1];
+      if (!password) throw Error('Operator did not issue a password');
+      return password;
+    };
+    put('roster','charlie',{activation:'original',display_name:'Charlie'});
+    await login('charlie',passwords.bob,403);
+    const initialPassword = issue('issue');
+    const charlie = (await login('charlie',initialPassword)).access_token;
+    assert.deepEqual((await request('/sync',{token:charlie})).rooms.join,{});
+    await request(`${roomPath}/messages?dir=b`,{token:charlie,status:403});
+    await send(charlie,'blocked','not a member',roomPath,403);
+    aws('delete-item','--table-name',table,'--key',JSON.stringify({pk:{S:'roster'},sk:{S:'charlie'}}));
+    await request('/account/whoami',{token:charlie,status:401});
+    await login('charlie',initialPassword,403);
+    put('roster','charlie',{activation:'reactivated',display_name:'Charlie'});
+    await request('/account/whoami',{token:charlie,status:401});
+    await login('charlie',initialPassword,403);
+    const reissued = issue('issue');
+    const enrolled = (await login('charlie',reissued)).access_token;
+    const reset = issue('reset');
+    await request('/account/whoami',{token:enrolled,status:401});
+    await login('charlie',reissued,403);
+    await login('charlie',reset);
+    console.log('PASS: roster login, private room isolation, account removal, reactivation and reset invalidation');
+  }
   if (commander) {
     let targetRoom = room;
     if (encryptedCommander) {
