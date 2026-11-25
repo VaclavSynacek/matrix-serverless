@@ -1,6 +1,7 @@
 //! Disposable, non-federated fixture: exactly two users and one joined room.
 mod device_keys;
 mod to_device;
+mod password;
 
 use argon2::{Argon2, PasswordHash, PasswordVerifier};
 use aws_sdk_dynamodb::{Client, types::{AttributeValue as Av, Put, TransactWriteItem, Update}};
@@ -76,7 +77,7 @@ impl App {
             let epoch = text(&current,"epoch").ok_or_else(unavailable)?;
             if text(&row,"epoch") != Some(epoch) { return Err(unknown_token()); }
         } else if !member(&user) { return Err(forbidden()); }
-        Ok(Session { id, user, device:field("device")?, secret:field("cursor_secret")? })
+        Ok(Session { id, user, device:field("device")?, secret:field("cursor_secret")?, epoch:text(&row,"epoch").map(str::to_owned) })
     }
     async fn events(&self, after: u64, upper: u64, session: &Session) -> Result<Vec<Value>> {
         if after >= upper { return Ok(vec![]); }
@@ -104,7 +105,7 @@ impl App {
     }
 }
 fn event_key(seq: u64) -> String { format!("event#{seq:020}") }
-struct Session { id: String, user: String, device: String, secret: String }
+struct Session { id: String, user: String, device: String, secret: String, epoch: Option<String> }
 impl Session {
     fn mac(&self, kind: &str, seq: u64) -> Hmac<Sha256> {
         let mut mac = Hmac::<Sha256>::new_from_slice(self.secret.as_bytes()).expect("HMAC accepts any key length");
@@ -352,6 +353,7 @@ pub(crate) fn router(table: String, server: String) -> Router {
     let api = device_keys::routes()
         .route("/login", get(|| async { Json(json!({"flows":[{"type":"m.login.password"}]})) }).post(login))
         .route("/account/whoami", get(whoami))
+        .route("/account/password", axum::routing::post(password::change))
         .route("/sync", get(sync))
         .route("/sendToDevice/{kind}/{txn}", put(to_device::send))
         .route("/rooms/{room}/send/{kind}/{txn}", put(send))

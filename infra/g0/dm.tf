@@ -45,8 +45,9 @@ resource "aws_iam_role_policy" "dm_test" {
   role  = aws_iam_role.dm_test[0].id
   policy = jsonencode({ Version = "2012-10-17", Statement = [
     { Effect = "Allow", Action = ["dynamodb:GetItem", "dynamodb:Query"], Resource = aws_dynamodb_table.dm_test[0].arn },
+    { Effect = "Allow", Action = ["dynamodb:ConditionCheckItem"], Resource = aws_dynamodb_table.dm_test[0].arn, Condition = { "ForAllValues:StringEquals" = { "dynamodb:LeadingKeys" = ["roster"] } } },
     { Effect = "Allow", Action = ["dynamodb:PutItem"], Resource = aws_dynamodb_table.dm_test[0].arn, Condition = { "ForAllValues:StringEquals" = { "dynamodb:LeadingKeys" = ["session", "room", "room#encrypted", "txn", "device-keys#alice", "device-keys#bob", "one-time#alice", "one-time#bob"] } } },
-    { Effect = "Allow", Action = ["dynamodb:UpdateItem"], Resource = aws_dynamodb_table.dm_test[0].arn, Condition = { "ForAllValues:StringEquals" = { "dynamodb:LeadingKeys" = ["room", "room#encrypted", "device-directory"] } } },
+    { Effect = "Allow", Action = ["dynamodb:UpdateItem"], Resource = aws_dynamodb_table.dm_test[0].arn, Condition = { "ForAllValues:StringEquals" = { "dynamodb:LeadingKeys" = ["room", "room#encrypted", "device-directory", "credential", "session"] } } },
     { Effect = "Allow", Action = ["dynamodb:PutItem", "dynamodb:UpdateItem"], Resource = aws_dynamodb_table.dm_test[0].arn, Condition = { "ForAllValues:StringLike" = { "dynamodb:LeadingKeys" = ["txn", "inbox#alice#*", "inbox#bob#*"] } } }
   ] })
 }

@@ -29,11 +29,11 @@ try {
   if (!verifier.startsWith('$argon2id$')) throw Error('Expected Argon2id verifier');
   const put = {
     TableName:table, Item:{...key('credential'),activation:{S:activation},epoch:{S:randomUUID()},password_hash:{S:verifier}},
-    ...(prior ? {ConditionExpression:'#epoch = :old',ExpressionAttributeNames:{'#epoch':'epoch'},ExpressionAttributeValues:{':old':prior.epoch}} : {ConditionExpression:'attribute_not_exists(pk)'}),
+    ...(prior ? {ConditionExpression:'#epoch = :old AND password_hash = :verifier',ExpressionAttributeNames:{'#epoch':'epoch'},ExpressionAttributeValues:{':old':prior.epoch,':verifier':prior.password_hash}} : {ConditionExpression:'attribute_not_exists(pk)'}),
   };
   aws('transact-write-items',{TransactItems:[
     {ConditionCheck:{TableName:table,Key:key('roster'),ConditionExpression:'activation = :generation',ExpressionAttributeValues:{':generation':{S:activation}}}},
     {Put:put},
   ]});
-  console.log(`Username: ${user}\nPassword: ${password}\nShare privately with the homeserver URL. This fixture does not yet support changing passwords from a Matrix client.`);
+  console.log(`Username: ${user}\nPassword: ${password}\nShare privately with the homeserver URL. Ask the recipient to choose a new password after signing in.`);
 } finally { rmSync(dir,{recursive:true,force:true}); }

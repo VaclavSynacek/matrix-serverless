@@ -170,7 +170,23 @@ try {
     const reset = issue('reset');
     await request('/account/whoami',{token:enrolled,status:401});
     await login('charlie',reissued,403);
-    await login('charlie',reset);
+    const current = (await login('charlie',reset)).access_token;
+    const other = (await login('charlie',reset)).access_token;
+    const newPassword = randomBytes(24).toString('base64url');
+    const change = (token,body,status) => request('/account/password',{method:'POST',token,body,status});
+    const challenge = await change(current,{new_password:newPassword},401);
+    assert.deepEqual(challenge.flows,[{stages:['m.login.password']}]);
+    const auth = {type:'m.login.password',session:challenge.session,identifier:{type:'m.id.user',user:'@charlie:localhost'},password:reset};
+    await change(other,{new_password:newPassword,auth},401);
+    await change(current,{new_password:newPassword,auth:{...auth,password:'wrong'}},401);
+    await change(current,{new_password:newPassword+'different',auth},401);
+    await change(current,{new_password:newPassword,auth},200);
+    await change(current,{new_password:newPassword,auth},401);
+    await request('/account/whoami',{token:other,status:401});
+    await request('/account/whoami',{token:current});
+    await login('charlie',reset,403);
+    await login('charlie',newPassword);
+    console.log('PASS: client password change, session-bound UIA and other-session revocation');
     console.log('PASS: roster login, private room isolation, account removal, reactivation and reset invalidation');
   }
   if (commander) {
