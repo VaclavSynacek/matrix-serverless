@@ -11,7 +11,8 @@
   },
   "results": {
     "sytest": {"suite":"tests/10apidoc/04version.pl","environment":"AWS CloudFront staging via Manual adapter","passed":1,"failed":0},
-    "complement": {"suite":"tests/csapi TestLogin","environment":"local Linux Docker fixture with DynamoDB Local","passed":7,"failed":0,"initial_failure":"Immediate hash semaphore rejection returned 429 for some parallel login cases; bounded queue and username normalization fixed it."}
+    "complement": {"suite":"tests/csapi TestLogin","environment":"local Linux Docker fixture with DynamoDB Local","passed":7,"failed":0,"initial_failure":"Immediate hash semaphore rejection returned 429 for some parallel login cases; bounded queue and username normalization fixed it."},
+    "complement_invite": {"suite":"tests/csapi TestRoomsInvite (all subtests executed)","environment":"local Linux Docker fixture with DynamoDB Local","passed":7,"failed":1,"failure":"Creator re-invite scenario timed out at rooms_invite_test.go:140: after Bob joins, Alice sync does not contain Bob's earlier invite event. The fixture stores current membership, not a complete membership timeline. The later power-level delegation step is also unsupported and was not reached."}
   },
   "blockers": {
     "server": "Experimental encrypted room fixture; no broad protocol conformance claim",
@@ -24,5 +25,5 @@
     {"area":"encryption transport", "apis":["POST /keys/upload", "POST /keys/query", "POST /keys/claim", "PUT /sendToDevice/{eventType}/{txnId}", "devices, cross-signing, key backup"]},
     {"area":"federation/media", "apis":["server signing keys", "signed federation transactions and joins", "authenticated media upload/download"]}
   ],
-  "caveats": ["One SyTest version-discovery case and seven Complement login cases have passed; this is not broader conformance", "No blanket blacklist configured", "Closed registration requires test-only provisioning adapter; do not enable public production registration", "Complement and SyTest do not by themselves prove real-client encryption/decryption"]
+  "caveats": ["One SyTest version-discovery case, seven Complement login cases and seven of eight Complement invite cases passed; this is not broader conformance", "No blanket blacklist configured", "Closed registration requires test-only provisioning adapter; do not enable public production registration", "Complement and SyTest do not by themselves prove real-client encryption/decryption"]
 }
