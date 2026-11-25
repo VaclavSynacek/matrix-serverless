@@ -200,6 +200,18 @@ try {
       await Promise.all([join(bob),join(bob)]);
       await invite(alice,'@bob:localhost',403);
       await invite(bob,'@charlie:localhost',403);
+      const accountPath = '/user/%40bob%3Alocalhost/account_data/m.secret_storage.default_key';
+      const roomData = `/user/%40bob%3Alocalhost${path}/account_data/test.preference`;
+      const dataCursor = (await request('/sync',{token:bob})).next_batch;
+      await request(accountPath,{token:alice,status:403});
+      await request(accountPath,{token:bob,status:404});
+      await Promise.all([request(accountPath,{method:'PUT',token:bob,body:{key:'test-key-id'}}),request(roomData,{method:'PUT',token:bob,body:{enabled:true}})]);
+      const data = await request(`/sync?since=${encodeURIComponent(dataCursor)}`,{token:bob});
+      assert.deepEqual(data.account_data.events,[{type:'m.secret_storage.default_key',content:{key:'test-key-id'}}]);
+      assert.deepEqual(data.rooms.join[newRoom].account_data.events,[{type:'test.preference',content:{enabled:true}}]);
+      const noRepeat = await request(`/sync?since=${encodeURIComponent(data.next_batch)}`,{token:bob});
+      assert.deepEqual(noRepeat.account_data.events,[]);
+      assert.equal(noRepeat.rooms.join[newRoom],undefined);
       const bobCursor = (await request('/sync',{token:bob})).next_batch;
       await send(alice,'plaintext','no plaintext',path,400);
       const duplicate = await Promise.all([encryptedSend(alice,'same','first'),encryptedSend(alice,'same','first')]);
@@ -225,6 +237,9 @@ try {
         assert.ok(entry.state.events.some(e => e.type==='m.room.encryption' && e.content.algorithm==='m.megolm.v1.aes-sha2'));
       }
       assert.equal((await request(`${path}/messages?dir=b&limit=50`,{token:bob})).chunk.filter(e=>e.type==='m.room.encrypted').length,10);
+      assert.deepEqual(await request(accountPath,{token:bob}),{key:'test-key-id'});
+      assert.deepEqual(await request(roomData,{token:bob}),{enabled:true});
+      console.log('PASS: private account data, concurrent room/global writes, incremental sync and restart');
       console.log('PASS: private rooms, gated membership, ciphertext-only sends, duplicate retry, incremental sync and durable back-pagination');
       const updateState = (token,kind,body,status=200) => request(`${path}/state/${kind}/`,{method:'PUT',token,body,status});
       const priorState = (await request('/sync',{token:bob})).next_batch;

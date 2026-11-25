@@ -1,0 +1,113 @@
+use super::*;
+use ruma_common::{RoomId, UserId};
+use serde::Serialize;
+use std::collections::BTreeMap;
+
+const MAX_ENTRIES: usize = 128;
+const MAX_BYTES: usize = 240_000;
+
+#[derive(Deserialize,Serialize)]
+struct Entry { seq: u64, content: Value }
+
+#[derive(Default,Deserialize,Serialize)]
+pub(super) struct Snapshot {
+    pub seq: u64,
+    global: BTreeMap<String,Entry>,
+    rooms: BTreeMap<String,BTreeMap<String,Entry>>,
+}
+
+fn partition(user: &str) -> String { format!("account-data#{user}") }
+
+async fn read(app: &App,user: &str) -> Result<Option<(String,Snapshot)>> {
+    app.read(&partition(user),"data").await?.map(|row|{
+        let encoded = text(&row,"json").ok_or_else(unavailable)?.to_owned();
+        let data = serde_json::from_str(&encoded).map_err(|_|unavailable())?;
+        Ok((encoded,data))
+    }).transpose()
+}
+
+pub(super) async fn snapshot(app: &App,user: &str) -> Result<Snapshot> {
+    Ok(read(app,user).await?.map(|(_,snapshot)|snapshot).unwrap_or_default())
+}
+
+impl Snapshot {
+    fn event_list(entries: &BTreeMap<String,Entry>, since: u64) -> Vec<Value> {
+        entries.iter().filter(|(_,entry)|entry.seq>since).map(|(event_type,entry)|json!({"type":event_type,"content":entry.content})).collect()
+    }
+    pub fn add_to_sync(&self, since: u64, joined: &mut serde_json::Map<String,Value>, authorized: impl Fn(&str)->bool) -> Value {
+        for (room,entries) in &self.rooms {
+            if !authorized(room) { continue; }
+            let events = Self::event_list(entries,since);
+            if events.is_empty() { continue; }
+            let value = joined.entry(room.clone()).or_insert_with(||json!({}));
+            value["account_data"] = json!({"events":events});
+        }
+        json!({"events":Self::event_list(&self.global,since)})
+    }
+}
+
+async fn authorize(app: &App, headers: &HeaderMap, user: &str, room: Option<&str>, kind: &str) -> Result<Session> {
+    let session = app.auth(headers).await?;
+    let id = UserId::parse(user).map_err(|_|invalid())?;
+    if app.user_id(&session.user) != id.as_str() { return Err(forbidden()); }
+    if kind.is_empty() || kind.len()>255 || kind.chars().any(char::is_control) { return Err(invalid()); }
+    if let Some(room) = room { rooms::authorized_partition(app,&session,room).await?; }
+    Ok(session)
+}
+
+async fn get(app: &App,headers: &HeaderMap,user: &str,room: Option<&str>,kind: &str) -> Result<Json<Value>> {
+    let session = authorize(app,headers,user,room,kind).await?;
+    let data = snapshot(app,&session.user).await?;
+    let value = match room {
+        Some(room) => data.rooms.get(room).and_then(|types|types.get(kind)),
+        None => data.global.get(kind),
+    }.ok_or(Error(StatusCode::NOT_FOUND,"M_NOT_FOUND","No such account data"))?;
+    Ok(Json(value.content.clone()))
+}
+
+async fn put(app: &App,headers: &HeaderMap,user: &str,room: Option<&str>,kind: &str,content: Value) -> Result<Json<Value>> {
+    let session = authorize(app,headers,user,room,kind).await?;
+    if !content.is_object() || kind == "m.fully_read" || kind == "m.push_rules" || kind == "m.tag" { return Err(invalid()); }
+    for attempt in 0..6 {
+        let (old,mut data) = read(app,&session.user).await?.map_or((None,Snapshot::default()),|(raw,data)|(Some(raw),data));
+        data.seq = data.seq.checked_add(1).ok_or_else(unavailable)?;
+        let entry = Entry {seq:data.seq,content:content.clone()};
+        match room {
+            None => {data.global.insert(kind.to_owned(),entry);},
+            Some(room) => {data.rooms.entry(room.to_owned()).or_default().insert(kind.to_owned(),entry);},
+        }
+        let encoded = serde_json::to_string(&data).map_err(|_|unavailable())?;
+        if data.rooms.values().map(BTreeMap::len).sum::<usize>()+data.global.len()>MAX_ENTRIES || encoded.len()>MAX_BYTES {
+            return Err(Error(StatusCode::BAD_REQUEST,"M_LIMIT_EXCEEDED","Account data limit reached"));
+        }
+        let mut row = key(&partition(&session.user),"data");
+        row.insert("json".into(),string(encoded));
+        let put = Put::builder().table_name(&app.table).set_item(Some(row));
+        let put = match old {
+            Some(old) => put.condition_expression("#data = :old").expression_attribute_names("#data","json").expression_attribute_values(":old",string(old)),
+            None => put.condition_expression("attribute_not_exists(pk)"),
+        }.build().map_err(|_|unavailable())?;
+        let mut transaction = app.db().await.transact_write_items().transact_items(TransactWriteItem::builder().put(put).build());
+        if let Some(room) = room.filter(|room| *room!=app.room_id()) {
+            let room_id = RoomId::parse(room).map_err(|_|invalid())?;
+            transaction = transaction.transact_items(rooms::membership_check(app,&room_id,&session.user)?);
+        }
+        if transaction.send().await.is_ok() { return Ok(Json(json!({}))); }
+        authorize(app,headers,user,room,kind).await?;
+        tokio::time::sleep(Duration::from_millis(20*(attempt+1))).await;
+    }
+    Err(unavailable())
+}
+
+pub(super) async fn get_global(State(app): State<Arc<App>>, headers: HeaderMap, Path((user,kind)): Path<(String,String)>) -> Result<Json<Value>> {
+    get(&app,&headers,&user,None,&kind).await
+}
+pub(super) async fn set_global(State(app): State<Arc<App>>, headers: HeaderMap, Path((user,kind)): Path<(String,String)>, Json(content): Json<Value>) -> Result<Json<Value>> {
+    put(&app,&headers,&user,None,&kind,content).await
+}
+pub(super) async fn get_room(State(app): State<Arc<App>>, headers: HeaderMap, Path((user,room,kind)): Path<(String,String,String)>) -> Result<Json<Value>> {
+    get(&app,&headers,&user,Some(&room),&kind).await
+}
+pub(super) async fn set_room(State(app): State<Arc<App>>, headers: HeaderMap, Path((user,room,kind)): Path<(String,String,String)>, Json(content): Json<Value>) -> Result<Json<Value>> {
+    put(&app,&headers,&user,Some(&room),&kind,content).await
+}

@@ -3,6 +3,7 @@ mod device_keys;
 mod to_device;
 mod password;
 mod accounts;
+mod account_data;
 mod rooms;
 
 use argon2::{Argon2, PasswordHash, PasswordVerifier};
@@ -300,26 +301,34 @@ async fn sync(State(app): State<Arc<App>>, headers: HeaderMap, Query(query): Que
     let fixture_member = member(&session.user);
     if !fixture_member && !app.experimental_rooms {
         let mut prior = rooms::Positions::new();
+        let mut data_since = 0;
+        let mut data = account_data::snapshot(&app,&session.user).await?;
         if let Some(token) = query.since.as_deref() {
-            let (base, extension) = token.split_once('~').map_or((token,None),|(a,b)|(a,Some(b)));
-            session.parse("unjoined",base)?;
-            prior = rooms::decode(&session,extension)?;
-            tokio::time::sleep(Duration::from_millis(query.timeout.unwrap_or(0).min(5000))).await;
+            let mut parts = token.split('~');
+            session.parse("unjoined",parts.next().ok_or_else(invalid)?)?;
+            prior = rooms::decode(&session,parts.next())?;
+            data_since = parts.next().map(|s|session.parse("account-data",s)).transpose()?.unwrap_or(0);
+            if parts.next().is_some() || data_since>data.seq { return Err(invalid()); }
+            if data_since==data.seq {
+                tokio::time::sleep(Duration::from_millis(query.timeout.unwrap_or(0).min(5000))).await;
+                data = account_data::snapshot(&app,&session.user).await?;
+            }
         }
-        let (join,invite,left,positions) = rooms::sync_snapshot(&app,&session,&prior,query.since.is_none() || query.full_state.unwrap_or(false)).await?;
+        let (mut join,invite,left,positions) = rooms::sync_snapshot(&app,&session,&prior,query.since.is_none() || query.full_state.unwrap_or(false)).await?;
         app.auth(&headers).await?;
-        let next = format!("{}~{}",session.cursor("unjoined",0),rooms::encode(&session,&positions)?);
-        return Ok(Json(json!({"next_batch":next,"rooms":{"join":join,"invite":invite,"leave":left}})));
+        let next = format!("{}~{}~{}",session.cursor("unjoined",0),rooms::encode(&session,&positions)?,session.cursor("account-data",data.seq));
+        let account_data = data.add_to_sync(data_since,&mut join,|room|positions.contains_key(room));
+        return Ok(Json(json!({"next_batch":next,"rooms":{"join":join,"invite":invite,"leave":left},"account_data":account_data})));
     }
     let initial = query.since.is_none();
     let full = initial || query.full_state.unwrap_or(false);
     let cursor_kind = if !fixture_member { "unjoined" } else if app.encrypted { "sync-encrypted" } else { "sync" };
-    let (since, inbox_since, directory_since, prior) = match query.since.as_deref() {
-        None => (0,0,0,rooms::Positions::new()),
+    let (since, inbox_since, directory_since, prior, data_since) = match query.since.as_deref() {
+        None => (0,0,0,rooms::Positions::new(),0),
         Some(token) if !fixture_member && token.split('~').count() <= 2 => {
             let (base,extension) = token.split_once('~').map_or((token,None),|(a,b)|(a,Some(b)));
             session.parse(cursor_kind,base)?;
-            (0,0,0,rooms::decode(&session,extension)?)
+            (0,0,0,rooms::decode(&session,extension)?,0)
         },
         Some(token) => {
             let mut parts = token.split('~');
@@ -327,17 +336,18 @@ async fn sync(State(app): State<Arc<App>>, headers: HeaderMap, Query(query): Que
             let inbox = parts.next().map(|part| session.parse("inbox",part)).transpose()?.unwrap_or(0);
             let devices = parts.next().map(|part| session.parse("directory",part)).transpose()?.unwrap_or(0);
             let prior = rooms::decode(&session,parts.next())?;
+            let data_since = parts.next().map(|s|session.parse("account-data",s)).transpose()?.unwrap_or(0);
             if parts.next().is_some() { return Err(invalid()); }
-            (room,inbox,devices,prior)
+            (room,inbox,devices,prior,data_since)
         },
     };
     let fixture_head = || async { if fixture_member { app.head(app.room_partition()).await } else { Ok(0) } };
-    let heads = || async { tokio::try_join!(fixture_head(),to_device::head(&app,&session),device_keys::head(&app)) };
-    let (mut head,mut inbox_head,mut directory_head) = heads().await?;
-    if since > head || inbox_since > inbox_head || directory_since > directory_head { return Err(invalid()); }
-    if !full && since == head && inbox_since == inbox_head && directory_since == directory_head {
+    let heads = || async { tokio::try_join!(fixture_head(),to_device::head(&app,&session),device_keys::head(&app),account_data::snapshot(&app,&session.user)) };
+    let (mut head,mut inbox_head,mut directory_head,mut data) = heads().await?;
+    if since > head || inbox_since > inbox_head || directory_since > directory_head || data_since > data.seq { return Err(invalid()); }
+    if !full && since == head && inbox_since == inbox_head && directory_since == directory_head && data_since == data.seq {
         tokio::time::sleep(Duration::from_millis(query.timeout.unwrap_or(0).min(5000))).await;
-        (head,inbox_head,directory_head) = heads().await?;
+        (head,inbox_head,directory_head,data) = heads().await?;
     }
     let after = since.max(head.saturating_sub(50));
     let fixture = if fixture_member && (full || head > since) {
@@ -353,13 +363,14 @@ async fn sync(State(app): State<Arc<App>>, headers: HeaderMap, Query(query): Que
     app.auth(&headers).await?;
     // Store all inbox entries in the disposable fixture. Only a client that
     // received the response can advance its signed position. No TTL or garbage collection.
-    let cursor = format!("{}~{}~{}~{}",session.cursor(cursor_kind,head),session.cursor("inbox",inbox_end),session.cursor("directory",directory_head),rooms::encode(&session,&positions)?);
+    let cursor = format!("{}~{}~{}~{}~{}",session.cursor(cursor_kind,head),session.cursor("inbox",inbox_end),session.cursor("directory",directory_head),rooms::encode(&session,&positions)?,session.cursor("account-data",data.seq));
+    let account_data = data.add_to_sync(data_since,&mut joined,|room|positions.contains_key(room) || (fixture_member && room==app.room_id()));
     // For two users a single directory generation suffices: invalidate both
     // cached key lists rather than retaining a change log.
     let changed = if directory_head > directory_since || positions.keys().any(|room| !prior.contains_key(room)) {
         rooms::key_peers(&app,&session.user).await?.iter().map(|user| app.user_id(user)).collect::<Vec<_>>()
     } else { vec![] };
-    Ok(Json(json!({"next_batch":cursor,"rooms":{"join":joined,"invite":invited,"leave":left},"to_device":{"events":events},"device_lists":{"changed":changed,"left":[]},"device_one_time_keys_count":{"signed_curve25519":count}})))
+    Ok(Json(json!({"next_batch":cursor,"rooms":{"join":joined,"invite":invited,"leave":left},"account_data":account_data,"to_device":{"events":events},"device_lists":{"changed":changed,"left":[]},"device_one_time_keys_count":{"signed_curve25519":count}})))
 }
 
 #[derive(Deserialize)]
@@ -399,6 +410,8 @@ pub(crate) fn router(table: String, server: String) -> Router {
         .route("/profile/{user}", get(accounts::profile))
         .route("/profile/{user}/displayname", get(accounts::display_name))
         .route("/joined_rooms", get(accounts::joined_rooms))
+        .route("/user/{user}/account_data/{kind}",get(account_data::get_global).put(account_data::set_global))
+        .route("/user/{user}/rooms/{room}/account_data/{kind}",get(account_data::get_room).put(account_data::set_room))
         .route("/sync", get(sync))
         .route("/sendToDevice/{kind}/{txn}", put(to_device::send))
         .route("/rooms/{room}/send/{kind}/{txn}", put(send))
