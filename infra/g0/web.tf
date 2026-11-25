@@ -65,10 +65,16 @@ resource "aws_lambdaweb_function_revision" "probe" {
 resource "aws_lambdaweb_function_endpoint" "probe" {
   function_name = aws_lambdaweb_function.probe.function_name
   endpoint_name = "g0"
+  lifecycle {
+    precondition {
+      condition     = !var.use_rollback || var.rollback_artifact != null
+      error_message = "Set rollback_artifact to an existing retained S3 object version before selecting rollback."
+    }
+  }
   endpoint_type = "HomeRegion"
   auth_type     = "IamAuth"
   revision_weight {
-    revision_id = var.use_rollback ? aws_lambdaweb_function_revision.rollback.revision_id : aws_lambdaweb_function_revision.probe.revision_id
+    revision_id = var.use_rollback ? aws_lambdaweb_function_revision.rollback[0].revision_id : aws_lambdaweb_function_revision.probe.revision_id
     weight      = 100
   }
   scaling_config { max_environments = 2 }

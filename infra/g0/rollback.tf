@@ -1,12 +1,21 @@
-# Preserve the previous tested G0 artifact as an explicit rollback revision.
+# A fresh staging stack has no previous artifact. Only enable rollback when
+# a specific versioned artifact has been retained in the current bucket.
+variable "rollback_artifact" {
+  type = object({
+    key        = string
+    version_id = string
+  })
+  default = null
+}
 resource "aws_lambdaweb_function_revision" "rollback" {
+  count         = var.rollback_artifact == null ? 0 : 1
   function_name = aws_lambdaweb_function.probe.function_name
   build_config {
     code_config {
       s3_object {
-        bucket     = "matrix-g0-runtime-123456789012"
-        key        = "native/c89f8e9a446ab06335cfeccc139eb4605f8d3c09a8bc7532fa0ad4b9fd3e18a9.zip"
-        version_id = "UErEx546qvrzEfNwVyWqtRd_LGlvsCw7"
+        bucket     = aws_s3_bucket.artifacts.id
+        key        = var.rollback_artifact.key
+        version_id = var.rollback_artifact.version_id
       }
     }
     runtime_config { runtime = "nodejs26.x" }
