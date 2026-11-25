@@ -187,7 +187,18 @@ pub(super) async fn invite(State(app): State<Arc<App>>, headers: HeaderMap, Path
     for attempt in 0..6 {
         let mut actions = base.clone();
         append_membership(&app,&room,vec![event.clone()],&mut actions).await?;
-        if app.db().await.transact_write_items().set_transact_items(Some(actions)).send().await.is_ok() { return Ok(Json(json!({}))); }
+        match app.db().await.transact_write_items().set_transact_items(Some(actions)).send().await {
+            Ok(_) => return Ok(Json(json!({}))),
+            Err(error) => {
+                use aws_sdk_dynamodb::error::ProvideErrorMetadata;
+                let reasons = error.as_service_error().and_then(|e| match e {
+                    aws_sdk_dynamodb::operation::transact_write_items::TransactWriteItemsError::TransactionCanceledException(details) => Some(details),
+                    _ => None,
+                })
+                    .map(|e| e.cancellation_reasons().iter().map(|reason|reason.code().unwrap_or("unknown")).collect::<Vec<_>>()).unwrap_or_default();
+                eprintln!("room_invite_transaction_failed code={} reasons={reasons:?}",error.code().unwrap_or("transport"));
+            }
+        }
         match app.read(&user_partition(user),room.as_str()).await?.as_ref().and_then(|row|text(row,"membership")) {
             Some("invite") => return Ok(Json(json!({}))),
             Some(_) => return Err(forbidden()),

@@ -46,13 +46,20 @@ resource "aws_iam_role" "dm_test" {
   assume_role_policy = jsonencode({ Version = "2012-10-17", Statement = [{ Effect = "Allow", Principal = { Service = "lambda.amazonaws.com" }, Action = "sts:AssumeRole" }] })
 }
 
+resource "aws_cloudwatch_log_group" "dm_test" {
+  count             = var.dm_test_server_name == null ? 0 : 1
+  name              = "/aws/lambda/web/matrix-g0-native"
+  retention_in_days = 3
+}
+
 resource "aws_iam_role_policy" "dm_test" {
   count = var.dm_test_server_name == null ? 0 : 1
   role  = aws_iam_role.dm_test[0].id
   policy = jsonencode({ Version = "2012-10-17", Statement = [
+    { Effect = "Allow", Action = ["logs:CreateLogStream", "logs:PutLogEvents"], Resource = "${aws_cloudwatch_log_group.dm_test[0].arn}:*" },
     { Effect = "Allow", Action = ["dynamodb:GetItem", "dynamodb:Query"], Resource = aws_dynamodb_table.dm_test[0].arn },
     { Effect = "Allow", Action = ["dynamodb:DeleteItem"], Resource = aws_dynamodb_table.dm_test[0].arn, Condition = { "ForAllValues:StringEquals" = { "dynamodb:LeadingKeys" = ["session"] } } },
-    { Effect = "Allow", Action = ["dynamodb:ConditionCheckItem"], Resource = aws_dynamodb_table.dm_test[0].arn, Condition = { "ForAllValues:StringLike" = { "dynamodb:LeadingKeys" = ["roster", "rooms#*"] } } },
+    { Effect = "Allow", Action = ["dynamodb:ConditionCheckItem"], Resource = aws_dynamodb_table.dm_test[0].arn, Condition = { "ForAllValues:StringLike" = { "dynamodb:LeadingKeys" = ["roster", "rooms#*", "private#*"] } } },
     { Effect = "Allow", Action = ["dynamodb:PutItem"], Resource = aws_dynamodb_table.dm_test[0].arn, Condition = { "ForAllValues:StringEquals" = { "dynamodb:LeadingKeys" = ["session", "room", "room#encrypted", "txn", "device-keys#alice", "device-keys#bob", "one-time#alice", "one-time#bob"] } } },
     { Effect = "Allow", Action = ["dynamodb:UpdateItem"], Resource = aws_dynamodb_table.dm_test[0].arn, Condition = { "ForAllValues:StringEquals" = { "dynamodb:LeadingKeys" = ["room", "room#encrypted", "device-directory", "credential", "session"] } } },
     { Effect = "Allow", Action = ["dynamodb:PutItem", "dynamodb:UpdateItem"], Resource = aws_dynamodb_table.dm_test[0].arn, Condition = { "ForAllValues:StringLike" = { "dynamodb:LeadingKeys" = ["txn", "inbox#*"] } } },
