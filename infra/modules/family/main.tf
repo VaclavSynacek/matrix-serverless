@@ -1,0 +1,133 @@
+terraform {
+  required_providers {
+    aws = { source = "hashicorp/aws", version = ">= 6.74.0" }
+  }
+}
+
+variable "name" {
+  description = "Deployment name used for the runtime and durable resources."
+  type        = string
+  validation {
+    condition     = can(regex("^[a-z][a-z0-9-]{2,38}[a-z0-9]$", var.name))
+    error_message = "Use a lowercase deployment name of 4 to 40 characters."
+  }
+}
+
+variable "hostname" {
+  description = "Permanent Matrix server name and CloudFront alias. Changing this changes Matrix IDs."
+  type        = string
+  validation {
+    condition     = can(regex("^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$", var.hostname)) && length(var.hostname) <= 253
+    error_message = "Use a lowercase DNS hostname without a scheme, port or path."
+  }
+}
+
+variable "certificate_arn" {
+  description = "Existing us-east-1 ACM certificate covering hostname."
+  type        = string
+}
+
+variable "archive" {
+  description = "Path to a current ARM64 build archive with the Rust addon and Node 26 bootstrap."
+  type        = string
+}
+
+variable "users" {
+  description = "Managed Matrix roster. Passwords are issued separately and never passed to OpenTofu."
+  type        = map(object({ display_name = string }))
+}
+
+variable "recovery_days" {
+  type    = number
+  default = 35
+}
+
+data "aws_caller_identity" "current" {}
+
+module "storage" {
+  source        = "../storage"
+  name          = "${var.name}-matrix"
+  recovery_days = var.recovery_days
+}
+
+module "users" {
+  source     = "../users"
+  table_name = module.storage.table.name
+  users      = var.users
+}
+
+module "media" {
+  source = "../media"
+  name   = "${var.name}-media-${data.aws_caller_identity.current.account_id}"
+}
+
+module "runtime_role" {
+  source        = "../runtime-role"
+  role_prefix   = "${var.name}-"
+  function_name = var.name
+  table_arn     = module.storage.table.arn
+  media_arn     = module.media.bucket.arn
+}
+
+module "artifact" {
+  source      = "../artifact"
+  bucket_name = "${var.name}-code-${data.aws_caller_identity.current.account_id}"
+  archive     = var.archive
+}
+
+resource "aws_lambdaweb_function" "matrix" { function_name = var.name }
+
+resource "aws_lambdaweb_function_revision" "matrix" {
+  lifecycle { create_before_destroy = true }
+  function_name = aws_lambdaweb_function.matrix.function_name
+  build_config {
+    code_config {
+      s3_object {
+        bucket     = module.artifact.release.bucket
+        key        = module.artifact.release.key
+        version_id = module.artifact.release.version_id
+      }
+    }
+    runtime_config { runtime = "nodejs26.x" }
+  }
+  service_config {
+    execution_role_arn              = module.runtime_role.role_arn
+    timeout_seconds                 = 120
+    max_concurrency_per_environment = 64
+    environment_variables = {
+      MATRIX_DM_TABLE           = module.storage.table.name
+      MATRIX_DM_SERVER          = var.hostname
+      MATRIX_DM_MEDIA_BUCKET    = module.media.bucket.name
+      MATRIX_MANAGED_USERS      = "true"
+      MATRIX_EXPERIMENTAL_ROOMS = "true"
+      MATRIX_DISABLE_DM_FIXTURE = "true"
+    }
+  }
+}
+
+resource "aws_lambdaweb_function_endpoint" "matrix" {
+  function_name = aws_lambdaweb_function.matrix.function_name
+  endpoint_name = "matrix"
+  endpoint_type = "HomeRegion"
+  auth_type     = "IamAuth"
+  revision_weight {
+    revision_id = aws_lambdaweb_function_revision.matrix.revision_id
+    weight      = 100
+  }
+  scaling_config { max_environments = 2 }
+  throttle_config { rate_limit = 100 }
+}
+
+module "edge" {
+  source          = "../edge"
+  name            = var.name
+  function_arn    = aws_lambdaweb_function.matrix.arn
+  endpoint_arn    = aws_lambdaweb_function_endpoint.matrix.arn
+  endpoint_domain = aws_lambdaweb_function_endpoint.matrix.domain_name
+  custom_domain   = { hostname = var.hostname, certificate_arn = var.certificate_arn }
+}
+
+output "public_url" { value = "https://${var.hostname}" }
+output "dns_target" { value = module.edge.distribution }
+output "table_name" { value = module.storage.table.name }
+output "media_bucket" { value = module.media.bucket.name }
