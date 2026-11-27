@@ -94,6 +94,7 @@ async fn append_events(app: &App,room: &RoomId,entries: Vec<Value>,actions: &mut
         let seq = old+index as u64+1;
         let id = event["event_id"].as_str().ok_or_else(unavailable)?;
         actions.push(receipts::index_action(app,&pk,id,seq)?);
+        actions.push(timestamp::index(app,&pk,seq,&event)?);
         if event.get("state_key").is_some() { actions.push(index_state(app,&pk,seq,&event)?); }
         let mut row = key(&pk,&event_key(seq));
         row.insert("json".into(),string(event.to_string()));
@@ -145,6 +146,7 @@ pub(super) async fn create(State(app): State<Arc<App>>, headers: HeaderMap, Json
     }
     let mut state = key(&pk,"state");
     state.insert("history_indexed".into(),Av::Bool(true));
+    state.insert(timestamp::INDEX_VERSION.into(),Av::Bool(true));
     let data = json!({"creator":session.user,"name":body.name,"topic":body.topic,"is_direct":body.is_direct,"created_at":created_at});
     state.insert("json".into(),string(data.to_string()));
     actions.push(insert(&app,state)?);

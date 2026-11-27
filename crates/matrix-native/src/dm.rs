@@ -10,6 +10,7 @@ mod filters;
 mod media;
 mod typing;
 mod receipts;
+mod timestamp;
 
 use argon2::{Argon2, PasswordHash, PasswordVerifier};
 use aws_sdk_dynamodb::{Client, types::{AttributeValue as Av, Put, TransactWriteItem, Update}};
@@ -225,7 +226,8 @@ async fn send(State(app): State<Arc<App>>, headers: HeaderMap, Path((room, kind,
             .expression_attribute_values(":next", number(seq));
         let update = if head == 0 { update } else { update.expression_attribute_values(":old",number(head)) };
         let mut event = key(&partition, &event_key(seq));
-        event.insert("json".into(), string(json!({"type":kind,"content":content,"event_id":event_id,"sender":app.user_id(&session.user),"origin_server_ts":now_ms()}).to_string()));
+        let payload = json!({"type":kind,"content":content,"event_id":event_id,"sender":app.user_id(&session.user),"origin_server_ts":now_ms()});
+        event.insert("json".into(), string(payload.to_string()));
         event.insert("txn_scope".into(), string(&session.id));
         event.insert("txn_id".into(), string(&txn));
         let mut txn_row = key("txn", &txn_key);
@@ -239,7 +241,8 @@ async fn send(State(app): State<Arc<App>>, headers: HeaderMap, Path((room, kind,
             .transact_items(receipts::index_action(&app,&partition,&event_id,seq)?);
         if experimental {
             let id = ruma_common::RoomId::parse(room.as_str()).map_err(|_|invalid())?;
-            request = request.transact_items(rooms::membership_check(&app,&id,&session.user)?);
+            request = request.transact_items(rooms::membership_check(&app,&id,&session.user)?)
+                .transact_items(timestamp::index(&app,&partition,seq,&payload)?);
         }
         let result = request.send().await;
         if experimental && result.is_err() { rooms::authorized_partition(&app,&session,&room).await?; }
@@ -631,6 +634,7 @@ pub(crate) fn router(table: String, server: String) -> Router {
     let router = Router::new().merge(media::routes())
         .route("/.well-known/matrix/client",get(accounts::discovery))
         .route("/_matrix/client/versions", get(|| async { Json(json!({"versions":["v1.1"]})) }))
+        .route("/_matrix/client/v1/rooms/{room}/timestamp_to_event",get(timestamp::lookup))
         .nest("/_matrix/client/v3", api.clone()).nest("/_matrix/client/r0", api)
         .fallback(|| async { Error(StatusCode::NOT_FOUND,"M_UNRECOGNIZED","Not implemented by the DM fixture") })
         .layer(axum::extract::DefaultBodyLimit::max(16*1024))

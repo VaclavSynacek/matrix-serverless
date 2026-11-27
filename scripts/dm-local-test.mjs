@@ -45,8 +45,8 @@ async function stop() {
     await exit;
   }
 }
-async function request(path, { method = 'GET', body, token, status = 200 } = {}) {
-  const res = await fetch(base + api + path, {
+async function request(path, { method = 'GET', body, token, status = 200, prefix = api } = {}) {
+  const res = await fetch(base + prefix + path, {
     method, headers: { ...(token && { authorization: `Bearer ${token}` }), ...(body && { 'content-type': 'application/json' }) },
     body: body && JSON.stringify(body), signal: AbortSignal.timeout(10000)
   });
@@ -540,6 +540,17 @@ try {
       assert.deepEqual((await request(`${path}/messages?dir=f&to=${encodeURIComponent(forward.end)}&limit=50`,{token:bob})).chunk,forward.chunk);
       assert.equal(forwardNext.end,undefined);
       console.log('PASS: forward history pagination agrees with backward history and stops at a signed boundary');
+      const byTime = (ts,dir,token=bob,status=200) => request(`${path}/timestamp_to_event?ts=${ts}&dir=${dir}`,{prefix:'/_matrix/client/v1',token,status});
+      const timelineByTime = [...backward.chunk].reverse().sort((a,b)=>a.origin_server_ts-b.origin_server_ts);
+      const point = timelineByTime[Math.floor(timelineByTime.length/2)].origin_server_ts;
+      const forwardAt = timelineByTime.find(e=>e.origin_server_ts>=point);
+      const backwardAt = timelineByTime.findLast(e=>e.origin_server_ts<=point);
+      assert.deepEqual(await byTime(point,'f'),{event_id:forwardAt.event_id,origin_server_ts:point});
+      assert.deepEqual(await byTime(point,'b'),{event_id:backwardAt.event_id,origin_server_ts:point});
+      await byTime(0,'b',bob,404);
+      await byTime(Number.MAX_SAFE_INTEGER,'f',bob,404);
+      await byTime(point,'invalid',bob,400);
+      console.log('PASS: directional timestamp lookup and boundary handling');
       const context = (token,id,limit,status=200) => request(`${path}/context/${encodeURIComponent(id)}?limit=${limit}`,{token,status});
       const original = await context(bob,duplicate[0].event_id,0);
       assert.equal(original.event.event_id,duplicate[0].event_id);
@@ -591,6 +602,7 @@ try {
       assert.equal(combined.chunk.length,3);
       console.log('PASS: current joined roster and signed historical membership respect room access');
       await context(current,newest,4,403);
+      await byTime(point,'f',current,403);
       assert.equal((await request('/sync',{token:current})).rooms.leave[newRoom].timeline.events[0].content.membership,'leave');
       assert.deepEqual((await lookupCharlie()).device_keys,{});
       await encryptedSend(current,'after-kick','not allowed',403);
