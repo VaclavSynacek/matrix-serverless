@@ -425,7 +425,16 @@ try {
       const create = (body,status=200) => request('/createRoom',{method:'POST',token:alice,body,status});
       await create({visibility:'public'},400);
       await create({invite:['@outside:localhost']},403);
-      const newRoom = (await create({name:'Family chat',visibility:'private',invite:['@bob:localhost']})).room_id;
+      const encryption = {type:'m.room.encryption',state_key:'',content:{algorithm:'m.megolm.v1.aes-sha2'}};
+      await create({initial_state:[{...encryption,content:{algorithm:'none'}}]},400);
+      await create({initial_state:[encryption,encryption]},400);
+      await create({initial_state:[{type:'m.room.join_rules',content:{join_rule:'public'}}]},400);
+      await create({creation_content:{'m.federate':true}},400);
+      assert.equal((await create({room_version:'12'},400)).errcode,'M_UNSUPPORTED_ROOM_VERSION');
+      const initialAvatar = {url:'mxc://localhost/initial-avatar'};
+      const newRoom = (await create({name:'Family chat',visibility:'private',preset:'private_chat',creation_content:{'m.federate':false},
+        room_version:'6',invite:['@bob:localhost'],initial_state:[encryption,{type:'m.room.avatar',content:initialAvatar},
+          {type:'m.room.guest_access',content:{guest_access:'forbidden'}}]})).room_id;
       const path = `/rooms/${encodeURIComponent(newRoom)}`;
       const join = (token,status=200) => request(`/join/${encodeURIComponent(newRoom)}`,{method:'POST',token,body:{},status});
       const invite = (token,user,status=200) => request(`${path}/invite`,{method:'POST',token,body:{user_id:user},status});
@@ -441,12 +450,16 @@ try {
       const inviteSync = await request('/sync',{token:bob});
       const before = inviteSync.rooms;
       assert.ok(before.invite[newRoom].invite_state.events.some(e => e.type==='m.room.encryption'));
+      assert.deepEqual(before.invite[newRoom].invite_state.events.find(e=>e.type==='m.room.avatar').content,initialAvatar);
       assert.deepEqual(Object.keys(before.invite[newRoom]),['invite_state']);
       assert.equal(before.join[newRoom],undefined);
       const sinceInvite = encodeURIComponent(inviteSync.next_batch);
       assert.equal((await request(`/sync?since=${sinceInvite}`,{token:bob})).rooms.invite[newRoom],undefined);
       assert.ok((await request(`/sync?since=${sinceInvite}&full_state=true`,{token:bob})).rooms.invite[newRoom]);
       await Promise.all([join(bob),join(bob)]);
+      assert.deepEqual(await request(`${path}/state/m.room.avatar`,{token:bob}),initialAvatar);
+      assert.deepEqual(await request(`${path}/state/m.room.guest_access`,{token:bob}),{guest_access:'forbidden'});
+      console.log('PASS: private room creation accepts safe client initial state and rejects incompatible overrides');
       await invite(alice,'@bob:localhost',403);
       await invite(bob,'@charlie:localhost',403);
       const accountPath = '/user/%40bob%3Alocalhost/account_data/m.secret_storage.default_key';

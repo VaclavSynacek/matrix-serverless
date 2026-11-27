@@ -15,8 +15,47 @@ pub(super) struct Create {
     topic: Option<String>,
     visibility: Option<String>,
     preset: Option<String>,
+    room_version: Option<String>,
+    creation_content: Option<Value>,
+    #[serde(default)] initial_state: Vec<InitialState>,
     #[serde(default)] invite: Vec<String>,
     #[serde(default)] is_direct: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InitialState {
+    #[serde(rename="type")] kind: String,
+    #[serde(default)] state_key: String,
+    content: Value,
+}
+
+impl Create {
+    fn initial_metadata(&self) -> Result<BTreeMap<String,Value>> {
+        if self.room_version.as_deref().is_some_and(|version|version!="6") {
+            return Err(Error(StatusCode::BAD_REQUEST,"M_UNSUPPORTED_ROOM_VERSION","Only local room version 6 is available"));
+        }
+        if self.creation_content.as_ref().is_some_and(|content|!content.as_object().is_some_and(|fields|
+            fields.is_empty() || fields.len()==1 && fields.get("m.federate")==Some(&Value::Bool(false)))) { return Err(invalid()); }
+        if self.initial_state.len()>4 { return Err(invalid()); }
+        let mut seen = std::collections::BTreeSet::new();
+        let mut metadata = BTreeMap::new();
+        for event in &self.initial_state {
+            if !event.state_key.is_empty() || !seen.insert(event.kind.as_str()) { return Err(invalid()); }
+            match event.kind.as_str() {
+                "m.room.encryption" if event.content==json!({"algorithm":"m.megolm.v1.aes-sha2"}) => {},
+                "m.room.join_rules" if event.content==json!({"join_rule":"invite"}) => {},
+                "m.room.guest_access" if event.content==json!({"guest_access":"forbidden"}) => {
+                    metadata.insert(event.kind.clone(),event.content.clone());
+                },
+                "m.room.avatar" if room_avatar_valid(&event.content) => {
+                    metadata.insert(event.kind.clone(),event.content.clone());
+                },
+                _ => return Err(invalid()),
+            }
+        }
+        Ok(metadata)
+    }
 }
 
 #[derive(Deserialize)]
@@ -125,6 +164,7 @@ pub(super) async fn create(State(app): State<Arc<App>>, headers: HeaderMap, Json
     let session = app.auth(&headers).await?;
     if body.visibility.as_deref().is_some_and(|v| v != "private") || body.preset.as_deref().is_some_and(|p| p != "private_chat")
         || body.invite.len() > INVITE_LIMIT || body.name.as_ref().is_some_and(|s|s.len()>255) || body.topic.as_ref().is_some_and(|s|s.len()>1024) { return Err(invalid()); }
+    let initial = body.initial_metadata()?;
     let room = RoomId::parse(format!("!{}:{}",random()?,app.server)).map_err(|_| unavailable())?;
     let mut actions = vec![roster_check(&app,&session.user).await?, reserve_slot(&app,&user_partition(&session.user),ROOM_LIMIT)?, insert(&app,membership(&session.user,&room,"join"))?,
         insert(&app,reverse_membership(&session.user,&room,"join",&session.user))?];
@@ -151,10 +191,17 @@ pub(super) async fn create(State(app): State<Arc<App>>, headers: HeaderMap, Json
         decorate_state(&room,created_at,&mut event);
         actions.push(index_state(&app,&pk,0,&event)?);
     }
+    let mut metadata = BTreeMap::new();
+    for (kind,content) in initial {
+        let mut event = json!({"type":kind,"state_key":"","sender":creator,"content":content});
+        decorate_state(&room,created_at,&mut event);
+        actions.push(index_state(&app,&pk,0,&event)?);
+        metadata.insert(kind,event);
+    }
     let mut state = key(&pk,"state");
     state.insert("history_indexed".into(),Av::Bool(true));
     state.insert(timestamp::INDEX_VERSION.into(),Av::Bool(true));
-    let data = json!({"creator":session.user,"name":body.name,"topic":body.topic,"is_direct":body.is_direct,"created_at":created_at});
+    let data = json!({"creator":session.user,"name":body.name,"topic":body.topic,"is_direct":body.is_direct,"created_at":created_at,"metadata_events":metadata});
     state.insert("json".into(),string(data.to_string()));
     actions.push(insert(&app,state)?);
     append_events(&app,&room,history,&mut actions).await?;
@@ -636,7 +683,7 @@ async fn versioned_state_in(app: &App,room: &RoomId,pk: &str,first: u64,seq: u64
     if first>seq { return Ok(vec![]); }
     let members = membership_rows(app,room).await?;
     let keys = members.iter().map(|row|Ok(("m.room.member",app.user_id(text(row,"sk").ok_or_else(unavailable)?))))
-        .chain(["m.room.create","m.room.join_rules","m.room.power_levels","m.room.encryption","m.room.name","m.room.topic","m.room.avatar","m.room.pinned_events"]
+        .chain(["m.room.create","m.room.join_rules","m.room.power_levels","m.room.encryption","m.room.name","m.room.topic","m.room.avatar","m.room.pinned_events","m.room.guest_access"]
             .into_iter().map(|kind|Ok((kind,String::new())))).collect::<Result<Vec<_>>>()?;
     read_state_keys(app,pk,first,seq,keys).await
 }
