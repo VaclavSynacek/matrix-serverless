@@ -31,6 +31,8 @@ struct Position {
     directory: Option<u64>,
     #[serde(default,skip_serializing_if="Option::is_none")]
     account_data: Option<(u64,String)>,
+    #[serde(default,skip_serializing_if="BTreeMap::is_empty")]
+    typing: typing::Snapshot,
 }
 
 #[derive(Deserialize)]
@@ -44,7 +46,7 @@ pub(super) struct Request {
 
 #[derive(Default,Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Extensions { to_device: Option<Inbox>, e2ee: Option<Enabled>, account_data: Option<RoomExtension> }
+struct Extensions { to_device: Option<Inbox>, e2ee: Option<Enabled>, account_data: Option<RoomExtension>, typing: Option<RoomExtension> }
 
 #[derive(Default,Deserialize,serde::Serialize)]
 struct RoomExtension {
@@ -242,6 +244,15 @@ pub(super) async fn sync(State(app): State<Arc<App>>,headers: HeaderMap,Query(qu
             }
             next.account_data = Some((data.seq,scope));
             extensions.insert("account_data".into(),json!({"global":global["events"],"rooms":per_room}));
+        }
+        if let Some(ext) = body.extensions.typing.as_ref().filter(|ext|ext.enabled) {
+            let mut per_room = serde_json::Map::new();
+            for room in next.joined.keys().filter(|id|ext.includes(id,&body.room_subscriptions,&windows)) {
+                if let Some(event) = typing::room_event(&app,room,&prior.typing,&mut next.typing).await? {
+                    per_room.insert(room.clone(),event);
+                }
+            }
+            extensions.insert("typing".into(),json!({"rooms":per_room}));
         }
         app.auth(&headers).await?;
         let now = tokio::time::Instant::now();

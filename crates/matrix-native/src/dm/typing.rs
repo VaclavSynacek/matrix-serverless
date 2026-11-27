@@ -79,19 +79,23 @@ pub(super) async fn sync(app: &App,session: &Session,prior: &Snapshot,positions:
     let fixture_room = app.room_id();
     let mut next = Snapshot::new();
     for room in positions.keys().map(String::as_str).chain(fixture_member.then_some(fixture_room.as_str())) {
-        let roster = active(app,room).await?;
-        let room_digest = marker(room);
-        let current = if roster.is_empty() { None } else {
-            let encoded = serde_json::to_string(&roster).map_err(|_|unavailable())?;
-            let state = marker(&encoded);
-            next.insert(room_digest.clone(),state.clone());
-            Some(state)
-        };
-        if prior.get(&room_digest)!=current.as_ref() {
+        if let Some(event) = room_event(app,room,prior,&mut next).await? {
             let value = joined.entry(room.to_owned()).or_insert_with(||json!({}));
-            value["ephemeral"] = json!({"events":[{"type":"m.typing","content":{"user_ids":roster}}]});
+            value["ephemeral"] = json!({"events":[event]});
         }
         receipts::sync(app,session,room,prior,&mut next,joined).await?;
     }
     Ok(next)
+}
+
+pub(super) async fn room_event(app: &App,room: &str,prior: &Snapshot,next: &mut Snapshot) -> Result<Option<Value>> {
+    let roster = active(app,room).await?;
+    let room_digest = marker(room);
+    let current = if roster.is_empty() { None } else {
+        let encoded = serde_json::to_string(&roster).map_err(|_|unavailable())?;
+        let state = marker(&encoded);
+        next.insert(room_digest.clone(),state.clone());
+        Some(state)
+    };
+    Ok((prior.get(&room_digest)!=current.as_ref()).then(||json!({"type":"m.typing","content":{"user_ids":roster}})))
 }

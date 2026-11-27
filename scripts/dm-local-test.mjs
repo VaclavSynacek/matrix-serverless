@@ -520,6 +520,16 @@ try {
       const excludeRooms = {...accountSlide,extensions:{account_data:{enabled:true,lists:[],rooms:[]}}};
       assert.deepEqual((await slide(bob,undefined,200,excludeRooms)).extensions.account_data.rooms,{});
       console.log('PASS: Sliding Sync account data respects list selection and incremental positions');
+      const typingSlide = {...slidingBody,extensions:{typing:{enabled:true}}};
+      const idleSlide = await slide(bob,undefined,200,typingSlide);
+      await request(typingPath,{method:'PUT',token:alice,body:{typing:true,timeout:30000}});
+      assert.deepEqual((await slide(current,undefined,200,typingSlide)).extensions.typing.rooms,{});
+      const activeSlide = await slide(bob,idleSlide.pos,200,typingSlide);
+      assert.deepEqual(activeSlide.extensions.typing.rooms[newRoom],{type:'m.typing',content:{user_ids:['@alice:localhost']}});
+      assert.deepEqual((await slide(bob,activeSlide.pos,200,typingSlide)).extensions.typing.rooms,{});
+      await request(typingPath,{method:'PUT',token:alice,body:{typing:false}});
+      assert.deepEqual((await slide(bob,activeSlide.pos,200,typingSlide)).extensions.typing.rooms[newRoom].content.user_ids,[]);
+      console.log('PASS: Sliding Sync typing is scoped, deduplicated and cleared on stop');
       const bobCursor = (await request('/sync',{token:bob})).next_batch;
       await send(alice,'plaintext','no plaintext',path,400);
       const duplicate = await Promise.all([encryptedSend(alice,'same','first'),encryptedSend(alice,'same','first')]);
