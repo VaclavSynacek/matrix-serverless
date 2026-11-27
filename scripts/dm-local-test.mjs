@@ -691,7 +691,7 @@ try {
       if (pushFixture) {
         const getJob = id => JSON.parse(aws('get-item','--table-name',table,'--consistent-read','--key',JSON.stringify({pk:{S:'push-outbox'},sk:{S:id}}))).Item;
         const job = getJob(newest);
-        assert.deepEqual(Object.keys(job).sort(),['pk','room_id','seq','sk']);
+        assert.deepEqual(Object.keys(job).sort(),['expires','pk','room_id','seq','sk']);
         assert.equal(job.room_id.S,newRoom);
         assert.equal(getJob(duplicate[0].event_id).sk.S,duplicate[0].event_id);
         console.log('PASS: encrypted room commits queue a single metadata-only push candidate per event');

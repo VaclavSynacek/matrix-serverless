@@ -63,6 +63,7 @@ pub(super) fn enqueue(app: &App,room: &str,event: &str,seq: u64) -> Result<Optio
     let mut job = key("push-outbox",event);
     job.insert("room_id".into(),string(room));
     job.insert("seq".into(),number(seq));
+    job.insert("expires".into(),number(now_ms()/1000+86_400));
     let put = Put::builder().table_name(&app.table).set_item(Some(job)).condition_expression("attribute_not_exists(pk)")
         .build().map_err(|_|unavailable())?;
     Ok(Some(TransactWriteItem::builder().put(put).build()))

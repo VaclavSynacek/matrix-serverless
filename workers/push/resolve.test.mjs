@@ -19,7 +19,7 @@ function fixture() {
   const set=(pk,sk,value)=>rows.set(key(pk,sk),value);
   const store={get:async(pk,sk)=>rows.get(key(pk,sk)),members:async()=>['alice','bob','charlie'].map(sk=>({sk,membership:'join'}))};
   const data=(pk,value)=>set(pk,'data',{json:JSON.stringify(value)});
-  set('push-outbox',event,{room_id:room,seq});
+  set('push-outbox',event,{room_id:room,seq,expires:100});
   set(roomPk,`id#${event}`,{seq});
   const message={event_id:event,sender,type:'m.room.encrypted',origin_server_ts:2000,content:{ciphertext:'fixture only'}};
   const updateMessage=value=>set(roomPk,`event#${String(seq).padStart(20,'0')}`,{json:JSON.stringify({...message,...value})});
@@ -32,7 +32,7 @@ function fixture() {
     data(`pushers#${user}`,{[id]:pusher});
   }
   set('push-owners',id,{json:JSON.stringify(['alice','bob'])});
-  return {store,set,data,updateMessage,pusher,resolve:()=>resolvePush(event,{store,server})};
+  return {store,set,data,updateMessage,pusher,resolve:()=>resolvePush(event,{store,server,now:()=>3000})};
 }
 
 test('only active joined owners other than the sender qualify; ciphertext is not returned',async()=>{
@@ -66,6 +66,7 @@ test('ignore lists, redaction, and rejoin after the event suppress pending deliv
 test('stale credentials, newly enrolled pushers and missing ownership are not used',async()=>{
   for (const change of [
     f=>f.set('credential','bob',{activation:'valid',epoch:'reissued'}),
+    f=>f.set('push-outbox',event,{room_id:room,seq,expires:3}),
     f=>f.data('pushers#bob',{[id]:{...f.pusher,registered_at:2001}}),
     f=>f.set('push-owners',id,{json:'["charlie"]'}),
   ]) {

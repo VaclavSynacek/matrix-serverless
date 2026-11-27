@@ -25,10 +25,11 @@ function suppress(account,sender) {
   return false;
 }
 
-export async function resolvePush(event,{store,server}) {
+export async function resolvePush(event,{store,server,now=Date.now}) {
   if (!eventId.test(event)) throw Error('Invalid push candidate ID');
   const job = await store.get('push-outbox',event);
-  if (!job) return []; // already consumed or outside the restore window
+  // Reject stale candidates even while DynamoDB TTL deletion is pending.
+  if (!job || !Number.isSafeInteger(job.expires) || job.expires<=Math.floor(now()/1000)) return [];
   const room = job.room_id;
   const sequence = job.seq;
   if (!Number.isSafeInteger(sequence) || sequence<1 || typeof room!=='string' || !room.startsWith('!') || !room.includes(':')
@@ -36,7 +37,7 @@ export async function resolvePush(event,{store,server}) {
   const eventPartition = `private#${room}`;
   const [stored,receiptRow,memberRows,index] = await Promise.all([
     store.get(eventPartition,eventKey(sequence)),store.get(`receipts#${room}`,'data'),
-    store.members(`room-members#${room}`,10),store.get(eventPartition,`id#${event}`),
+    store.members(`room-members#${room}`,11),store.get(eventPartition,`id#${event}`),
   ]);
   const message = object(stored?.json);
   if (message.event_id!==event || index?.seq!==sequence || message.type!=='m.room.encrypted'
@@ -61,7 +62,7 @@ export async function resolvePush(event,{store,server}) {
           || typeof pusher.app_id!=='string' || typeof pusher.pushkey!=='string' || id!==slot(pusher.app_id,pusher.pushkey)) continue;
       const ownership = object((await store.get('push-owners',id))?.json,[]);
       if (!Array.isArray(ownership) || !ownership.includes(user)) continue;
-      planned.push({user,pusher_id:id,event:{room_id:room,event_id:event},pusher:{kind:'http',app_id:pusher.app_id,pushkey:pusher.pushkey,data:pusher.data}});
+      planned.push({user,pusher_id:id,registration:pusher,event:{room_id:room,event_id:event},pusher:{kind:'http',app_id:pusher.app_id,pushkey:pusher.pushkey,data:pusher.data}});
     }
   }
   return planned;
