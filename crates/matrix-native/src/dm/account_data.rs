@@ -39,6 +39,16 @@ impl Snapshot {
             .and_then(|event|event["sender"].as_str());
         !inviter.is_some_and(|user|self.ignores(user))
     }
+    pub fn allows_timeline_event(&self,event: &Value) -> bool {
+        event.get("state_key").is_some() || event["sender"].as_str().is_none_or(|sender|!self.ignores(sender))
+    }
+    pub fn filter_timeline(&self,rooms: &mut serde_json::Map<String,Value>) {
+        for room in rooms.values_mut() {
+            if let Some(events) = room["timeline"]["events"].as_array_mut() {
+                events.retain(|event|self.allows_timeline_event(event));
+            }
+        }
+    }
     fn ignores(&self,user: &str) -> bool {
         self.global.get("m.ignored_user_list").and_then(|entry|entry.content["ignored_users"].as_object())
             .is_some_and(|users|users.contains_key(user))

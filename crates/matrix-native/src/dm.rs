@@ -384,6 +384,7 @@ async fn sync_once(app: &App,session: &Session,headers: &HeaderMap,query: &SyncQ
         let full = query.since.is_none() || query.full_state.unwrap_or(false);
         let (mut join,invite,left,positions) = rooms::sync_snapshot(app,session,&prior,full,timeline_limit,options.lazy_members).await?;
         app.auth(headers).await?;
+        data.filter_timeline(&mut join);
         options.filter_members(&mut join,&app.user_id(&session.user),&prior,full);
         let next = format!("{}~{}~{}",session.cursor("unjoined",0),rooms::encode(session,&positions)?,session.cursor("account-data",data.seq));
         let mut account_data = data.add_to_sync(data_since,&mut join,|room|positions.contains_key(room));
@@ -427,6 +428,7 @@ async fn sync_once(app: &App,session: &Session,headers: &HeaderMap,query: &SyncQ
     let (count,unused_fallback) = device_keys::counts(app,session).await?;
     let (mut joined,mut invited,mut left,positions) = rooms::sync_snapshot(app,session,&prior,full,timeline_limit,options.lazy_members).await?;
     joined.extend(fixture.as_object().ok_or_else(unavailable)?.clone());
+    data.filter_timeline(&mut joined);
     options.filter_members(&mut joined,&app.user_id(&session.user),&prior,full);
     let mut typing_next = typing::sync(app,session,&typing_prior,&positions,fixture_member,&mut joined).await?;
     invited.retain(|_,entry|entry["invite_state"]["events"].as_array().is_some_and(|state|data.allows_invite(state)));
