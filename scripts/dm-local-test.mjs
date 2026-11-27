@@ -1082,8 +1082,15 @@ try {
       await edit(alice,edited.event_id,'edit-an-edit',400);
       const edits = await request(`${path}/relations/${encodeURIComponent(editTarget.event_id)}/m.replace/m.room.encrypted`,{prefix:'/_matrix/client/v1',token:bob});
       assert.deepEqual(edits.chunk.map(e=>[e.event_id,e.content.ciphertext]),[[edited.event_id,'edited opaque ciphertext']]);
-      assert.equal((await getEvent(bob,editTarget.event_id)).content.ciphertext,'original opaque ciphertext');
+      const secondEdit = await edit(alice,editTarget.event_id,'a-newer-own-edit');
+      const withEdit = await getEvent(bob,editTarget.event_id);
+      assert.equal(withEdit.content.ciphertext,'original opaque ciphertext');
+      assert.equal(withEdit.unsigned['m.relations']['m.replace'].event_id,secondEdit.event_id);
+      await redact(alice,secondEdit.event_id,'redact-newest-edit');
+      assert.equal((await context(bob,editTarget.event_id,0)).event.unsigned['m.relations']['m.replace'].event_id,edited.event_id);
       await redact(alice,edited.event_id,'redact-edit');
+      assert.equal((await getEvent(bob,editTarget.event_id)).unsigned?.['m.relations']?.['m.replace'],undefined);
+      console.log('PASS: event lookup bundles the latest surviving encrypted edit without rewriting the original');
       assert.deepEqual((await request(`${path}/relations/${encodeURIComponent(editTarget.event_id)}/m.replace`,{prefix:'/_matrix/client/v1',token:bob})).chunk,[]);
       console.log('PASS: encrypted edits retain opaque bodies, are scoped to the original sender and disappear from relations when redacted');
       const replyInThread = (token,root,reply,txn,status=200,rel_type='m.thread') => request(`${path}/send/m.room.encrypted/${txn}`,{method:'PUT',token,status,

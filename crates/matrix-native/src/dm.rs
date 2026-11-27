@@ -265,9 +265,10 @@ async fn send(State(app): State<Arc<App>>, headers: HeaderMap, Path((room, kind,
             let id = ruma_common::RoomId::parse(room.as_str()).map_err(|_|invalid())?;
             match encrypted_relation {
                 Some("m.replace") => {
-                    let (check,inherited) = reactions::authorize_edit(&app,&session,&partition,&content).await?;
+                    let (actions,inherited) = reactions::authorize_edit(&app,&session,&partition,&content).await?;
                     thread_root = inherited;
-                    request = request.transact_items(check).transact_items(reactions::index(&app,&partition,&content,seq)?);
+                    for action in actions { request = request.transact_items(action); }
+                    request = request.transact_items(reactions::index(&app,&partition,&content,seq)?);
                 },
                 Some("m.thread") => {
                     thread_root = content["m.relates_to"]["event_id"].as_str().map(str::to_owned);
@@ -596,17 +597,22 @@ async fn event(State(app): State<Arc<App>>,headers: HeaderMap,Path((room,event))
     let session = app.auth(&headers).await?;
     let (partition,experimental) = rooms::authorized_partition(&app,&session,&room).await?;
     let (_,mut value) = indexed_event(&app,&session,&partition,&event).await?;
-    if experimental { add_thread_bundle(&app,&session,&partition,&room,&mut value).await?; }
+    if experimental { add_relation_bundles(&app,&session,&partition,&room,&mut value).await?; }
     app.auth(&headers).await?;
     if experimental { rooms::authorized_partition(&app,&session,&room).await?; }
     value["room_id"] = json!(room);
     Ok(Json(value))
 }
 
-async fn add_thread_bundle(app: &App,session: &Session,partition: &str,room: &str,event: &mut Value) -> Result<()> {
-    if let Some(mut bundle) = reactions::thread_bundle(app,session,partition,event).await? {
+async fn add_relation_bundles(app: &App,session: &Session,partition: &str,room: &str,event: &mut Value) -> Result<()> {
+    let (thread,replacement) = tokio::try_join!(reactions::thread_bundle(app,session,partition,event),reactions::replacement_bundle(app,session,partition,event))?;
+    if let Some(mut bundle) = thread {
         bundle["latest_event"]["room_id"] = json!(room);
         event["unsigned"]["m.relations"]["m.thread"] = bundle;
+    }
+    if let Some(mut replacement) = replacement {
+        replacement["room_id"] = json!(room);
+        event["unsigned"]["m.relations"]["m.replace"] = replacement;
     }
     Ok(())
 }
@@ -643,7 +649,7 @@ async fn context(State(app): State<Arc<App>>,headers: HeaderMap,Path((room,id)):
         }
         state.retain(|event|event["type"]!="m.room.member" || event["state_key"].as_str().is_some_and(|id|senders.contains(id)));
     }
-    if experimental { add_thread_bundle(&app,&session,&partition,&room,&mut target).await?; }
+    if experimental { add_relation_bundles(&app,&session,&partition,&room,&mut target).await?; }
     before.reverse();
     for event in before.iter_mut().chain(std::iter::once(&mut target)).chain(after.iter_mut()).chain(state.iter_mut()) { event["room_id"] = json!(&room); }
     app.auth(&headers).await?;
