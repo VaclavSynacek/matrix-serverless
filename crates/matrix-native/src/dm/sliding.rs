@@ -318,11 +318,12 @@ pub(super) async fn sync(State(app): State<Arc<App>>,headers: HeaderMap,query: s
             // older events if the client expanded its requested timeline.
             let start = since.unwrap_or(0).max(head.saturating_sub(sub.timeline_limit.min(50)));
             let mut num_live = 0;
-            let timeline = app.events(&partition,start,head,&session).await?.into_iter().enumerate().filter_map(|(offset,event)| {
+            let mut timeline = app.events(&partition,start,head,&session).await?.into_iter().enumerate().filter_map(|(offset,event)| {
                 if !data.allows_timeline_event(&event) { return None; }
                 if previous.is_some_and(|seq|start+offset as u64+1>seq) { num_live += 1; }
                 Some(event)
             }).collect::<Vec<_>>();
+            if experimental && start>since.unwrap_or(0) { bundle_page(&app,&session,&partition,None,head,&mut timeline).await?; }
             let room_id = ruma_common::RoomId::parse(room.as_str()).map_err(|_|invalid())?;
             let indexed = experimental && rooms::has_state_history(&app,&partition).await?;
             let (versions,state): (Vec<_>,Vec<_>) = if indexed {

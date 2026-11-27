@@ -1091,6 +1091,16 @@ try {
       assert.deepEqual(tinyHistory.chunk.map(event=>event.event_id),[editTarget.event_id]);
       assert.equal(tinyHistory.chunk[0].unsigned['m.relations']['m.replace'].event_id,secondEdit.event_id);
       console.log('PASS: paginated history bundles an edit even when the replacement is outside the returned window');
+      const limitThree = encodeURIComponent(JSON.stringify({room:{timeline:{limit:3}}}));
+      const classicBundle = (await request(`/sync?filter=${limitThree}`,{token:bob})).rooms.join[newRoom].timeline;
+      const slideBundle = (await slide(bob,undefined,200,{room_subscriptions:{[newRoom]:{timeline_limit:3,required_state:[]}}})).rooms[newRoom];
+      for (const [limited,events] of [[classicBundle.limited,classicBundle.events],[slideBundle.limited,slideBundle.timeline]]) {
+        assert.equal(limited,true);
+        const replacement = events.find(event=>event.event_id===editTarget.event_id).unsigned['m.relations']['m.replace'];
+        assert.equal(replacement.event_id,secondEdit.event_id);
+        assert.equal(replacement.room_id,undefined);
+      }
+      console.log('PASS: limited classic and Sliding Sync timelines bundle edits without nested room IDs');
       await redact(alice,secondEdit.event_id,'redact-newest-edit');
       assert.equal((await context(bob,editTarget.event_id,0)).event.unsigned['m.relations']['m.replace'].event_id,edited.event_id);
       await redact(alice,edited.event_id,'redact-edit');

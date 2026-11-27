@@ -913,7 +913,8 @@ pub(super) async fn sync_snapshot(app: &App, session: &Session, prior: &Position
             invited.insert(room.to_string(),json!({"invite_state":{"events":invite_preview(app,&state,&invite)},"invite_id":invite["event_id"]}));
         } else if let Some((partition,head,since,after)) = cursor {
             let mut events = current_state(app,&room,state).await?;
-            let timeline = app.events(&partition,after,head,session).await?;
+            let mut timeline = app.events(&partition,after,head,session).await?;
+            if after>since { bundle_page(app,session,&partition,None,head,&mut timeline).await?; }
             let still_joined = app.read(&user_partition(user),room.as_str()).await?
                 .is_some_and(|row|text(&row,"membership")==Some("join"));
             if !still_joined { positions.remove(room.as_str()); continue; }

@@ -563,7 +563,7 @@ async fn messages(State(app): State<Arc<App>>, headers: HeaderMap, Path(room): P
         }
         included
     });
-    if experimental { bundle_page(&app,&session,&partition,&room,&mut events).await?; }
+    if experimental { bundle_page(&app,&session,&partition,Some(&room),head,&mut events).await?; }
     let mut state = if !filter.lazy_load_members { vec![] } else if experimental {
         rooms::members_at(&app,&partition,&senders).await?
     } else {
@@ -598,30 +598,30 @@ async fn event(State(app): State<Arc<App>>,headers: HeaderMap,Path((room,event))
     let session = app.auth(&headers).await?;
     let (partition,experimental) = rooms::authorized_partition(&app,&session,&room).await?;
     let (_,mut value) = indexed_event(&app,&session,&partition,&event).await?;
-    if experimental { add_relation_bundles(&app,&session,&partition,&room,&mut value).await?; }
+    if experimental { add_relation_bundles(&app,&session,&partition,Some(&room),u64::MAX,&mut value).await?; }
     app.auth(&headers).await?;
     if experimental { rooms::authorized_partition(&app,&session,&room).await?; }
     value["room_id"] = json!(room);
     Ok(Json(value))
 }
 
-async fn add_relation_bundles(app: &App,session: &Session,partition: &str,room: &str,event: &mut Value) -> Result<()> {
-    let (thread,replacement) = reactions::bundles(app,session,partition,event).await?;
+async fn add_relation_bundles(app: &App,session: &Session,partition: &str,room: Option<&str>,upper: u64,event: &mut Value) -> Result<()> {
+    let (thread,replacement) = reactions::bundles(app,session,partition,event,upper).await?;
     if let Some(mut bundle) = thread {
-        bundle["latest_event"]["room_id"] = json!(room);
+        if let Some(room) = room { bundle["latest_event"]["room_id"] = json!(room); }
         event["unsigned"]["m.relations"]["m.thread"] = bundle;
     }
     if let Some(mut replacement) = replacement {
-        replacement["room_id"] = json!(room);
+        if let Some(room) = room { replacement["room_id"] = json!(room); }
         event["unsigned"]["m.relations"]["m.replace"] = replacement;
     }
     Ok(())
 }
 
-async fn bundle_page(app: &App,session: &Session,partition: &str,room: &str,events: &mut [Value]) -> Result<()> {
+async fn bundle_page(app: &App,session: &Session,partition: &str,room: Option<&str>,upper: u64,events: &mut [Value]) -> Result<()> {
     use futures_util::{StreamExt,TryStreamExt,stream};
     let mut reads = Vec::with_capacity(events.len());
-    for event in events { reads.push(add_relation_bundles(app,session,partition,room,event)); }
+    for event in events { reads.push(add_relation_bundles(app,session,partition,room,upper,event)); }
     stream::iter(reads).buffer_unordered(4).try_for_each(|()|async {Ok(())}).await
 }
 
@@ -658,9 +658,9 @@ async fn context(State(app): State<Arc<App>>,headers: HeaderMap,Path((room,id)):
         state.retain(|event|event["type"]!="m.room.member" || event["state_key"].as_str().is_some_and(|id|senders.contains(id)));
     }
     if experimental {
-        add_relation_bundles(&app,&session,&partition,&room,&mut target).await?;
-        bundle_page(&app,&session,&partition,&room,&mut before).await?;
-        bundle_page(&app,&session,&partition,&room,&mut after).await?;
+        add_relation_bundles(&app,&session,&partition,Some(&room),head,&mut target).await?;
+        bundle_page(&app,&session,&partition,Some(&room),head,&mut before).await?;
+        bundle_page(&app,&session,&partition,Some(&room),head,&mut after).await?;
     }
     before.reverse();
     for event in before.iter_mut().chain(std::iter::once(&mut target)).chain(after.iter_mut()).chain(state.iter_mut()) { event["room_id"] = json!(&room); }
