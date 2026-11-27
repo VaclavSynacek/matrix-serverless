@@ -596,10 +596,19 @@ async fn event(State(app): State<Arc<App>>,headers: HeaderMap,Path((room,event))
     let session = app.auth(&headers).await?;
     let (partition,experimental) = rooms::authorized_partition(&app,&session,&room).await?;
     let (_,mut value) = indexed_event(&app,&session,&partition,&event).await?;
+    if experimental { add_thread_bundle(&app,&session,&partition,&room,&mut value).await?; }
     app.auth(&headers).await?;
     if experimental { rooms::authorized_partition(&app,&session,&room).await?; }
     value["room_id"] = json!(room);
     Ok(Json(value))
+}
+
+async fn add_thread_bundle(app: &App,session: &Session,partition: &str,room: &str,event: &mut Value) -> Result<()> {
+    if let Some(mut bundle) = reactions::thread_bundle(app,session,partition,event).await? {
+        bundle["latest_event"]["room_id"] = json!(room);
+        event["unsigned"]["m.relations"]["m.thread"] = bundle;
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -634,6 +643,7 @@ async fn context(State(app): State<Arc<App>>,headers: HeaderMap,Path((room,id)):
         }
         state.retain(|event|event["type"]!="m.room.member" || event["state_key"].as_str().is_some_and(|id|senders.contains(id)));
     }
+    if experimental { add_thread_bundle(&app,&session,&partition,&room,&mut target).await?; }
     before.reverse();
     for event in before.iter_mut().chain(std::iter::once(&mut target)).chain(after.iter_mut()).chain(state.iter_mut()) { event["room_id"] = json!(&room); }
     app.auth(&headers).await?;

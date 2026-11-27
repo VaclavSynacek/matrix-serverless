@@ -9,9 +9,42 @@ pub(super) fn index(app: &App,partition: &str,content: &Value,seq: u64) -> Resul
     let target = content["m.relates_to"]["event_id"].as_str().ok_or_else(invalid)?;
     let mut row = key(partition,&relation_key(target,seq));
     row.insert("seq".into(),number(seq));
+    row.insert("relation_type".into(),string(content["m.relates_to"]["rel_type"].as_str().ok_or_else(invalid)?));
     let put = Put::builder().table_name(&app.table).set_item(Some(row)).condition_expression("attribute_not_exists(pk)")
         .build().map_err(|_|unavailable())?;
     Ok(TransactWriteItem::builder().put(put).build())
+}
+
+pub(super) async fn thread_bundle(app: &App,session: &Session,partition: &str,event: &Value) -> Result<Option<Value>> {
+    if event["type"]!="m.room.encrypted" { return Ok(None); }
+    let target = event["event_id"].as_str().ok_or_else(unavailable)?;
+    let Some(marker) = app.read(partition,&format!("id#{target}")).await? else { return Ok(None); };
+    if marker.get("is_thread_root").and_then(|value|value.as_bool().ok())!=Some(&true) { return Ok(None); }
+    let rows = app.db().await.query().table_name(&app.table).consistent_read(true).scan_index_forward(false).limit(49)
+        .key_condition_expression("pk = :pk AND sk BETWEEN :first AND :last")
+        .expression_attribute_values(":pk",string(partition))
+        .expression_attribute_values(":first",string(relation_key(target,0)))
+        .expression_attribute_values(":last",string(relation_key(target,u64::MAX))).send().await.map_err(|_|unavailable())?;
+    // Don't report an approximate count. Large threads still use /relations.
+    if rows.items().len()>48 || rows.last_evaluated_key().is_some_and(|key|!key.is_empty()) { return Ok(None); }
+    let data = account_data::snapshot(app,&session.user).await?;
+    let own = app.user_id(&session.user);
+    let mut participated = event["sender"]==own;
+    let mut latest = None;
+    let mut count = 0;
+    for row in rows.items() {
+        if text(row,"relation_type").is_some_and(|kind|kind!="m.thread") { continue; }
+        let seq = integer(row,"seq").ok_or_else(unavailable)?;
+        let row = app.read(partition,&event_key(seq)).await?.ok_or_else(unavailable)?;
+        let reply = event_response(&row,session)?;
+        let meta = &reply["content"]["m.relates_to"];
+        if reply["type"]!="m.room.encrypted" || meta["rel_type"]!="m.thread" || meta["event_id"]!=target
+            || !data.allows_timeline_event(&reply) { continue; }
+        participated |= reply["sender"]==own;
+        count += 1;
+        if latest.is_none() { latest = Some(reply); }
+    }
+    Ok(latest.map(|latest|json!({"count":count,"latest_event":latest,"current_user_participated":participated})))
 }
 
 fn slot_key(event: &Value) -> Result<String> {
