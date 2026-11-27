@@ -83,11 +83,12 @@ module "media" {
 }
 
 module "runtime_role" {
-  source        = "../runtime-role"
-  role_prefix   = "${var.name}-"
-  function_name = var.name
-  table_arn     = module.storage.table.arn
-  media_arn     = module.media.bucket.arn
+  source             = "../runtime-role"
+  role_prefix        = "${var.name}-"
+  function_name      = var.name
+  table_arn          = module.storage.table.arn
+  media_arn          = module.media.bucket.arn
+  fixture_partitions = false
 }
 
 module "artifact" {
