@@ -40,7 +40,7 @@ struct Position {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Request {
-    #[serde(default)] conn_id: String,
+    conn_id: Option<String>,
     #[serde(default)] room_subscriptions: BTreeMap<String,Subscription>,
     #[serde(default)] lists: BTreeMap<String,List>,
     #[serde(default)] extensions: Extensions,
@@ -99,13 +99,14 @@ pub(super) async fn sync(State(app): State<Arc<App>>,headers: HeaderMap,query: s
         axum::extract::rejection::JsonRejection::JsonSyntaxError(_) => Error(StatusCode::BAD_REQUEST,"M_BAD_JSON","Invalid sliding sync JSON"),
         _ => invalid(),
     })?;
-    if body.conn_id.len()>64 || body.room_subscriptions.len()>24 || body.room_subscriptions.values().any(|r|r.required_state.len()>64)
+    let conn_id = body.conn_id.as_deref().unwrap_or_default();
+    if conn_id.len()>64 || body.room_subscriptions.len()>24 || body.room_subscriptions.values().any(|r|r.required_state.len()>64)
         || body.lists.len()>16 || body.lists.iter().any(|(name,list)|name.is_empty() || name.len()>64 || list.required_state.len()>64
             || list.ranges.len()>16 || list.ranges.iter().any(|[first,last]|first>last || *last>1000)) {
         return Err(invalid());
     }
     for room in body.room_subscriptions.keys() { ruma_common::RoomId::parse(room.as_str()).map_err(|_|invalid())?; }
-    let scope = format!("sliding-connection:{}",digest(&body.conn_id));
+    let scope = format!("sliding-connection:{}",digest(conn_id));
     let prior = if let Some(pos) = &query.pos {
         let (body,tag) = pos.rsplit_once('~').filter(|_|pos.len()<=12500).ok_or_else(unknown_pos)?;
         session.parse(&format!("{scope}:{body}"),tag).map_err(|_|unknown_pos())?;
