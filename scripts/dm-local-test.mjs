@@ -1129,6 +1129,16 @@ try {
       const receiptReplay = await request(`/sync?since=${encodeURIComponent(collided.next_batch)}`,{token:bob});
       assert.ok(!receiptReplay.rooms.join[newRoom]?.ephemeral?.events.some(e=>e.type==='m.receipt'));
       console.log('PASS: classic sync preserves colliding thread receipt scopes without repeating unchanged receipts');
+      const collisionSlide = {...slidingBody,extensions:{receipts:{enabled:true}}};
+      const poll = pos=>slide(bob,pos,200,collisionSlide);
+      const firstFrame = await poll();
+      const nextFrame = await poll(firstFrame.pos);
+      assert.deepEqual(await poll(firstFrame.pos),nextFrame,'retry must return the same pending receipt frame');
+      const lastFrame = await poll(nextFrame.pos);
+      const frameScopes = [firstFrame,nextFrame,lastFrame].map(frame=>frame.extensions.receipts.rooms[newRoom].content[threadRoot.event_id]['m.read']['@alice:localhost'].thread_id??'unthreaded');
+      assert.deepEqual(new Set(frameScopes),new Set(['unthreaded','main',threadRoot.event_id]));
+      assert.deepEqual((await poll(lastFrame.pos)).extensions.receipts.rooms,{});
+      console.log('PASS: Sliding Sync delivers colliding receipt scopes across retry-safe cursor frames');
       console.log('PASS: authorized message redaction is transactional, idempotent and visible in sync and history');
       await stop(); disableFixture = true; await start();
       assert.ok(!(await request('/joined_rooms',{token:bob})).joined_rooms.includes(room));

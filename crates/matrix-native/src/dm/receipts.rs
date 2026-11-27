@@ -138,7 +138,7 @@ pub(super) async fn sync(app: &App,session: &Session,room: &str,prior: &typing::
     Ok(())
 }
 
-pub(super) async fn room_events(app: &App,session: &Session,room: &str,prior: &typing::Snapshot,next: &mut typing::Snapshot,include_receipts: bool,include_marker: bool,split_collisions: bool) -> Result<(Vec<Value>,Option<Value>)> {
+pub(super) async fn room_events(app: &App,session: &Session,room: &str,prior: &typing::Snapshot,next: &mut typing::Snapshot,include_receipts: bool,include_marker: bool,all_frames: bool) -> Result<(Vec<Value>,Option<Value>)> {
     let (_,receipts) = read(app,room).await?;
     let mut fully_read = None;
     if let Some(content) = marker(&receipts,&session.user).filter(|_|include_marker) {
@@ -150,29 +150,38 @@ pub(super) async fn room_events(app: &App,session: &Session,room: &str,prior: &t
         }
     }
     if !include_receipts { return Ok((vec![],fully_read)); }
-    let mut visible = json!({});
-    let mut overflow = Vec::new();
+    let mut frames: Vec<Value> = Vec::new();
     for (user,kinds) in receipts {
         let mxid = app.user_id(&user);
         for (slot,receipt) in kinds {
             let kind = slot.split_once('#').map_or(slot.as_str(),|(kind,_)|kind);
             if kind=="m.fully_read" || (kind=="m.read.private" && user!=session.user) { continue; }
-            let cell = &mut visible[&receipt.event_id][kind][&mxid];
             let mut value = json!({"ts":receipt.ts});
             if let Some(thread) = receipt.thread_id { value["thread_id"] = json!(thread); }
-            if !cell.is_null() && split_collisions {
-                // The Matrix map has only one cell for this event, kind and
-                // user. Classic sync can send additional receipt events.
-                overflow.push(json!({"type":"m.receipt","content":{(receipt.event_id):{(kind):{(mxid.clone()):value}}}}));
-            } else if !cell["ts"].as_u64().is_some_and(|ts|ts>receipt.ts) { *cell = value; }
+            // Each Matrix receipt map has one cell per event, kind and user.
+            // Pack non-colliding scopes together into as few events as possible.
+            let index = frames.iter().position(|frame|frame[&receipt.event_id][kind][&mxid].is_null())
+                .unwrap_or(frames.len());
+            if index==frames.len() { frames.push(json!({})); }
+            frames[index][&receipt.event_id][kind][&mxid] = value;
         }
     }
-    if visible.as_object().is_none_or(|value|value.is_empty()) { return Ok((vec![],fully_read)); }
-    let mut events = vec![json!({"type":"m.receipt","content":visible})];
-    events.extend(overflow);
+    if frames.is_empty() { return Ok((vec![],fully_read)); }
+    let mut events = frames.into_iter().map(|content|json!({"type":"m.receipt","content":content})).collect::<Vec<_>>();
     let id = typing::marker(&format!("receipts:{room}"));
     let state = typing::marker(&serde_json::to_string(&events).map_err(|_|unavailable())?);
-    next.insert(id.clone(),state.clone());
-    if prior.get(&id)==Some(&state) { events.clear(); }
-    Ok((events,fully_read))
+    if all_frames || events.len()==1 {
+        next.insert(id.clone(),state.clone());
+        if prior.get(&id)==Some(&state) { events.clear(); }
+        return Ok((events,fully_read));
+    }
+    // Sliding Sync can carry only one receipt event per room per response.
+    // Keep the acknowledged frame count in the signed cursor so retries are
+    // deterministic and the next poll drains any remaining collision frames.
+    let sent = prior.get(&id).and_then(|cursor|cursor.split_once(':'))
+        .filter(|(snapshot,_)|*snapshot==state).and_then(|(_,count)|count.parse::<usize>().ok()).unwrap_or(0).min(events.len());
+    let next_frame = events.into_iter().nth(sent).into_iter().collect::<Vec<_>>();
+    let count = sent+next_frame.len();
+    next.insert(id,format!("{state}:{count}"));
+    Ok((next_frame,fully_read))
 }
