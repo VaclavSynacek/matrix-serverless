@@ -34,9 +34,10 @@ pub(super) fn is_control(kind: &str,content: &Value) -> bool {
     (kind=="m.room.message" && content["msgtype"]=="m.key.verification.request") || kind_fields(kind).is_some()
 }
 
-pub(super) async fn authorize(app: &App,session: &Session,room: &RoomId,partition: &str,kind: &str,content: &Value) -> Result<TransactWriteItem> {
+pub(super) async fn authorize(app: &App,session: &Session,room: &RoomId,partition: &str,kind: &str,content: &Value) -> Result<Vec<TransactWriteItem>> {
     let fields = content.as_object().ok_or_else(invalid)?;
     let own = app.user_id(&session.user);
+    let mut actions = Vec::new();
     let peer: OwnedUserId = if kind=="m.room.message" {
         if !fields.keys().all(|key|matches!(key.as_str(),"msgtype" | "body" | "from_device" | "methods" | "to"))
             || content["from_device"]!=session.device || !methods(&content["methods"])
@@ -60,11 +61,32 @@ pub(super) async fn authorize(app: &App,session: &Session,room: &RoomId,partitio
             // cannot take over the initiating device's verification exchange.
             if request["content"]["from_device"]!=session.device { return Err(forbidden()); }
             recipient
-        } else if recipient==own { sender } else { return Err(forbidden()); };
+        } else if recipient==own {
+            let sk = format!("verification#{id}");
+            let claim = app.read(partition,&sk).await?;
+            let responder = claim.as_ref().and_then(|row|text(row,"device"));
+            if responder.is_some_and(|device|device!=session.device) { return Err(forbidden()); }
+            if kind=="m.key.verification.ready" && responder.is_none() {
+                let put = Put::builder().table_name(&app.table)
+                    .set_item(Some({let mut row = key(partition,&sk); row.insert("device".into(),string(&session.device)); row}))
+                    .condition_expression("attribute_not_exists(pk)").build().map_err(|_|unavailable())?;
+                actions.push(TransactWriteItem::builder().put(put).build());
+            } else if responder.is_none() && kind!="m.key.verification.cancel" {
+                return Err(forbidden());
+            } else if responder.is_none() {
+                // A decline may be sent before ready, but must not race a
+                // different device accepting the same request.
+                let check = aws_sdk_dynamodb::types::ConditionCheck::builder().table_name(&app.table)
+                    .set_key(Some(key(partition,&sk))).condition_expression("attribute_not_exists(pk)").build().map_err(|_|unavailable())?;
+                actions.push(TransactWriteItem::builder().condition_check(check).build());
+            }
+            sender
+        } else { return Err(forbidden()); };
         UserId::parse(peer).map_err(|_|unavailable())?
     };
     if peer.as_str()==own { return Err(invalid()); }
     let user = rooms::account_localpart(app,&peer)?;
     if !rooms::joined_users(app,room).await?.iter().any(|joined|joined==user) { return Err(forbidden()); }
-    rooms::membership_check(app,room,user)
+    actions.push(rooms::membership_check(app,room,user)?);
+    Ok(actions)
 }

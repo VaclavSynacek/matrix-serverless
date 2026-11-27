@@ -944,6 +944,16 @@ try {
       assert.notEqual(secondAlice.device_id,aliceInfo.device_id);
       const cancel = {code:'m.user',reason:'Cancelled','m.relates_to':ready['m.relates_to']};
       await verify(secondAlice.access_token,'m.key.verification.cancel','verification-other-initiator-device',cancel,403);
+      const otherBob = await login('bob',passwords.bob);
+      await verify(otherBob.access_token,'m.key.verification.ready','verification-other-responder-ready',{...ready,from_device:otherBob.device_id},403);
+      await verify(otherBob.access_token,'m.key.verification.cancel','verification-other-responder-cancel',cancel,403);
+      const race = await verify(alice,'m.room.message','verification-race',verification);
+      const raced = await Promise.all([bob,otherBob.access_token].map((token,index)=>fetch(`${base}${api}${trustedPath}/send/m.key.verification.ready/ready-race-${index}`,{
+        method:'PUT',headers:{authorization:`Bearer ${token}`,'content-type':'application/json'},signal:AbortSignal.timeout(10000),
+        body:JSON.stringify({...ready,from_device:index?otherBob.device_id:bobInfo.device_id,'m.relates_to':{rel_type:'m.reference',event_id:race.event_id}}),
+      })));
+      assert.deepEqual(raced.map(response=>response.status).sort(),[200,403]);
+      await Promise.all(raced.map(response=>response.body?.cancel()));
       const qrStart = {from_device:bobInfo.device_id,method:'m.reciprocate.v1','m.relates_to':ready['m.relates_to']};
       for (const secret of ['not a base64 secret','YQ']) {
         await verify(bob,'m.key.verification.start','invalid-qr-secret',{...qrStart,secret},400);

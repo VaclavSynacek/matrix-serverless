@@ -258,7 +258,11 @@ async fn send(State(app): State<Arc<App>>, headers: HeaderMap, Path((room, kind,
             .transact_items(receipts::index_action(&app,&partition,&event_id,seq)?);
         if experimental {
             let id = ruma_common::RoomId::parse(room.as_str()).map_err(|_|invalid())?;
-            if control { request = request.transact_items(verification::authorize(&app,&session,&id,&partition,&kind,&content).await?); }
+            if control {
+                for action in verification::authorize(&app,&session,&id,&partition,&kind,&content).await? {
+                    request = request.transact_items(action);
+                }
+            }
             request = request.transact_items(rooms::membership_check(&app,&id,&session.user)?)
                 .transact_items(rooms::can_send(&app,&partition,&session.user).await?)
                 .transact_items(timestamp::index(&app,&partition,seq,&payload)?);
