@@ -34,6 +34,10 @@ impl Snapshot {
     fn event_list(entries: &BTreeMap<String,Entry>, since: u64) -> Vec<Value> {
         entries.iter().filter(|(_,entry)|entry.seq>since).map(|(event_type,entry)|json!({"type":event_type,"content":entry.content})).collect()
     }
+    pub fn direct_rooms(&self) -> std::collections::BTreeSet<&str> {
+        self.global.get("m.direct").and_then(|entry|entry.content.as_object()).into_iter()
+            .flat_map(|users|users.values()).filter_map(Value::as_array).flatten().filter_map(Value::as_str).collect()
+    }
     pub fn global_events(&self,since: u64) -> Vec<Value> { Self::event_list(&self.global,since) }
     pub fn room_events(&self,room: &str,since: u64) -> Vec<Value> {
         self.rooms.get(room).map_or_else(Vec::new,|entries|Self::event_list(entries,since))

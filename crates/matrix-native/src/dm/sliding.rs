@@ -22,6 +22,7 @@ struct List {
 struct ListFilter {
     is_invite: Option<bool>,
     is_encrypted: Option<bool>,
+    is_dm: Option<bool>,
     room_types: Option<Vec<Option<String>>>,
     not_room_types: Option<Vec<Option<String>>>,
 }
@@ -47,6 +48,8 @@ struct Position {
     typing: typing::Snapshot,
     #[serde(default,skip_serializing_if="BTreeMap::is_empty")]
     receipts: typing::Snapshot,
+    #[serde(default,skip_serializing_if="BTreeMap::is_empty")]
+    direct: BTreeMap<String,bool>,
 }
 
 #[derive(Deserialize)]
@@ -136,6 +139,8 @@ pub(super) async fn sync(State(app): State<Arc<App>>,headers: HeaderMap,query: s
         let mut list_results = serde_json::Map::new();
         let mut windows = BTreeMap::new();
         let mut selected_rooms = body.room_subscriptions.clone();
+        let data = account_data::snapshot(&app,&session.user).await?;
+        let direct = data.direct_rooms();
         let fixture = app.room_id();
         let mut candidates = Vec::new();
         let member_rooms = rooms::list(&app,&session.user).await?;
@@ -153,10 +158,11 @@ pub(super) async fn sync(State(app): State<Arc<App>>,headers: HeaderMap,query: s
         }
         candidates.sort_by(|a,b|b.0.cmp(&a.0).then_with(||a.1.cmp(&b.1)));
         for (name,list) in &body.lists {
-            let matching = candidates.iter().filter(|(_,_,invite,encrypted)|list.filters.is_invite.is_none_or(|wanted|wanted==*invite)
+            let matching = candidates.iter().filter(|(_,id,invite,encrypted)|list.filters.is_invite.is_none_or(|wanted|wanted==*invite)
                 && list.filters.is_encrypted.is_none_or(|wanted|wanted==*encrypted)
                 // Every room in the current local engine is an untyped chat room.
-                && list.filters.matches_room_type(None)).collect::<Vec<_>>();
+                && list.filters.matches_room_type(None)
+                && list.filters.is_dm.is_none_or(|wanted|wanted==direct.contains(id.as_str()))).collect::<Vec<_>>();
             let mut ops = Vec::new();
             let mut configured = std::collections::BTreeSet::new();
             for &[first,last] in &list.ranges {
@@ -203,7 +209,12 @@ pub(super) async fn sync(State(app): State<Arc<App>>,headers: HeaderMap,query: s
             let since = previous.filter(|_|!reconfigured);
             next.room_configs.insert(room.clone(),config);
             next.joined.insert(room.clone(),head);
-            if since==Some(head) { continue; }
+            let is_dm = direct.contains(room.as_str());
+            next.direct.insert(room.clone(),is_dm);
+            if since==Some(head) {
+                if prior.direct.get(room)!=Some(&is_dm) { result.insert(room.clone(),json!({"is_dm":is_dm})); }
+                continue;
+            }
             // For a changed projection, send a replacement snapshot, including
             // older events if the client expanded its requested timeline.
             let start = since.unwrap_or(0).max(head.saturating_sub(sub.timeline_limit.min(50)));
@@ -224,7 +235,7 @@ pub(super) async fn sync(State(app): State<Arc<App>>,headers: HeaderMap,query: s
                 Err(error) => return Err(error),
             }
             let scope = if experimental {format!("back:{room}")} else {"back".into()};
-            result.insert(room.clone(),json!({"membership":"join","bump_stamp":activity,"initial":since.is_none(),"name":name,"avatar":avatar,"joined_count":joined_count,
+            result.insert(room.clone(),json!({"membership":"join","is_dm":is_dm,"bump_stamp":activity,"initial":since.is_none(),"name":name,"avatar":avatar,"joined_count":joined_count,
                 "invited_count":invited_count,"required_state":state,"timeline":timeline,"limited":start>since.unwrap_or(0),
                 "prev_batch":session.cursor(&scope,start),"num_live":previous.map_or(0,|seq|head-start.max(seq))}));
         }
@@ -263,7 +274,6 @@ pub(super) async fn sync(State(app): State<Arc<App>>,headers: HeaderMap,query: s
             extensions.insert("e2ee".into(),payload);
         }
         if let Some(ext) = body.extensions.account_data.as_ref().filter(|ext|ext.enabled) {
-            let data = account_data::snapshot(&app,&session.user).await?;
             let covered = next.joined.keys().filter(|id|ext.includes(id,&body.room_subscriptions,&windows)).collect::<Vec<_>>();
             let scope = typing::marker(&serde_json::to_string(&covered).map_err(|_|unavailable())?);
             let since = prior.account_data.as_ref().map_or(0,|(seq,_)|*seq);
