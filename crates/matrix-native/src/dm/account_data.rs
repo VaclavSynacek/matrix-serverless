@@ -40,7 +40,8 @@ impl Snapshot {
             let events = Self::event_list(entries,since);
             if events.is_empty() { continue; }
             let value = joined.entry(room.clone()).or_insert_with(||json!({}));
-            value["account_data"] = json!({"events":events});
+            if let Some(existing) = value["account_data"]["events"].as_array_mut() { existing.extend(events); }
+            else { value["account_data"] = json!({"events":events}); }
         }
         json!({"events":Self::event_list(&self.global,since)})
     }
@@ -57,6 +58,7 @@ async fn authorize(app: &App, headers: &HeaderMap, user: &str, room: Option<&str
 
 async fn get(app: &App,headers: &HeaderMap,user: &str,room: Option<&str>,kind: &str) -> Result<Json<Value>> {
     let session = authorize(app,headers,user,room,kind).await?;
+    if let Some(room) = room.filter(|_|kind=="m.fully_read") { return receipts::fully_read(app,&session,room).await; }
     let data = snapshot(app,&session.user).await?;
     let value = match room {
         Some(room) => data.rooms.get(room).and_then(|types|types.get(kind)),

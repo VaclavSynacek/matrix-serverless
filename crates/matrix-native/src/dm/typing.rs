@@ -68,10 +68,10 @@ pub(super) fn encode(session: &Session, snapshot: &Snapshot) -> Result<String> {
 
 pub(super) fn decode(session: &Session, value: Option<&str>) -> Result<Snapshot> {
     let Some(value) = value else { return Ok(Snapshot::new()); };
-    let (body,tag) = value.split_once('.').filter(|_|value.len()<=4096).ok_or_else(invalid)?;
+    let (body,tag) = value.split_once('.').filter(|_|value.len()<=6000).ok_or_else(invalid)?;
     session.parse(&format!("typing:{body}"),tag)?;
     let snapshot: Snapshot = serde_json::from_slice(&B64.decode(body).map_err(|_|invalid())?).map_err(|_|invalid())?;
-    if snapshot.len()>50 { return Err(invalid()); }
+    if snapshot.len()>75 { return Err(invalid()); }
     Ok(snapshot)
 }
 

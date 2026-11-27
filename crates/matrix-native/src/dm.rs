@@ -461,6 +461,7 @@ pub(crate) fn router(table: String, server: String) -> Router {
         .route("/rooms/{room}/messages", get(messages))
         .route("/rooms/{room}/typing/{user}",put(typing::set))
         .route("/rooms/{room}/receipt/{kind}/{event}",axum::routing::post(receipts::set))
+        .route("/rooms/{room}/read_markers",axum::routing::post(receipts::set_markers))
         .route("/rooms/{room}/members", get(members))
         .route("/rooms/{room}/state", get(state_all))
         .route("/rooms/{room}/state/{kind}", state_route.clone())

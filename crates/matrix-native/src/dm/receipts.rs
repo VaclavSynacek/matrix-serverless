@@ -34,20 +34,45 @@ async fn read(app: &App,room: &str) -> Result<(Option<String>,Receipts)> {
 pub(super) async fn set(State(app): State<Arc<App>>,headers: HeaderMap,Path((room,kind,event)): Path<(String,String,String)>,Json(body): Json<Input>) -> Result<Json<Value>> {
     let session = app.auth(&headers).await?;
     if !matches!(kind.as_str(),"m.read" | "m.read.private") || body.thread_id.is_some() { return Err(invalid()); }
-    ruma_common::EventId::parse(event.as_str()).map_err(|_|invalid())?;
-    let (timeline,experimental) = rooms::authorized_partition(&app,&session,&room).await?;
-    let index = app.read(&timeline,&format!("id#{event}")).await?
-        .ok_or(Error(StatusCode::NOT_FOUND,"M_NOT_FOUND","Unknown room event"))?;
-    let seq = integer(&index,"seq").ok_or_else(unavailable)?;
-    let receipt = Receipt {event_id:event,seq,ts:now_ms()};
+    apply(&app,&session,&room,[(kind,event)]).await
+}
+
+#[derive(Deserialize)]
+pub(super) struct Markers {
+    #[serde(rename="m.fully_read")] fully_read: Option<String>,
+    #[serde(rename="m.read")] read: Option<String>,
+    #[serde(rename="m.read.private")] private: Option<String>,
+}
+
+pub(super) async fn set_markers(State(app): State<Arc<App>>,headers: HeaderMap,Path(room): Path<String>,Json(body): Json<Markers>) -> Result<Json<Value>> {
+    let session = app.auth(&headers).await?;
+    let entries = [("m.fully_read",body.fully_read),("m.read",body.read),("m.read.private",body.private)]
+        .into_iter().filter_map(|(kind,event)|event.map(|event|(kind.to_owned(),event))).collect::<Vec<_>>();
+    apply(&app,&session,&room,entries).await
+}
+
+async fn apply(app: &App,session: &Session,room: &str,entries: impl IntoIterator<Item=(String,String)>) -> Result<Json<Value>> {
+    let (timeline,experimental) = rooms::authorized_partition(app,session,room).await?;
+    let mut updates = Vec::new();
+    for (kind,event) in entries {
+        ruma_common::EventId::parse(event.as_str()).map_err(|_|invalid())?;
+        let index = app.read(&timeline,&format!("id#{event}")).await?
+            .ok_or(Error(StatusCode::NOT_FOUND,"M_NOT_FOUND","Unknown room event"))?;
+        updates.push((kind,Receipt {event_id:event,seq:integer(&index,"seq").ok_or_else(unavailable)?,ts:now_ms()}));
+    }
     for attempt in 0..6 {
-        let (old,mut receipts) = read(&app,&room).await?;
+        let (old,mut receipts) = read(app,room).await?;
         let by_user = receipts.entry(session.user.clone()).or_default();
-        if by_user.get(&kind).is_some_and(|previous|previous.seq>=seq) { return Ok(Json(json!({}))); }
-        by_user.insert(kind.clone(),receipt.clone());
+        let mut changed = false;
+        for (kind,receipt) in &updates {
+            if by_user.get(kind).is_some_and(|previous|previous.seq>=receipt.seq) { continue; }
+            by_user.insert(kind.clone(),receipt.clone());
+            changed = true;
+        }
+        if !changed { return Ok(Json(json!({}))); }
         let encoded = serde_json::to_string(&receipts).map_err(|_|unavailable())?;
         if encoded.len()>20_000 { return Err(Error(StatusCode::BAD_REQUEST,"M_LIMIT_EXCEEDED","Room receipt storage limit reached")); }
-        let mut item = key(&partition(&room),"data");
+        let mut item = key(&partition(room),"data");
         item.insert("json".into(),string(encoded));
         let put = Put::builder().table_name(&app.table).set_item(Some(item));
         let put = match old {
@@ -56,23 +81,41 @@ pub(super) async fn set(State(app): State<Arc<App>>,headers: HeaderMap,Path((roo
         }.build().map_err(|_|unavailable())?;
         let mut request = app.db().await.transact_write_items().transact_items(TransactWriteItem::builder().put(put).build());
         if experimental {
-            let id = ruma_common::RoomId::parse(room.as_str()).map_err(|_|invalid())?;
-            request = request.transact_items(rooms::membership_check(&app,&id,&session.user)?);
+            let id = ruma_common::RoomId::parse(room).map_err(|_|invalid())?;
+            request = request.transact_items(rooms::membership_check(app,&id,&session.user)?);
         }
         if request.send().await.is_ok() { return Ok(Json(json!({}))); }
-        rooms::authorized_partition(&app,&session,&room).await?;
+        rooms::authorized_partition(app,session,room).await?;
         tokio::time::sleep(Duration::from_millis(20*(attempt+1))).await;
     }
     Err(unavailable())
 }
 
+fn marker(receipts: &Receipts,user: &str) -> Option<Value> {
+    receipts.get(user).and_then(|kinds|kinds.get("m.fully_read")).map(|receipt|json!({"event_id":receipt.event_id}))
+}
+
+pub(super) async fn fully_read(app: &App,session: &Session,room: &str) -> Result<Json<Value>> {
+    let (_,receipts) = read(app,room).await?;
+    marker(&receipts,&session.user).map(Json).ok_or(Error(StatusCode::NOT_FOUND,"M_NOT_FOUND","Read marker not set"))
+}
+
 pub(super) async fn sync(app: &App,session: &Session,room: &str,prior: &typing::Snapshot,next: &mut typing::Snapshot,joined: &mut serde_json::Map<String,Value>) -> Result<()> {
     let (_,receipts) = read(app,room).await?;
+    if let Some(content) = marker(&receipts,&session.user) {
+        let id = typing::marker(&format!("fully-read:{room}"));
+        let state = typing::marker(&content.to_string());
+        next.insert(id.clone(),state.clone());
+        if prior.get(&id)!=Some(&state) {
+            let entry = joined.entry(room.to_owned()).or_insert_with(||json!({}));
+            entry["account_data"] = json!({"events":[{"type":"m.fully_read","content":content}]});
+        }
+    }
     let mut visible = json!({});
     for (user,kinds) in receipts {
         let mxid = app.user_id(&user);
         for (kind,receipt) in kinds {
-            if kind=="m.read.private" && user!=session.user { continue; }
+            if kind=="m.fully_read" || (kind=="m.read.private" && user!=session.user) { continue; }
             visible[&receipt.event_id][&kind][&mxid] = json!({"ts":receipt.ts});
         }
     }

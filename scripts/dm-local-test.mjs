@@ -470,16 +470,26 @@ try {
       const receiverSince = (await request('/sync',{token:bob})).next_batch;
       await receipt(alice,'m.read',newest);
       await receipt(alice,'m.read',duplicate[0].event_id); // Older receipts cannot roll back progress.
-      await receipt(alice,'m.read.private',newest);
+      const beforeMarker = (await request('/sync',{token:alice})).next_batch;
+      const markerUrl = `${path}/read_markers`;
+      const ownMarker = `/user/%40alice%3Alocalhost${path}/account_data/m.fully_read`;
+      await request(markerUrl,{method:'POST',token:alice,body:{'m.fully_read':newest,'m.read.private':'$missing'},status:404});
+      await request(ownMarker,{token:alice,status:404});
+      await request(markerUrl,{method:'POST',token:alice,body:{'m.fully_read':newest,'m.read.private':newest}});
+      assert.deepEqual(await request(ownMarker,{token:alice}),{event_id:newest});
+      await request(ownMarker,{token:bob,status:403});
+      const markerSync = await request(`/sync?since=${encodeURIComponent(beforeMarker)}`,{token:alice});
+      assert.deepEqual(markerSync.rooms.join[newRoom].account_data.events,[{type:'m.fully_read',content:{event_id:newest}}]);
       const recipientReceipt = await request(`/sync?since=${encodeURIComponent(receiverSince)}`,{token:bob});
       const notification = recipientReceipt.rooms.join[newRoom].ephemeral.events.find(e=>e.type==='m.receipt');
       assert.deepEqual(Object.keys(notification.content),[newest]);
       assert.equal(typeof notification.content[newest]['m.read']['@alice:localhost'].ts,'number');
       assert.equal(notification.content[newest]['m.read.private'],undefined);
+      assert.equal(recipientReceipt.rooms.join[newRoom].account_data,undefined);
       const own = (await request('/sync',{token:alice})).rooms.join[newRoom].ephemeral.events.find(e=>e.type==='m.receipt');
       assert.equal(typeof own.content[newest]['m.read.private']['@alice:localhost'].ts,'number');
       assert.equal((await request(`/sync?since=${encodeURIComponent(recipientReceipt.next_batch)}`,{token:bob})).rooms.join[newRoom],undefined);
-      console.log('PASS: monotonic room receipts, private receipt isolation and incremental sync');
+      console.log('PASS: monotonic room receipts, atomic read markers, private isolation and incremental sync');
       await invite(alice,'@charlie:localhost');
       await join(current);
       const members = await request(`${path}/members?membership=join`,{token:bob});
