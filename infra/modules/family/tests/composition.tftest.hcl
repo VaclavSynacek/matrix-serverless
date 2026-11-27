@@ -14,6 +14,9 @@ mock_provider "aws" {
   mock_resource "aws_lambdaweb_function_endpoint" {
     defaults = { domain_name = "origin.example.org" }
   }
+  mock_resource "aws_cloudfront_distribution" {
+    defaults = { domain_name = "edge.cloudfront.net", hosted_zone_id = "Z2FDTNDATAQYW2" }
+  }
 }
 
 variables {
@@ -36,6 +39,11 @@ run "managed_family_plan" {
   }
 
   assert {
+    condition     = length(aws_route53_record.matrix) == 0
+    error_message = "DNS must remain unmanaged unless a hosted-zone ID was supplied."
+  }
+
+  assert {
     condition     = aws_lambdaweb_function_endpoint.matrix.auth_type == "IamAuth"
     error_message = "The Lambda Web Function must not expose a public origin."
   }
@@ -47,5 +55,19 @@ run "managed_family_plan" {
       aws_lambdaweb_function_revision.matrix.service_config[0].environment_variables.MATRIX_MANAGED_USERS == "true"
     )
     error_message = "The family runtime must use the managed roster and must not expose the old fixture room."
+  }
+}
+
+run "managed_dns_plan" {
+  command = plan
+  variables { route53_zone_id = "Z01234567890123456789" }
+
+  assert {
+    condition = (
+      aws_route53_record.matrix[0].name == "chat.example.org" &&
+      aws_route53_record.matrix[0].type == "A" &&
+      aws_route53_record.matrix[0].alias[0].name == "edge.cloudfront.net"
+    )
+    error_message = "The configured hostname must alias the CloudFront distribution."
   }
 }

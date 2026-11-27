@@ -22,6 +22,12 @@ variable "hostname" {
   }
 }
 
+variable "route53_zone_id" {
+  description = "Optional existing public Route 53 hosted zone. When null, configure DNS using dns_target."
+  type        = string
+  default     = null
+}
+
 variable "certificate_arn" {
   description = "Existing us-east-1 ACM certificate covering hostname."
   type        = string
@@ -134,7 +140,22 @@ module "edge" {
   custom_domain   = { hostname = var.hostname, certificate_arn = var.certificate_arn }
 }
 
-output "public_url" { value = "https://${var.hostname}" }
+resource "aws_route53_record" "matrix" {
+  count   = var.route53_zone_id == null ? 0 : 1
+  zone_id = var.route53_zone_id
+  name    = var.hostname
+  type    = "A"
+  alias {
+    name                   = module.edge.distribution.domain_name
+    zone_id                = module.edge.distribution.hosted_zone_id
+    evaluate_target_health = false
+  }
+}
+
+output "public_url" {
+  value      = "https://${var.hostname}"
+  depends_on = [module.edge, aws_route53_record.matrix]
+}
 output "dns_target" { value = module.edge.distribution }
 output "table_name" { value = module.storage.table.name }
 output "media_bucket" { value = module.media.bucket.name }
