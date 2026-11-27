@@ -58,7 +58,7 @@ resource "aws_iam_role_policy" "dm_test" {
   count = var.dm_test_server_name == null ? 0 : 1
   role  = aws_iam_role.dm_test[0].id
   policy = jsonencode({ Version = "2012-10-17", Statement = [
-    { Effect = "Allow", Action = ["s3:PutObject", "s3:GetObject", "s3:AbortMultipartUpload"], Resource = "${aws_s3_bucket.media_probe.arn}/matrix-media/*" },
+    { Effect = "Allow", Action = ["s3:PutObject", "s3:GetObject", "s3:AbortMultipartUpload"], Resource = "${module.media.bucket.arn}/matrix-media/*" },
     { Effect = "Allow", Action = ["logs:CreateLogStream", "logs:PutLogEvents"], Resource = "${aws_cloudwatch_log_group.dm_test[0].arn}:*" },
     { Effect = "Allow", Action = ["dynamodb:GetItem", "dynamodb:Query"], Resource = module.storage[0].table.arn },
     { Effect = "Allow", Action = ["dynamodb:DeleteItem"], Resource = module.storage[0].table.arn, Condition = { "ForAllValues:StringEquals" = { "dynamodb:LeadingKeys" = ["session"] } } },

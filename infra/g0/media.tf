@@ -4,43 +4,36 @@ variable "media_recovery_versions" {
   default     = false
 }
 
-resource "aws_s3_bucket" "media_probe" {
-  bucket        = "matrix-g0-media-${data.aws_caller_identity.current.account_id}"
-  force_destroy = true
-}
-resource "aws_s3_bucket_versioning" "media_probe" {
-  count  = var.media_recovery_versions ? 1 : 0
-  bucket = aws_s3_bucket.media_probe.id
-  versioning_configuration { status = "Enabled" }
+module "media" {
+  source          = "../modules/media"
+  name            = "matrix-g0-media-${data.aws_caller_identity.current.account_id}"
+  disposable      = true
+  retain_versions = var.media_recovery_versions
 }
 
-resource "aws_s3_bucket_public_access_block" "media_probe" {
-  bucket                  = aws_s3_bucket.media_probe.id
-  block_public_acls       = true
-  block_public_policy     = true
-  ignore_public_acls      = true
-  restrict_public_buckets = true
+moved {
+  from = aws_s3_bucket.media_probe
+  to   = module.media.aws_s3_bucket.media
 }
-resource "aws_s3_bucket_lifecycle_configuration" "media_probe" {
-  bucket = aws_s3_bucket.media_probe.id
-  rule {
-    id     = "abort-disposable-probes"
-    status = "Enabled"
-    filter { prefix = "probe/" }
-    abort_incomplete_multipart_upload { days_after_initiation = 1 }
-    expiration { days = 1 }
-    noncurrent_version_expiration { noncurrent_days = 1 }
-  }
-  rule {
-    id     = "abort-client-media-multipart"
-    status = "Enabled"
-    filter { prefix = "matrix-media/" }
-    abort_incomplete_multipart_upload { days_after_initiation = 1 }
-  }
+
+moved {
+  from = aws_s3_bucket_versioning.media_probe[0]
+  to   = module.media.aws_s3_bucket_versioning.media[0]
 }
+
+moved {
+  from = aws_s3_bucket_public_access_block.media_probe
+  to   = module.media.aws_s3_bucket_public_access_block.media
+}
+
+moved {
+  from = aws_s3_bucket_lifecycle_configuration.media_probe
+  to   = module.media.aws_s3_bucket_lifecycle_configuration.media
+}
+
 resource "aws_iam_role_policy" "media_probe" {
   role = aws_iam_role.web.id
   policy = jsonencode({ Version = "2012-10-17", Statement = [{
-    Effect = "Allow", Action = ["s3:PutObject", "s3:GetObject", "s3:AbortMultipartUpload"], Resource = "${aws_s3_bucket.media_probe.arn}/probe/*"
+    Effect = "Allow", Action = ["s3:PutObject", "s3:GetObject", "s3:AbortMultipartUpload"], Resource = "${module.media.bucket.arn}/probe/*"
   }] })
 }

@@ -55,9 +55,9 @@ resource "aws_lambdaweb_function_revision" "probe" {
       MATRIX_DM_ENCRYPTED       = tostring(var.dm_test_encrypted)
       MATRIX_MANAGED_USERS      = tostring(var.users != null)
       MATRIX_EXPERIMENTAL_ROOMS = tostring(var.experimental_rooms)
-      MATRIX_DM_MEDIA_BUCKET    = aws_s3_bucket.media_probe.id
+      MATRIX_DM_MEDIA_BUCKET    = module.media.bucket.name
       } : {
-      G0_MEDIA_BUCKET       = aws_s3_bucket.media_probe.id
+      G0_MEDIA_BUCKET       = module.media.bucket.name
       APPSYNC_HTTP_HOST     = aws_appsync_api.probe.dns["HTTP"]
       APPSYNC_REALTIME_HOST = aws_appsync_api.probe.dns["REALTIME"]
     }
