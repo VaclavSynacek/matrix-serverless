@@ -39,6 +39,9 @@ pub(super) async fn redact(State(app): State<Arc<App>>,headers: HeaderMap,Path((
             let before = text(&row,"json").ok_or_else(unavailable)?;
             let mut after: Value = serde_json::from_str(before).map_err(|_|unavailable())?;
             if after["unsigned"].get("redacted_because").is_some() { continue; }
+            if after["type"]=="m.reaction" {
+                if let Some(release) = reactions::release(&app,&partition,&after).await? { actions.push(release); }
+            }
             after["content"] = json!({});
             after["unsigned"]["redacted_because"] = event.clone();
             let update = Update::builder().table_name(&app.table).set_key(Some(key(&partition,&target_key)))

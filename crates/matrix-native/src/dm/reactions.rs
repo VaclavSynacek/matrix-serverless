@@ -13,6 +13,35 @@ pub(super) fn index(app: &App,partition: &str,content: &Value,seq: u64) -> Resul
     Ok(TransactWriteItem::builder().put(put).build())
 }
 
+fn slot_key(event: &Value) -> Result<String> {
+    let relation = &event["content"]["m.relates_to"];
+    let identity = [event["sender"].as_str().ok_or_else(unavailable)?, relation["event_id"].as_str().ok_or_else(unavailable)?,
+        relation["key"].as_str().ok_or_else(unavailable)?];
+    Ok(format!("annotation-slot#{}",digest(&serde_json::to_string(&identity).map_err(|_|unavailable())?)))
+}
+
+pub(super) async fn reserve(app: &App,partition: &str,event: &Value) -> Result<TransactWriteItem> {
+    let sk = slot_key(event)?;
+    if app.read(partition,&sk).await?.as_ref().and_then(|row|text(row,"reaction_id")).is_some() {
+        return Err(Error(StatusCode::BAD_REQUEST,"M_DUPLICATE_ANNOTATION","This reaction already exists"));
+    }
+    let write = Update::builder().table_name(&app.table).set_key(Some(key(partition,&sk)))
+        .condition_expression("attribute_not_exists(reaction_id)").update_expression("SET reaction_id = :event")
+        .expression_attribute_values(":event",string(event["event_id"].as_str().ok_or_else(unavailable)?)).build().map_err(|_|unavailable())?;
+    Ok(TransactWriteItem::builder().update(write).build())
+}
+
+pub(super) async fn release(app: &App,partition: &str,event: &Value) -> Result<Option<TransactWriteItem>> {
+    let sk = slot_key(event)?;
+    let id = event["event_id"].as_str().ok_or_else(unavailable)?;
+    let row = app.read(partition,&sk).await?;
+    if row.as_ref().and_then(|row|text(row,"reaction_id"))!=Some(id) { return Ok(None); }
+    let write = Update::builder().table_name(&app.table).set_key(Some(key(partition,&sk)))
+        .condition_expression("reaction_id = :event").update_expression("REMOVE reaction_id")
+        .expression_attribute_values(":event",string(id)).build().map_err(|_|unavailable())?;
+    Ok(Some(TransactWriteItem::builder().update(write).build()))
+}
+
 #[derive(Deserialize)]
 pub(super) struct Page { dir: Option<String>, from: Option<String>, to: Option<String>, limit: Option<u64> }
 

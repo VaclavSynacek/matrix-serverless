@@ -263,7 +263,18 @@ async fn send(State(app): State<Arc<App>>, headers: HeaderMap, Path((room, kind,
         if experimental {
             let id = ruma_common::RoomId::parse(room.as_str()).map_err(|_|invalid())?;
             if reaction {
-                request = request.transact_items(reactions::authorize(&app,&session,&partition,&content).await?)
+                let target = reactions::authorize(&app,&session,&partition,&content).await?;
+                let slot = match reactions::reserve(&app,&partition,&payload).await {
+                    Ok(slot) => slot,
+                    Err(error @ Error(_,"M_DUPLICATE_ANNOTATION",_)) => {
+                        if let Some(row) = app.read("txn",&txn_key).await? {
+                            return Ok(Json(json!({"event_id":text(&row,"event_id").ok_or_else(unavailable)?})));
+                        }
+                        return Err(error);
+                    },
+                    Err(error) => return Err(error),
+                };
+                request = request.transact_items(target).transact_items(slot)
                     .transact_items(reactions::index(&app,&partition,&content,seq)?);
             }
             if control {

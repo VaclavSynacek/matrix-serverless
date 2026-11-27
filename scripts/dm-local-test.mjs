@@ -1041,6 +1041,9 @@ try {
       const reactionDelta = (await request(`/sync?since=${encodeURIComponent(reactionCursor)}`,{token:alice})).rooms.join[newRoom].timeline.events;
       assert.deepEqual(reactionDelta.map(e=>[e.event_id,e.type,e.content['m.relates_to']]),[[reaction.event_id,'m.reaction',
         {rel_type:'m.annotation',event_id:memberMessage.event_id,key:'👍'}]]);
+      assert.equal((await react(bob,memberMessage.event_id,'duplicate-annotation',400)).errcode,'M_DUPLICATE_ANNOTATION');
+      const otherReactionDevice = await login('bob',passwords.bob);
+      assert.equal((await react(otherReactionDevice.access_token,memberMessage.event_id,'duplicate-other-device',400)).errcode,'M_DUPLICATE_ANNOTATION');
       const secondReaction = await react(alice,memberMessage.event_id,'second-reaction');
       // Target removal does not disturb the room sequence or its relation cursor.
       const relatedPath = `${path}/relations/${encodeURIComponent(memberMessage.event_id)}`;
@@ -1057,6 +1060,14 @@ try {
       assert.ok(hiddenPage.next_batch);
       assert.deepEqual((await relations(`?dir=f&from=${encodeURIComponent(hiddenPage.next_batch)}`)).chunk.map(e=>e.event_id),[secondReaction.event_id]);
       assert.deepEqual((await getEvent(alice,reaction.event_id)).content,{});
+      const reapplied = await Promise.all([bob,otherReactionDevice.access_token].map((token,index)=>fetch(`${base}${api}${path}/send/m.reaction/reapply-${index}`,{
+        method:'PUT',headers:{authorization:`Bearer ${token}`,'content-type':'application/json'},signal:AbortSignal.timeout(10000),
+        body:JSON.stringify({'m.relates_to':{rel_type:'m.annotation',event_id:memberMessage.event_id,key:'👍'}}),
+      })));
+      assert.deepEqual(reapplied.map(response=>response.status).sort(),[200,400]);
+      assert.notEqual((await reapplied.find(response=>response.ok).json()).event_id,reaction.event_id);
+      assert.equal((await reapplied.find(response=>!response.ok).json()).errcode,'M_DUPLICATE_ANNOTATION');
+      console.log('PASS: duplicate annotations are blocked across devices until the original reaction is redacted');
       console.log('PASS: encrypted rooms deliver scoped reactions and let senders remove them');
       await redact(alice,memberMessage.event_id,'moderate');
       assert.deepEqual((await context(bob,memberMessage.event_id,0)).event.content,{});
