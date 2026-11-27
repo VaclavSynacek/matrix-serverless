@@ -25,9 +25,16 @@ struct ListFilter {
     is_dm: Option<bool>,
     room_types: Option<Vec<Option<String>>>,
     not_room_types: Option<Vec<Option<String>>>,
+    tags: Option<Vec<String>>,
+    not_tags: Option<Vec<String>>,
 }
 
 impl ListFilter {
+    fn matches_tags(&self,tags: Option<&serde_json::Map<String,Value>>) -> bool {
+        let intersects = |wanted: &Vec<String>|tags.is_some_and(|tags|wanted.iter().any(|tag|tags.contains_key(tag)));
+        self.tags.as_ref().is_none_or(intersects) && !self.not_tags.as_ref().is_some_and(intersects)
+    }
+
     fn matches_room_type(&self,kind: Option<&str>) -> bool {
         let contains = |types: &Vec<Option<String>>|types.iter().any(|entry|entry.as_deref()==kind);
         self.room_types.as_ref().is_none_or(contains) && !self.not_room_types.as_ref().is_some_and(contains)
@@ -162,6 +169,7 @@ pub(super) async fn sync(State(app): State<Arc<App>>,headers: HeaderMap,query: s
                 && list.filters.is_encrypted.is_none_or(|wanted|wanted==*encrypted)
                 // Every room in the current local engine is an untyped chat room.
                 && list.filters.matches_room_type(None)
+                && list.filters.matches_tags(data.tags(id))
                 && list.filters.is_dm.is_none_or(|wanted|wanted==direct.contains(id.as_str()))).collect::<Vec<_>>();
             let mut ops = Vec::new();
             let mut configured = std::collections::BTreeSet::new();
