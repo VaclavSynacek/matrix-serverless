@@ -16,6 +16,8 @@ struct Pusher {
     data: Value,
     #[serde(default,skip_serializing_if="Option::is_none")]
     epoch: Option<String>,
+    #[serde(default)]
+    registered_at: u64,
 }
 
 fn enabled() -> bool { std::env::var("MATRIX_PUSH_GATEWAY_URL").is_ok_and(|url| !url.is_empty()) }
@@ -74,7 +76,9 @@ pub(super) async fn list(State(app): State<Arc<App>>,headers: HeaderMap) -> Resu
     for (id,pusher) in stored {
         if pusher.epoch==session.epoch && owners(&app,&id).await?.1.contains(&session.user) {
             let mut value = serde_json::to_value(pusher).map_err(|_|unavailable())?;
-            value.as_object_mut().ok_or_else(unavailable)?.remove("epoch");
+            let fields = value.as_object_mut().ok_or_else(unavailable)?;
+            fields.remove("epoch");
+            fields.remove("registered_at");
             value["kind"] = json!("http");
             visible.push(value);
         }
@@ -100,16 +104,22 @@ pub(super) async fn set(State(app): State<Arc<App>>,headers: HeaderMap,Json(body
                 device_display_name:field("device_display_name",128)?.into(),lang:field("lang",32)?.into(),
                 profile_tag:body.get("profile_tag").filter(|value|!value.is_null()).map(|value|
                     value.as_str().filter(|tag|tag.len()<=64 && !tag.chars().any(char::is_control)).map(str::to_owned).ok_or_else(invalid)).transpose()?,
-                data:body["data"].clone(),epoch:session.epoch.clone()})
+                data:body["data"].clone(),epoch:session.epoch.clone(),registered_at:now_ms()})
         },
         _ => return Err(invalid()),
     };
     for attempt in 0..6 {
         let ((old_reg,mut stored),(old_owners,mut owning)) = tokio::try_join!(registrations(&app,&session.user),owners(&app,&id))?;
         if let Some(pusher) = &registration {
+            let mut pusher = pusher.clone();
+            if owning.contains(&session.user) {
+                if let Some(prior) = stored.get(&id).filter(|prior|prior.epoch==session.epoch && prior.registered_at>0) {
+                    pusher.registered_at = prior.registered_at;
+                }
+            }
             if !append { owning.clear(); }
             owning.insert(session.user.clone());
-            stored.insert(id.clone(),pusher.clone());
+            stored.insert(id.clone(),pusher);
         } else {
             let removed = stored.remove(&id).is_some();
             if !owning.remove(&session.user) && !removed { return Ok(Json(json!({}))); }
