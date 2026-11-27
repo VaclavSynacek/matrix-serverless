@@ -930,7 +930,13 @@ try {
       const verification = {msgtype:'m.key.verification.request',body:'Key verification request',from_device:aliceInfo.device_id,methods:['m.sas.v1'],to:'@bob:localhost'};
       await verify(alice,'m.room.message','verification-spoof',{...verification,from_device:bobInfo.device_id},400);
       await verify(alice,'m.room.message','verification-outsider',{...verification,to:'@charlie:localhost'},403);
+      const trustedSubscription = {conn_id:'verification-activity',room_subscriptions:{[trusted]:{timeline_limit:2,required_state:[]}}};
+      const beforeVerification = await slide(bob,undefined,200,trustedSubscription);
       const savedRequest = await verify(alice,'m.room.message','verification-request',verification);
+      const afterVerification = (await slide(bob,beforeVerification.pos,200,trustedSubscription)).rooms[trusted];
+      assert.deepEqual(afterVerification.timeline.map(event=>event.event_id),[savedRequest.event_id]);
+      assert.equal(afterVerification.bump_stamp,beforeVerification.rooms[trusted].bump_stamp);
+      console.log('PASS: verification advances the timeline without bumping the room activity order');
       const mislabeled = await fetch(`${base}${api}${trustedPath}/send/m.room.encrypted/non-json`,{method:'PUT',
         headers:{authorization:`Bearer ${alice}`,'content-type':'text/plain'},
         body:JSON.stringify({algorithm:'m.megolm.v1.aes-sha2',session_id:'test',ciphertext:'opaque'}),signal:AbortSignal.timeout(10000)});
