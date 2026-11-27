@@ -46,6 +46,9 @@ if node -e 'process.exit(require(process.argv[1]).experimental_rooms === true ? 
   table=$(tofu -chdir=infra/g0 output -raw dm_test_table)
   node scripts/dm-staging-managed-users.mjs issue "$profiles" "$table"
   node scripts/dm-staging-commander.mjs "$url" "$profiles" --created-room
+  if [[ ${DM_TEST_MEDIA:-0} == 1 ]]; then
+    node scripts/dm-staging-media.mjs "$url" "$profiles"
+  fi
 elif node -e 'process.exit(require(process.argv[1]).dm_test_encrypted === true ? 0 : 1)' "$profiles/staging.tfvars.json"; then
   node scripts/dm-staging-commander.mjs "$url" "$profiles" --encrypted
 else
