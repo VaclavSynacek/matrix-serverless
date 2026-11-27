@@ -24,6 +24,11 @@ pub(super) async fn display_name(State(app): State<Arc<App>>, headers: HeaderMap
     profile(State(app),headers,Path(user)).await
 }
 
+pub(super) async fn discovery(State(app): State<Arc<App>>) -> Result<Json<Value>> {
+    let name = ruma_common::ServerName::parse(&app.server).map_err(|_|unavailable())?;
+    Ok(Json(json!({"m.homeserver":{"base_url":format!("https://{name}")}})))
+}
+
 pub(super) fn default_push_rules(app: &App,session: &Session) -> Result<Value> {
     let id = UserId::parse(app.user_id(&session.user)).map_err(|_|unavailable())?;
     let rules = ruma_common::push::Ruleset::server_default(&id);

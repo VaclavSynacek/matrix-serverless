@@ -10,6 +10,7 @@ crate-type = ["cdylib"]
 napi = { version = "3", features = ["napi8", "tokio_rt"] }
 napi-derive = "3"
 axum = "0.8"
+tower-http = { version = "0.6", features = ["cors"] }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time"] }
 aws-config = "1"
 aws-sdk-dynamodb = { version = "1", default-features = false, features = ["rt-tokio", "rustls", "default-https-client"] }

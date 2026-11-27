@@ -466,11 +466,21 @@ pub(crate) fn router(table: String, server: String) -> Router {
             .route("/rooms/{room}/unban",post(rooms::unban))
             .route("/join/{room}",post(rooms::join))
     } else { api };
+    use axum::http::{Method,header};
+    use tower_http::cors::{Any,CorsLayer};
+    // Matrix browser clients use Bearer headers, not cross-origin cookies.
+    let cors = CorsLayer::new().allow_origin(Any)
+        .allow_methods([Method::GET,Method::HEAD,Method::POST,Method::PUT,Method::PATCH,Method::DELETE,Method::OPTIONS])
+        .allow_headers([header::AUTHORIZATION,header::CONTENT_TYPE,header::ACCEPT,header::HeaderName::from_static("x-requested-with")])
+        .expose_headers([header::CONTENT_DISPOSITION,header::CONTENT_LENGTH])
+        .max_age(Duration::from_secs(600));
     let router = Router::new().merge(media::routes())
+        .route("/.well-known/matrix/client",get(accounts::discovery))
         .route("/_matrix/client/versions", get(|| async { Json(json!({"versions":["v1.1"]})) }))
         .nest("/_matrix/client/v3", api.clone()).nest("/_matrix/client/r0", api)
         .fallback(|| async { Error(StatusCode::NOT_FOUND,"M_UNRECOGNIZED","Not implemented by the DM fixture") })
         .layer(axum::extract::DefaultBodyLimit::max(16*1024))
+        .layer(cors)
         .with_state(state);
     #[cfg(debug_assertions)]
     if std::env::var_os("MATRIX_DM_TRACE_LOCAL").is_some() {

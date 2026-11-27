@@ -84,6 +84,19 @@ try {
     seed(user,hashes[user]);
   }
   await start();
+  const discovery = await fetch(`${base}/.well-known/matrix/client`,{headers:{origin:'https://client.example'}});
+  assert.equal(discovery.status,200);
+  assert.equal(discovery.headers.get('access-control-allow-origin'),'*');
+  assert.deepEqual(await discovery.json(),{'m.homeserver':{base_url:'https://localhost'}});
+  const preflight = await fetch(`${base}/_matrix/client/v3/sync`,{method:'OPTIONS',headers:{origin:'https://client.example',
+    'access-control-request-method':'GET','access-control-request-headers':'authorization, content-type'}});
+  assert.equal(preflight.status,200);
+  assert.match(preflight.headers.get('access-control-allow-headers'),/authorization/i);
+  assert.equal(preflight.headers.get('access-control-allow-credentials'),null);
+  const denied = await fetch(`${base}/_matrix/client/v3/sync`,{headers:{origin:'https://client.example'}});
+  assert.equal(denied.status,401);
+  assert.equal(denied.headers.get('access-control-allow-origin'),'*');
+  console.log('PASS: Matrix client discovery, cross-origin preflight and authenticated route protection');
   const login = (user, password, status = 200) => request('/login', { method: 'POST', body: { type: 'm.login.password', identifier: { type: 'm.id.user', user }, password }, status });
   await login('alice', 'wrong', 403);
   await request('/sync', { status: 401 });
