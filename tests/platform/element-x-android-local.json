@@ -8,7 +8,14 @@
     "The app accepted a private encrypted room invite, sent an m.room.encrypted event, and displayed a decrypted reply sent by unmodified matrix-commander-rs.",
     "After notification permission was granted, Element X registered an HTTP pusher using app_id im.vector.app.android, format event_id_only, and https://matrix.org/_matrix/push/v1/notify. The private push token was not included in the test evidence."
   ],
-  "not_verified": [
-    "DynamoDB Streams and queue wiring, recipient selection and push rules, delivery to the real gateway, and a notification on a locked emulator."
-  ]
+  "staging_rehearsal": {
+    "region": "eu-central-1",
+    "verified": [
+      "Element X signed in via CloudFront, registered an event-ID-only pusher, and joined the encrypted rehearsal room.",
+      "One encrypted CLI message produced one DynamoDB outbox candidate and one durable accepted delivery outcome via Streams, SQS, Lambda and the live Matrix.org gateway."
+    ],
+    "not_verified": [
+      "The emulator process exited with code 139 after the screen sleep step. Gateway acceptance did not establish FCM delivery, a visible lock-screen notification, or tap-to-decrypt."
+    ]
+  }
 }
