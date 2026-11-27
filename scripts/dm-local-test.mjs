@@ -519,9 +519,19 @@ try {
       await updateState(bob,'m.room.name',{name:'Unauthorized name'},403);
       await updateState(alice,'m.room.encryption',{algorithm:'none'},403);
       const [nameEvent,topicEvent] = await Promise.all([updateState(alice,'m.room.name',{name:'New family chat'}),updateState(alice,'m.room.topic',{topic:'Family topic'})]);
-      const stateUpdate = (await request(`/sync?since=${encodeURIComponent(priorState)}`,{token:bob})).rooms.join[newRoom].state.events;
-      assert.equal(stateUpdate.find(e=>e.type==='m.room.name').event_id,nameEvent.event_id);
-      assert.equal(stateUpdate.find(e=>e.type==='m.room.topic').event_id,topicEvent.event_id);
+      const changedRoom = (await request(`/sync?since=${encodeURIComponent(priorState)}`,{token:bob})).rooms.join[newRoom];
+      for (const source of [changedRoom.state.events,changedRoom.timeline.events]) {
+        assert.equal(source.find(e=>e.type==='m.room.name').event_id,nameEvent.event_id);
+        assert.equal(source.find(e=>e.type==='m.room.topic').event_id,topicEvent.event_id);
+      }
+      const forward = await request(`${path}/messages?dir=f&limit=2`,{token:bob});
+      const forwardNext = await request(`${path}/messages?dir=f&from=${encodeURIComponent(forward.end)}&limit=50`,{token:bob});
+      const forwardIds = [...forward.chunk,...forwardNext.chunk].map(e=>e.event_id);
+      const backward = await request(`${path}/messages?dir=b&limit=50`,{token:bob});
+      assert.deepEqual(forwardIds,backward.chunk.map(e=>e.event_id).reverse());
+      assert.deepEqual((await request(`${path}/messages?dir=f&to=${encodeURIComponent(forward.end)}&limit=50`,{token:bob})).chunk,forward.chunk);
+      assert.equal(forwardNext.end,undefined);
+      console.log('PASS: forward history pagination agrees with backward history and stops at a signed boundary');
       await stop(); await start();
       assert.deepEqual(await request(`${path}/state/m.room.name`,{token:bob}),{name:'New family chat'});
       assert.deepEqual(await request(`${path}/state/m.room.topic`,{token:bob}),{topic:'Family topic'});

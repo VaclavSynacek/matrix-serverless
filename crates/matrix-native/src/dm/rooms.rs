@@ -68,7 +68,7 @@ fn reverse_membership(user: &str, room: &RoomId, status: &str, sender: &str) -> 
     row
 }
 
-async fn append_membership(app: &App,room: &RoomId,entries: Vec<Value>,actions: &mut Vec<TransactWriteItem>) -> Result<()> {
+async fn append_events(app: &App,room: &RoomId,entries: Vec<Value>,actions: &mut Vec<TransactWriteItem>) -> Result<()> {
     let pk = room_partition(room);
     let old = app.head(&pk).await?;
     let next = old.checked_add(entries.len() as u64).ok_or_else(unavailable)?;
@@ -128,7 +128,7 @@ pub(super) async fn create(State(app): State<Arc<App>>, headers: HeaderMap, Json
     let data = json!({"creator":session.user,"name":body.name,"topic":body.topic,"is_direct":body.is_direct,"created_at":created_at});
     state.insert("json".into(),string(data.to_string()));
     actions.push(insert(&app,state)?);
-    append_membership(&app,&room,history,&mut actions).await?;
+    append_events(&app,&room,history,&mut actions).await?;
     app.db().await.transact_write_items().set_transact_items(Some(actions)).send().await.map_err(|_|unavailable())?;
     Ok(Json(json!({"room_id":room})))
 }
@@ -189,7 +189,7 @@ pub(super) async fn invite(State(app): State<Arc<App>>, headers: HeaderMap, Path
         insert(&app,row)?,insert(&app,membership(user,&room,"invite"))?];
     for attempt in 0..6 {
         let mut actions = base.clone();
-        append_membership(&app,&room,vec![event.clone()],&mut actions).await?;
+        append_events(&app,&room,vec![event.clone()],&mut actions).await?;
         match app.db().await.transact_write_items().set_transact_items(Some(actions)).send().await {
             Ok(_) => return Ok(Json(json!({}))),
             Err(error) => {
@@ -258,7 +258,7 @@ async fn transition(app: &App, actor: &Session, room: &RoomId, user: &str, old: 
     let event = member_event(app,room,user,timestamp,&event_row)?;
     for attempt in 0..6 {
         let mut transaction = actions.clone();
-        append_membership(app,room,vec![event.clone()],&mut transaction).await?;
+        append_events(app,room,vec![event.clone()],&mut transaction).await?;
         if app.db().await.transact_write_items().set_transact_items(Some(transaction)).send().await.is_ok() { return Ok(()); }
         let current = app.read(&pk,room.as_str()).await?;
         match current.as_ref().and_then(|row|text(row,"membership")) {
@@ -432,18 +432,17 @@ pub(super) async fn put_state(State(app): State<Arc<App>>, headers: HeaderMap, P
         // The update below compares the same JSON field checked for permission.
         authority(&app,&room,&session.user,&row,"state",None)?;
         if let Some(field) = field { state[field] = content[field].clone(); }
-        state["metadata_events"][&kind] = json!({"type":kind,"state_key":"","sender":app.user_id(&session.user),
+        let event = json!({"type":kind,"state_key":"","sender":app.user_id(&session.user),
             "content":content,"event_id":event_id,"origin_server_ts":now_ms()});
+        state["metadata_events"][&kind] = event.clone();
         let change = Update::builder().table_name(&app.table).set_key(Some(key(&pk,"state")))
             .condition_expression("#data = :old").update_expression("SET #data = :new")
             .expression_attribute_names("#data","json").expression_attribute_values(":old",string(old))
             .expression_attribute_values(":new",string(state.to_string())).build().map_err(|_|unavailable())?;
-        let wake = Update::builder().table_name(&app.table).set_key(Some(key("device-directory","head")))
-            .update_expression("ADD seq :one").expression_attribute_values(":one",number(1)).build().map_err(|_|unavailable())?;
-        let result = app.db().await.transact_write_items().transact_items(roster_check(&app,&session.user).await?)
-            .transact_items(membership_check(&app,&room,&session.user)?)
-            .transact_items(TransactWriteItem::builder().update(change).build())
-            .transact_items(TransactWriteItem::builder().update(wake).build()).send().await;
+        let mut actions = vec![roster_check(&app,&session.user).await?,membership_check(&app,&room,&session.user)?,
+            TransactWriteItem::builder().update(change).build()];
+        append_events(&app,&room,vec![event],&mut actions).await?;
+        let result = app.db().await.transact_write_items().set_transact_items(Some(actions)).send().await;
         if result.is_ok() { return Ok(Json(json!({"event_id":event_id}))); }
         authorized_partition(&app,&session,room.as_str()).await?;
     }

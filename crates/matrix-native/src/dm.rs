@@ -414,22 +414,34 @@ fn add_default_push_rules(app: &App,session: &Session,data: &mut Value) -> Resul
 }
 
 #[derive(Deserialize)]
-struct Messages { from: Option<String>, dir: String, limit: Option<u64> }
+struct Messages { from: Option<String>, to: Option<String>, dir: String, limit: Option<u64> }
 async fn messages(State(app): State<Arc<App>>, headers: HeaderMap, Path(room): Path<String>, Query(query): Query<Messages>) -> Result<Json<Value>> {
     let session = app.auth(&headers).await?;
     let (partition, experimental) = rooms::authorized_partition(&app,&session,&room).await?;
-    if query.dir != "b" { return Err(invalid()); }
-    let scope = if experimental { format!("back:{room}") } else { "back".into() };
+    let backwards = match query.dir.as_str() { "b" => true, "f" => false, _ => return Err(invalid()) };
+    let scope = if experimental || !backwards {
+        format!("{}:{room}",if backwards {"back"} else {"forward"})
+    } else { "back".into() };
     let head = app.head(&partition).await?;
-    let upper = query.from.as_deref().map(|s| session.parse(&scope,s)).transpose()?.unwrap_or(head);
-    if upper > head { return Err(invalid()); }
-    let lower = upper.saturating_sub(query.limit.unwrap_or(10).clamp(1,50));
+    let from = query.from.as_deref().map(|s|session.parse(&scope,s)).transpose()?.unwrap_or(if backwards {head} else {0});
+    // A boundary from the other pagination direction represents the same
+    // gap between events. It is still authenticated and scoped to this room.
+    let other_scope = if backwards { format!("forward:{room}") } else if experimental {format!("back:{room}")} else {"back".into()};
+    let to = query.to.as_deref().map(|s|session.parse(&scope,s).or_else(|_|session.parse(&other_scope,s)))
+        .transpose()?.unwrap_or(if backwards {0} else {head});
+    if from>head || to>head { return Err(invalid()); }
+    let limit = query.limit.unwrap_or(10).min(50);
+    let (lower,upper) = if backwards { (from.saturating_sub(limit).max(to.min(from)),from) }
+        else { (from,from.saturating_add(limit).min(to.max(from))) };
     let mut events = app.events(&partition,lower,upper,&session).await?;
     // /messages returns room events; /sync instead identifies the room by map key.
     for event in &mut events { event["room_id"] = json!(&room); }
-    events.reverse();
-    let mut response = json!({"start":session.cursor(&scope,upper),"chunk":events});
-    if lower > 0 { response["end"] = json!(session.cursor(&scope,lower)); }
+    if backwards { events.reverse(); }
+    let mut response = json!({"start":session.cursor(&scope,from),"chunk":events});
+    let end = if backwards {lower} else {upper};
+    if end!=from && ((backwards && end>to) || (!backwards && end<to)) {
+        response["end"] = json!(session.cursor(&scope,end));
+    }
     app.auth(&headers).await?;
     if experimental { rooms::authorized_partition(&app,&session,&room).await?; }
     Ok(Json(response))
