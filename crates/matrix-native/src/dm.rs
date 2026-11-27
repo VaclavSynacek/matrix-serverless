@@ -414,7 +414,7 @@ fn add_default_push_rules(app: &App,session: &Session,data: &mut Value) -> Resul
 }
 
 #[derive(Deserialize)]
-struct Messages { from: Option<String>, to: Option<String>, dir: String, limit: Option<u64> }
+struct Messages { from: Option<String>, to: Option<String>, dir: String, limit: Option<u64>, filter: Option<String> }
 async fn messages(State(app): State<Arc<App>>, headers: HeaderMap, Path(room): Path<String>, Query(query): Query<Messages>) -> Result<Json<Value>> {
     let session = app.auth(&headers).await?;
     let (partition, experimental) = rooms::authorized_partition(&app,&session,&room).await?;
@@ -430,10 +430,13 @@ async fn messages(State(app): State<Arc<App>>, headers: HeaderMap, Path(room): P
     let to = query.to.as_deref().map(|s|session.parse(&scope,s).or_else(|_|session.parse(&other_scope,s)))
         .transpose()?.unwrap_or(if backwards {0} else {head});
     if from>head || to>head { return Err(invalid()); }
-    let limit = query.limit.unwrap_or(10).min(50);
+    let filter = filters::RoomEventFilter::parse(query.filter.as_deref())?;
+    let limit = filter.limit(query.limit);
     let (lower,upper) = if backwards { (from.saturating_sub(limit).max(to.min(from)),from) }
         else { (from,from.saturating_add(limit).min(to.max(from))) };
     let mut events = app.events(&partition,lower,upper,&session).await?;
+    // Advance across the scanned range even when the filter produces an empty page.
+    events.retain(|event|filter.matches(event,&room));
     // /messages returns room events; /sync instead identifies the room by map key.
     for event in &mut events { event["room_id"] = json!(&room); }
     if backwards { events.reverse(); }
@@ -469,28 +472,29 @@ async fn event(State(app): State<Arc<App>>,headers: HeaderMap,Path((room,event))
 
 #[derive(Deserialize)]
 struct ContextQuery { limit: Option<u64>, filter: Option<String> }
-#[derive(Default,Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ContextFilter { #[serde(default)] lazy_load_members: bool }
 
 async fn context(State(app): State<Arc<App>>,headers: HeaderMap,Path((room,id)): Path<(String,String)>,Query(query): Query<ContextQuery>) -> Result<Json<Value>> {
     let session = app.auth(&headers).await?;
     let (partition,experimental) = rooms::authorized_partition(&app,&session,&room).await?;
-    let filter: ContextFilter = query.filter.as_deref().map(serde_json::from_str).transpose().map_err(|_|invalid())?.unwrap_or_default();
+    let filter = filters::RoomEventFilter::parse(query.filter.as_deref())?;
     let (seq,mut target) = indexed_event(&app,&session,&partition,&id).await?;
     let head = app.head(&partition).await?;
     if seq>head { return Err(unavailable()); }
-    let limit = query.limit.unwrap_or(10).min(50);
+    let limit = filter.limit(query.limit);
     let mut after_count = (head-seq).min(limit.div_ceil(2));
     let before_count = (seq-1).min(limit-after_count);
     after_count = (head-seq).min(limit-before_count);
     let from = seq-1-before_count;
     let to = seq+after_count;
     let (mut before,mut after) = tokio::try_join!(app.events(&partition,from,seq-1,&session),app.events(&partition,seq,to,&session))?;
+    let state_position = seq + after.iter().rposition(|event|filter.matches(event,&room)).map_or(0,|offset|offset as u64+1);
+    before.retain(|event|filter.matches(event,&room));
+    after.retain(|event|filter.matches(event,&room));
     let mut state = if experimental {
         let id = ruma_common::RoomId::parse(room.as_str()).map_err(|_|invalid())?;
-        rooms::state_at(&app,&id,to).await?
+        rooms::state_at(&app,&id,state_position).await?
     } else {room_state(&app)};
+    state.retain(|event|filter.matches(event,&room));
     if filter.lazy_load_members {
         let mut senders = std::collections::HashSet::from([app.user_id(&session.user)]);
         for event in before.iter().chain(std::iter::once(&target)).chain(after.iter()) {

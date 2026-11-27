@@ -50,6 +50,73 @@ impl Options {
         }
     }
 }
+#[derive(Default,Deserialize)]
+#[serde(default)]
+pub(super) struct RoomEventFilter {
+    types: Option<Vec<String>>,
+    not_types: Vec<String>,
+    senders: Option<Vec<String>>,
+    not_senders: Vec<String>,
+    contains_url: Option<bool>,
+    pub lazy_load_members: bool,
+    limit: Option<u64>,
+    rooms: Option<Vec<String>>,
+    not_rooms: Vec<String>,
+}
+
+// Matrix event-type filters use '*' as a wildcard, not a regular expression.
+fn matches_type(mut value: &str,pattern: &str) -> bool {
+    let Some((first,rest)) = pattern.split_once('*') else { return value==pattern; };
+    let Some(remainder) = value.strip_prefix(first) else { return false; };
+    let (middle,last) = rest.rsplit_once('*').unwrap_or(("",rest));
+    let Some(remainder) = remainder.strip_suffix(last) else { return false; };
+    value = remainder;
+    for part in middle.split('*') {
+        let Some(index) = value.find(part) else { return false; };
+        value = &value[index+part.len()..];
+    }
+    true
+}
+
+impl RoomEventFilter {
+    pub fn parse(raw: Option<&str>) -> Result<Self> {
+        match raw {
+            Some(raw) if raw.len()<=8192 => serde_json::from_str(raw).map_err(|_|invalid()),
+            Some(_) => Err(invalid()),
+            None => Ok(Self::default()),
+        }
+    }
+
+    pub fn limit(&self,requested: Option<u64>) -> u64 { requested.or(self.limit).unwrap_or(10).min(50) }
+
+    pub fn matches(&self,event: &Value,room: &str) -> bool {
+        let kind = event["type"].as_str().unwrap_or_default();
+        let sender = event["sender"].as_str().unwrap_or_default();
+        let has_url = event["content"]["url"].is_string();
+        self.contains_url.is_none_or(|wanted|wanted==has_url)
+            && !self.not_types.iter().any(|pattern|matches_type(kind,pattern))
+            && self.types.as_ref().is_none_or(|types|types.iter().any(|pattern|matches_type(kind,pattern)))
+            && !self.not_senders.iter().any(|id|id==sender)
+            && self.senders.as_ref().is_none_or(|ids|ids.iter().any(|id|id==sender))
+            && !self.not_rooms.iter().any(|id|id==room)
+            && self.rooms.as_ref().is_none_or(|ids|ids.iter().any(|id|id==room))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn glob_anchors_and_does_not_reuse_characters() {
+        assert!(matches_type("m.room.encrypted","m.*.enc*ed"));
+        assert!(matches_type("m.room.encrypted","m.**"));
+        assert!(!matches_type("other.m.room.encrypted","m.*"));
+        assert!(!matches_type("abc","ab*bc"));
+        assert!(!matches_type("m.room.name","m.room.name*abc"));
+    }
+}
+
 fn partition(user: &str) -> String { format!("filters#{user}") }
 fn missing() -> Error { Error(StatusCode::NOT_FOUND,"M_NOT_FOUND","Filter not found") }
 fn authorize(app: &App,session: &Session,user: &str) -> Result<()> {
