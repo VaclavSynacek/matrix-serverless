@@ -597,9 +597,26 @@ pub(super) async fn membership_snapshot(app: &App,room: &str,pk: &str,seq: u64) 
 }
 
 pub(super) async fn state(app: &App, session: &Session, room: &str) -> Result<Vec<Value>> {
+    let (partition,_) = authorized_partition(app,session,room).await?;
+    let id = RoomId::parse(room).map_err(|_|invalid())?;
+    let events = if has_state_history(app,&partition).await? {
+        state_in(app,&id,&partition,0,app.head(&partition).await?).await?
+    } else {
+        current_state(app,&id,read_room(app,&id).await?).await?
+    };
     authorized_partition(app,session,room).await?;
-    let (joined,_,_,_) = sync_snapshot(app,session,&Positions::new(),true,Some(0),false).await?;
-    joined.get(room).and_then(|entry| entry["state"]["events"].as_array()).cloned().ok_or_else(not_found)
+    Ok(events)
+}
+
+async fn current_state(app: &App,room: &RoomId,state: Room) -> Result<Vec<Value>> {
+    let mut events = fixed_state(&app.user_id(&state.creator),state.name.as_deref(),state.topic.as_deref());
+    for item in &mut events { decorate_state(room,state.created_at,item); }
+    events.retain(|event| !event["type"].as_str().is_some_and(|kind|state.metadata_events.contains_key(kind)));
+    events.extend(state.metadata_events.into_values());
+    for row in &membership_rows(app,room).await? {
+        events.push(member_event(app,room,text(row,"sk").ok_or_else(unavailable)?,state.created_at,row)?);
+    }
+    Ok(events)
 }
 
 pub(super) type Positions = BTreeMap<String,u64>;
@@ -710,7 +727,6 @@ pub(super) async fn sync_snapshot(app: &App, session: &Session, prior: &Position
             }
             continue;
         }
-        let creator = app.user_id(&state.creator);
         let mxid = app.user_id(user);
 
         if status == "invite" {
@@ -720,15 +736,7 @@ pub(super) async fn sync_snapshot(app: &App, session: &Session, prior: &Position
             // Keep the persisted invite ID for sync deduplication, not in the stripped state.
             invited.insert(room.to_string(),json!({"invite_state":{"events":invite_preview(app,&state,&invite)},"invite_id":invite["event_id"]}));
         } else if let Some((partition,head,since,after)) = cursor {
-            let mut events = fixed_state(&creator,state.name.as_deref(),state.topic.as_deref());
-            for item in &mut events {
-                decorate_state(&room,state.created_at,item);
-            }
-            events.retain(|event| !event["type"].as_str().is_some_and(|kind|state.metadata_events.contains_key(kind)));
-            events.extend(state.metadata_events.into_values());
-            for row in &membership_rows(app,&room).await? {
-                events.push(member_event(app,&room,text(row,"sk").ok_or_else(unavailable)?,state.created_at,row)?);
-            }
+            let mut events = current_state(app,&room,state).await?;
             let timeline = app.events(&partition,after,head,session).await?;
             let still_joined = app.read(&user_partition(user),room.as_str()).await?
                 .is_some_and(|row|text(&row,"membership")==Some("join"));
