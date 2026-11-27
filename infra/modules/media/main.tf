@@ -50,7 +50,10 @@ resource "aws_s3_bucket_lifecycle_configuration" "media" {
       filter { prefix = "probe/" }
       abort_incomplete_multipart_upload { days_after_initiation = 1 }
       expiration { days = 1 }
-      noncurrent_version_expiration { noncurrent_days = 1 }
+      dynamic "noncurrent_version_expiration" {
+        for_each = var.retain_versions ? [1] : []
+        content { noncurrent_days = 1 }
+      }
     }
   }
   rule {
