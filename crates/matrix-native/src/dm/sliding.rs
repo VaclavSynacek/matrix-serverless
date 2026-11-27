@@ -205,6 +205,7 @@ pub(super) async fn sync(State(app): State<Arc<App>>,headers: HeaderMap,query: s
         let direct = data.direct_rooms();
         let fixture = app.room_id();
         let mut candidates = Vec::new();
+        let mut invite_previews = BTreeMap::new();
         let member_rooms = rooms::membership_positions(&app,&session.user).await?;
         for (id,status,_) in &member_rooms {
             if status=="join" {
@@ -212,7 +213,10 @@ pub(super) async fn sync(State(app): State<Arc<App>>,headers: HeaderMap,query: s
                 if let Some(activity) = activity(&app,&session,id.as_str()).await? { candidates.push((activity,id.to_string(),false,true)); }
             } else if status=="invite" {
                 if body.lists.is_empty() && !selected_rooms.contains_key(id.as_str()) { continue; }
-                if let Some((_,ts,_)) = rooms::sliding_membership(&app,id,&session.user,status).await? { candidates.push((ts,id.to_string(),true,true)); }
+                if let Some((event,ts,preview)) = rooms::sliding_membership(&app,id,&session.user,status).await? {
+                    candidates.push((ts,id.to_string(),true,true));
+                    invite_previews.insert(id.as_str(),(event,ts,preview));
+                }
             }
         }
         if member(&session.user) && (!body.lists.is_empty() || selected_rooms.contains_key(&fixture)) {
@@ -221,8 +225,12 @@ pub(super) async fn sync(State(app): State<Arc<App>>,headers: HeaderMap,query: s
         candidates.sort_by(|a,b|b.0.cmp(&a.0).then_with(||a.1.cmp(&b.1)));
         let mut names = BTreeMap::new();
         if body.lists.values().any(|list|list.filters.room_name_like.is_some()) {
-            for (_,id,_,_) in &candidates {
-                let name = if id==&fixture { Some("Alice & Bob (test only)".to_owned()) }
+            for (_,id,invited,_) in &candidates {
+                let name = if *invited {
+                    invite_previews.get(id.as_str()).and_then(|(_,_,preview)|preview["invite_state"].as_array())
+                        .and_then(|state|state.iter().find(|event|event["type"]=="m.room.name"))
+                        .and_then(|event|event["content"]["name"].as_str()).filter(|name|!name.is_empty()).map(str::to_owned)
+                } else if id==&fixture { Some("Alice & Bob (test only)".to_owned()) }
                     else { rooms::room_name(&app,&ruma_common::RoomId::parse(id.as_str()).map_err(|_|unavailable())?).await? };
                 if let Some(name) = name { names.insert(id.as_str(),name.to_lowercase()); }
             }
@@ -349,7 +357,9 @@ pub(super) async fn sync(State(app): State<Arc<App>>,headers: HeaderMap,query: s
             let room = id.as_str();
             if !(status=="invite" && selected_rooms.contains_key(room)
                 || matches!(status.as_str(),"leave" | "ban") && (prior.joined.contains_key(room) || prior.membership.contains_key(room))) { continue; }
-            if let Some((event_id,ts,mut event)) = rooms::sliding_membership(&app,id,&session.user,status).await? {
+            let membership = if status=="invite" { invite_previews.remove(room) }
+                else { rooms::sliding_membership(&app,id,&session.user,status).await? };
+            if let Some((event_id,ts,mut event)) = membership {
                 let version = typing::marker(&event_id);
                 if prior.membership.get(room)!=Some(&version) {
                     event["bump_stamp"] = json!(ts);
