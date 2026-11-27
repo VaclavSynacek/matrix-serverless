@@ -293,6 +293,19 @@ try {
   const oldSync = token => request(`/sync?since=${encodeURIComponent(initial.next_batch)}`, {token});
   const dropped = await oldSync(bob);
   assert.deepEqual(dropped.to_device.events,[{type:'m.room.encrypted',sender:'@alice:localhost',content:opaque}]);
+  const cryptoSlide = (token,since,pos,status=200,limit=1) => request(`/org.matrix.simplified_msc3575/sync${pos?`?pos=${encodeURIComponent(pos)}`:''}`,{
+    prefix:'/_matrix/client/unstable',method:'POST',token,status,body:{conn_id:'local-crypto',extensions:{to_device:{enabled:true,since,limit},e2ee:{enabled:true}}}});
+  let droppedSlide;
+  if (experimentalRooms) {
+    droppedSlide = await cryptoSlide(bob);
+    assert.deepEqual(droppedSlide.extensions.to_device.events,dropped.to_device.events);
+    assert.ok(droppedSlide.extensions.e2ee.device_lists.changed.includes('@alice:localhost'));
+    assert.equal(typeof droppedSlide.extensions.e2ee.device_one_time_keys_count.signed_curve25519,'number');
+    assert.ok(Array.isArray(droppedSlide.extensions.e2ee.device_unused_fallback_key_types));
+    assert.deepEqual((await cryptoSlide(bob,undefined,undefined,200,0)).extensions.to_device.events,[]);
+    await cryptoSlide(alice,droppedSlide.extensions.to_device.next_batch,undefined,400);
+    assert.deepEqual((await cryptoSlide(alice)).extensions.to_device.events,[]);
+  }
   await stop(); await start();
   const replacement = (await login('alice',passwords.alice)).access_token;
   assert.deepEqual(await request(keyPath,{token:replacement}),preferred);
@@ -309,6 +322,14 @@ try {
   assert.deepEqual((await request(`/sync?since=${encodeURIComponent(replayed.next_batch)}`, {token:bob})).to_device.events,[]);
   assert.deepEqual((await request('/sync', {token:alice})).to_device.events,[]);
   console.log('PASS: to-device delivery survives a lost sync response and restart, with no duplicate or cross-device leak');
+  if (experimentalRooms) {
+    const replay = await cryptoSlide(bob);
+    assert.deepEqual(replay.extensions.to_device.events,droppedSlide.extensions.to_device.events);
+    const caughtUp = await cryptoSlide(bob,replayed.next_batch.split('~')[1],replay.pos);
+    assert.deepEqual(caughtUp.extensions.to_device.events,[]);
+    assert.equal(caughtUp.extensions.e2ee.device_lists,undefined);
+    console.log('PASS: Sliding Sync encryption extensions replay after restart, share classic inbox positions and isolate sessions');
+  }
   const {access_token:bobSecond,device_id:bobSecondDevice} = await login('bob',passwords.bob);
   await upload(publicKeys('@bob:localhost',bobSecondDevice).deviceKeys,200,bobSecond);
   const bobBaseline = (await request('/sync',{token:bob})).next_batch;

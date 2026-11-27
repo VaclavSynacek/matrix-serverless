@@ -1,5 +1,5 @@
 //! Partial MSC4186 implementation on the deployed unstable wire format.
-//! Do not advertise until changing configurations and extensions are supported.
+//! Do not advertise until changing configurations and client conformance are supported.
 use super::*;
 use std::collections::BTreeMap;
 
@@ -26,6 +26,8 @@ struct Position {
     joined: rooms::Positions,
     membership: BTreeMap<String,String>,
     lists: BTreeMap<String,String>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    directory: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -34,6 +36,21 @@ pub(super) struct Request {
     #[serde(default)] conn_id: String,
     #[serde(default)] room_subscriptions: BTreeMap<String,Subscription>,
     #[serde(default)] lists: BTreeMap<String,List>,
+    #[serde(default)] extensions: Extensions,
+}
+
+#[derive(Default,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Extensions { to_device: Option<Inbox>, e2ee: Option<Enabled> }
+
+#[derive(Deserialize)]
+struct Enabled { #[serde(default)] enabled: bool }
+
+#[derive(Deserialize)]
+struct Inbox {
+    #[serde(default)] enabled: bool,
+    limit: Option<u64>,
+    since: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -68,6 +85,9 @@ pub(super) async fn sync(State(app): State<Arc<App>>,headers: HeaderMap,Query(qu
         session.parse(&format!("{scope}:{body}"),tag).map_err(|_|unknown_pos())?;
         serde_json::from_slice(&B64.decode(body).map_err(|_|unknown_pos())?).map_err(|_|unknown_pos())?
     } else { Position::default() };
+    let inbox = body.extensions.to_device.as_ref().filter(|ext|ext.enabled);
+    let inbox_since = inbox.and_then(|ext|ext.since.as_deref()).map(|token|session.parse("inbox",token)).transpose()?.unwrap_or(0);
+    let e2ee = body.extensions.e2ee.as_ref().is_some_and(|ext|ext.enabled);
     let own = app.user_id(&session.user);
     let deadline = tokio::time::Instant::now()+Duration::from_millis(query.timeout.unwrap_or(0).min(5000));
     loop {
@@ -161,12 +181,33 @@ pub(super) async fn sync(State(app): State<Arc<App>>,headers: HeaderMap,Query(qu
                 next.membership.insert(room.to_owned(),version);
             }
         }
+        let mut extensions = serde_json::Map::new();
+        let mut inbox_ready = false;
+        if let Some(inbox) = inbox {
+            let head = to_device::head(&app,&session).await?;
+            let (end,events) = to_device::batch_with_limit(&app,&session,inbox_since,head,inbox.limit.unwrap_or(32)).await?;
+            inbox_ready = !events.is_empty();
+            extensions.insert("to_device".into(),json!({"next_batch":session.cursor("inbox",end),"events":events}));
+        }
+        if e2ee {
+            let directory = device_keys::head(&app).await?;
+            let (count,fallback) = device_keys::counts(&app,&session).await?;
+            let mut payload = json!({"device_one_time_keys_count":{"signed_curve25519":count},"device_unused_fallback_key_types":fallback});
+            // Reuse the classic sync conservative directory invalidation: refresh
+            // current peers after key or membership changes, without a left log.
+            if prior.directory!=Some(directory) || next.joined.keys().any(|room|!prior.joined.contains_key(room)) {
+                let changed = rooms::key_peers(&app,&session.user).await?.iter().map(|user|app.user_id(user)).collect::<Vec<_>>();
+                payload["device_lists"] = json!({"changed":changed,"left":[]});
+            }
+            next.directory = Some(directory);
+            extensions.insert("e2ee".into(),payload);
+        }
         app.auth(&headers).await?;
         let now = tokio::time::Instant::now();
-        if query.pos.is_none() || next!=prior || now>=deadline {
+        if query.pos.is_none() || next!=prior || inbox_ready || now>=deadline {
             let body = B64.encode(serde_json::to_vec(&next).map_err(|_|unavailable())?);
             let tag = session.cursor(&format!("{scope}:{body}"),0);
-            return Ok(Json(json!({"pos":format!("{body}~{tag}"),"rooms":result,"lists":list_results})));
+            return Ok(Json(json!({"pos":format!("{body}~{tag}"),"rooms":result,"lists":list_results,"extensions":extensions})));
         }
         tokio::time::sleep_until((now+Duration::from_millis(750)).min(deadline)).await;
     }

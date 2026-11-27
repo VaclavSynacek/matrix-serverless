@@ -11,15 +11,19 @@ pub(super) async fn head(app: &App, session: &Session) -> Result<u64> {
 }
 
 pub(super) async fn batch(app: &App, session: &Session, since: u64, head: u64) -> Result<(u64,Vec<Value>)> {
+    batch_with_limit(app,session,since,head,32).await
+}
+
+pub(super) async fn batch_with_limit(app: &App, session: &Session, since: u64, head: u64, limit: u64) -> Result<(u64,Vec<Value>)> {
     if since > head { return Err(invalid()); }
-    if since == head { return Ok((since,vec![])); }
+    if since == head || limit==0 { return Ok((since,vec![])); }
     let pk = partition(&session.user,&session.device);
     let page = app.db().await.query().table_name(&app.table).consistent_read(true)
         .key_condition_expression("pk = :pk AND sk BETWEEN :lo AND :hi")
         .expression_attribute_values(":pk",string(pk))
         .expression_attribute_values(":lo",string(event_key(since+1)))
         .expression_attribute_values(":hi",string(event_key(head)))
-        .limit(32).send().await.map_err(|_| unavailable())?;
+        .limit(limit.min(32) as i32).send().await.map_err(|_| unavailable())?;
     let mut events = Vec::new();
     let mut last = since;
     for row in page.items() {
