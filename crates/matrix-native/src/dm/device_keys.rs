@@ -1,5 +1,6 @@
 mod one_time;
 mod cross_signing;
+mod signatures;
 
 use super::*;
 use axum::routing::post;
@@ -22,6 +23,7 @@ pub(super) fn routes() -> Router<Arc<App>> {
         .route("/keys/query", post(query))
         .route("/keys/claim", post(one_time::claim))
         .route("/keys/device_signing/upload",post(cross_signing::upload))
+        .route("/keys/signatures/upload",post(signatures::upload))
 }
 
 #[derive(Deserialize)]
@@ -123,13 +125,7 @@ async fn query(State(app): State<Arc<App>>, headers: HeaderMap, Json(body): Json
         let id = ruma_common::UserId::parse(user_id.as_str()).map_err(|_|invalid())?;
         let user = rooms::account_localpart(&app,&id)?;
         if !peers.contains(user) { continue; }
-        if let Some((_,keys)) = cross_signing::read(&app,user).await? {
-            if let Some(master) = keys.master_key { masters.insert(user_id.clone(),master); }
-            if let Some(key) = keys.self_signing_key { self_signing.insert(user_id.clone(),key); }
-            if user==session.user {
-                if let Some(key) = keys.user_signing_key { user_signing.insert(user_id.clone(),key); }
-            }
-        }
+        let identity = cross_signing::read(&app,user).await?.map(|(_,keys)|keys).unwrap_or_default();
         let pk = format!("device-keys#{user}");
         let mut devices = Map::new();
         let too_many = || Error(StatusCode::BAD_REQUEST,"M_LIMIT_EXCEEDED","Too many test devices");
@@ -148,8 +144,17 @@ async fn query(State(app): State<Arc<App>>, headers: HeaderMap, Json(body): Json
         }
         for row in &rows {
             let id = text(row,"sk").ok_or_else(unavailable)?;
-            let value = serde_json::from_str(text(row,"json").ok_or_else(unavailable)?).map_err(|_| unavailable())?;
+            let mut value = serde_json::from_str(text(row,"json").ok_or_else(unavailable)?).map_err(|_| unavailable())?;
+            signatures::add_device(&app,user,id,&mut value,&identity).await?;
             devices.insert(id.to_owned(), value);
+        }
+        if let Some(mut master) = identity.master_key {
+            signatures::add_master(&app,&session.user,user,&mut master,&devices).await?;
+            masters.insert(user_id.clone(),master);
+        }
+        if let Some(key) = identity.self_signing_key { self_signing.insert(user_id.clone(),key); }
+        if user==session.user {
+            if let Some(key) = identity.user_signing_key { user_signing.insert(user_id.clone(),key); }
         }
         response.insert(user_id, Value::Object(devices));
     }

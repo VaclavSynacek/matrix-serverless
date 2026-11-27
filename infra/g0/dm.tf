@@ -63,7 +63,7 @@ resource "aws_iam_role_policy" "dm_test" {
     { Effect = "Allow", Action = ["dynamodb:PutItem"], Resource = aws_dynamodb_table.dm_test[0].arn, Condition = { "ForAllValues:StringEquals" = { "dynamodb:LeadingKeys" = ["session", "room", "room#encrypted", "txn", "cross-signing", "device-keys#alice", "device-keys#bob", "one-time#alice", "one-time#bob"] } } },
     { Effect = "Allow", Action = ["dynamodb:UpdateItem"], Resource = aws_dynamodb_table.dm_test[0].arn, Condition = { "ForAllValues:StringEquals" = { "dynamodb:LeadingKeys" = ["room", "room#encrypted", "device-directory", "credential", "session"] } } },
     { Effect = "Allow", Action = ["dynamodb:PutItem", "dynamodb:UpdateItem"], Resource = aws_dynamodb_table.dm_test[0].arn, Condition = { "ForAllValues:StringLike" = { "dynamodb:LeadingKeys" = ["txn", "inbox#*"] } } },
-    { Effect = "Allow", Action = ["dynamodb:PutItem", "dynamodb:UpdateItem"], Resource = aws_dynamodb_table.dm_test[0].arn, Condition = { "ForAllValues:StringLike" = { "dynamodb:LeadingKeys" = ["rooms#*", "private#*", "room-members#*", "device-keys#*", "one-time#*", "account-data#*", "backup#*"] } } }
+    { Effect = "Allow", Action = ["dynamodb:PutItem", "dynamodb:UpdateItem"], Resource = aws_dynamodb_table.dm_test[0].arn, Condition = { "ForAllValues:StringLike" = { "dynamodb:LeadingKeys" = ["rooms#*", "private#*", "room-members#*", "device-keys#*", "one-time#*", "account-data#*", "backup#*", "key-signatures#*"] } } }
   ] })
 }
 

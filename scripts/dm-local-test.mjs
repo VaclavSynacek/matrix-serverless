@@ -119,8 +119,7 @@ try {
   assert.deepEqual((await claimBob()).one_time_keys['@bob:localhost'][bobDevice],bobKeys.oneTimeKeys);
   assert.deepEqual((await request('/sync',{token:bob})).device_unused_fallback_key_types,['signed_curve25519']);
   assert.deepEqual((await claimBob()).one_time_keys['@bob:localhost'][bobDevice],{'signed_curve25519:test':bobFallback});
-  const crossIdentity = () => {
-    const user = '@alice:localhost';
+  const crossIdentity = (user = '@alice:localhost') => {
     const make = usage => {
       const pair = generateKeyPairSync('ed25519');
       const raw = pair.publicKey.export({type:'spki',format:'der'}).subarray(-32).toString('base64').replace(/=+$/,'');
@@ -128,15 +127,17 @@ try {
     };
     const master = make('master');
     const subkey = usage => {
-      const {value} = make(usage);
+      const {value,pair,id} = make(usage);
       const sig = sign(null,Buffer.from(JSON.stringify(value)),master.pair.privateKey).toString('base64').replace(/=+$/,'');
-      return {...value,signatures:{[user]:{[master.id]:sig}}};
+      return {id,pair,object:{...value,signatures:{[user]:{[master.id]:sig}}}};
     };
-    return {master_key:master.value,self_signing_key:subkey('self_signing'),user_signing_key:subkey('user_signing')};
+    const self = subkey('self_signing');
+    const userSigning = subkey('user_signing');
+    return {keys:{master_key:master.value,self_signing_key:self.object,user_signing_key:userSigning.object},self,userSigning};
   };
   const crossPath = '/keys/device_signing/upload';
-  const identity = crossIdentity();
-  const rotate = crossIdentity();
+  const {keys:identity,self,userSigning} = crossIdentity();
+  const {keys:rotate} = crossIdentity();
   const publish = (body,status=200,token=alice) => request(crossPath,{method:'POST',body,token,status});
   await publish(identity,400,bob);
   await publish({...identity,self_signing_key:rotate.self_signing_key},400);
@@ -146,13 +147,33 @@ try {
   assert.deepEqual((await queryIdentity(alice)).user_signing_keys['@alice:localhost'],identity.user_signing_key);
   assert.deepEqual((await queryIdentity(bob)).user_signing_keys,{});
   assert.deepEqual((await queryIdentity(bob)).self_signing_keys['@alice:localhost'],identity.self_signing_key);
+  const {signatures:_,...devicePayload} = signed;
+  const deviceSig = sign(null,Buffer.from(JSON.stringify(devicePayload)),self.pair.privateKey).toString('base64').replace(/=+$/,'');
+  const signedDevice = {...devicePayload,signatures:{'@alice:localhost':{[self.id]:deviceSig}}};
+  const uploadSignatures = device => request('/keys/signatures/upload',{method:'POST',token:alice,body:{'@alice:localhost':{[aliceDevice]:device}}});
+  assert.equal((await uploadSignatures({...signedDevice,algorithms:['tampered']})).failures['@alice:localhost'][aliceDevice].errcode,'M_INVALID_SIGNATURE');
+  assert.deepEqual((await uploadSignatures(signedDevice)).failures,{});
+  assert.deepEqual((await uploadSignatures(signedDevice)).failures,{});
+  assert.equal((await queryIdentity(bob)).device_keys['@alice:localhost'][aliceDevice].signatures['@alice:localhost'][self.id],deviceSig);
+  const {keys:bobIdentity} = crossIdentity('@bob:localhost');
+  await publish(bobIdentity,200,bob);
+  const bobMaster = bobIdentity.master_key;
+  const bobMasterId = Object.values(bobMaster.keys)[0];
+  const peerSig = sign(null,Buffer.from(JSON.stringify(bobMaster)),userSigning.pair.privateKey).toString('base64').replace(/=+$/,'');
+  const signedMaster = {...bobMaster,signatures:{'@alice:localhost':{[userSigning.id]:peerSig}}};
+  const signedPeer = await request('/keys/signatures/upload',{method:'POST',token:alice,body:{'@bob:localhost':{[bobMasterId]:signedMaster}}});
+  assert.deepEqual(signedPeer.failures,{});
+  const queryBob = token => request('/keys/query',{method:'POST',token,body:{device_keys:{'@bob:localhost':[]}}});
+  assert.equal((await queryBob(alice)).master_keys['@bob:localhost'].signatures['@alice:localhost'][userSigning.id],peerSig);
+  assert.equal((await queryBob(bob)).master_keys['@bob:localhost'].signatures,undefined);
   const uia = await publish(rotate,401);
   const auth = {type:'m.login.password',session:uia.session,identifier:{type:'m.id.user',user:'@alice:localhost'},password:passwords.alice};
-  await publish({...crossIdentity(),auth},401);
+  await publish({...crossIdentity().keys,auth},401);
   await publish({...rotate,auth:{...auth,password:'wrong'}},401);
   await publish({...rotate,auth});
   assert.deepEqual((await queryIdentity(bob)).master_keys['@alice:localhost'],rotate.master_key);
-  console.log('PASS: signed cross-signing keys, owner privacy and UIA-protected rotation');
+  assert.equal((await queryIdentity(bob)).device_keys['@alice:localhost'][aliceDevice].signatures['@alice:localhost'][self.id],undefined);
+  console.log('PASS: signed cross-signing keys, device signatures, tamper rejection and UIA-protected rotation');
   const room = '!dm-fixture:localhost';
   const roomPath = `/rooms/${encodeURIComponent(room)}`;
   const backupPath = '/room_keys/version';
