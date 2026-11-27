@@ -25,12 +25,13 @@ const verifyCommander = process.argv.includes('--verify-commander');
 if (verifyCommander && !encryptedCommander) throw Error('--verify-commander requires --encrypted-commander');
 const commander = encryptedCommander || process.argv.includes('--commander');
 let encrypted = false;
+let disableFixture = false;
 const managed = process.argv.includes('--managed-users');
 const experimentalRooms = process.argv.includes('--experimental-rooms');
 if (experimentalRooms && !managed) throw Error('--experimental-rooms requires --managed-users');
 if (interactive && commander) throw Error('Choose --interactive or --commander, not both');
 async function start() {
-  server = spawn(process.execPath, ['bootstrap/index.js'], { env: { ...localAws, AWS_LAMBDA_HTTP_ENDPOINT: '127.0.0.1:31988', MATRIX_DM_TABLE: table, MATRIX_DM_SERVER: serverName, MATRIX_DM_ENCRYPTED: String(encrypted), MATRIX_MANAGED_USERS: String(managed), MATRIX_EXPERIMENTAL_ROOMS: String(experimentalRooms), ...(commander && { MATRIX_DM_TRACE_LOCAL: '1' }), ...(testMedia && { AWS_ENDPOINT_URL_S3:s3Endpoint,MATRIX_DM_MEDIA_BUCKET:mediaBucket,MATRIX_LOCAL_S3_PATH_STYLE:'true' }) }, stdio: 'inherit' });
+  server = spawn(process.execPath, ['bootstrap/index.js'], { env: { ...localAws, AWS_LAMBDA_HTTP_ENDPOINT: '127.0.0.1:31988', MATRIX_DM_TABLE: table, MATRIX_DM_SERVER: serverName, MATRIX_DM_ENCRYPTED: String(encrypted), MATRIX_DISABLE_DM_FIXTURE:String(disableFixture), MATRIX_MANAGED_USERS: String(managed), MATRIX_EXPERIMENTAL_ROOMS: String(experimentalRooms), ...(commander && { MATRIX_DM_TRACE_LOCAL: '1' }), ...(testMedia && { AWS_ENDPOINT_URL_S3:s3Endpoint,MATRIX_DM_MEDIA_BUCKET:mediaBucket,MATRIX_LOCAL_S3_PATH_STYLE:'true' }) }, stdio: 'inherit' });
   for (let i = 0; i < 60; i++) {
     if (server.exitCode !== null) throw Error('DM server exited');
     try { if ((await fetch(base + '/health/live', { signal: AbortSignal.timeout(1000) })).ok) return; } catch {}
@@ -890,6 +891,14 @@ try {
       await updateState(alice,'m.room.power_levels',{users:powerUsers,events_default:0});
       await encryptedSend(bob,'threshold-reset','permitted again');
       console.log('PASS: encrypted sends respect transactional room power thresholds');
+      await stop(); disableFixture = true; await start();
+      assert.ok(!(await request('/joined_rooms',{token:bob})).joined_rooms.includes(room));
+      const noFixture = await request('/sync',{token:bob});
+      assert.equal(noFixture.rooms.join[room],undefined);
+      assert.ok(noFixture.rooms.join[newRoom]);
+      await request(`${roomPath}/messages?dir=b`,{token:bob,status:403});
+      console.log('PASS: managed homeservers can disable the built-in test room without disabling private rooms');
+      await stop(); disableFixture = false; await start();
     }
     const other = (await login('charlie',reset)).access_token;
     const newPassword = randomBytes(24).toString('base64url');

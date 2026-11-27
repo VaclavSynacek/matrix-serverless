@@ -226,7 +226,7 @@ pub(super) async fn sync(State(app): State<Arc<App>>,headers: HeaderMap,query: s
                 }
             }
         }
-        if member(&session.user) && (!lists.is_empty() || selected_rooms.contains_key(&fixture)) {
+        if app.fixture_member(&session.user) && (!lists.is_empty() || selected_rooms.contains_key(&fixture)) {
             if let Some(activity) = activity(&app,&session,&fixture).await? { candidates.push((activity,fixture.clone(),false,app.encrypted)); }
         }
         candidates.sort_by(|a,b|b.0.cmp(&a.0).then_with(||a.1.cmp(&b.1)));

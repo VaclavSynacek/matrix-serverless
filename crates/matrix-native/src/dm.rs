@@ -50,8 +50,9 @@ fn digest(s: &str) -> String { B64.encode(Sha256::digest(s.as_bytes())) }
 fn key(pk: &str, sk: &str) -> Item { Item::from([("pk".into(), string(pk)), ("sk".into(), string(sk))]) }
 fn member(user: &str) -> bool { matches!(user, "alice" | "bob") }
 
-struct App { table: String, server: String, encrypted: bool, managed_users: bool, experimental_rooms: bool, client: OnceCell<Client>, passwords: Arc<Semaphore>, login_queue: Arc<Semaphore> }
+struct App { table: String, server: String, encrypted: bool, managed_users: bool, experimental_rooms: bool, fixture_enabled: bool, client: OnceCell<Client>, passwords: Arc<Semaphore>, login_queue: Arc<Semaphore> }
 impl App {
+    fn fixture_member(&self,user: &str) -> bool { self.fixture_enabled && member(user) }
     async fn db(&self) -> &Client {
         self.client.get_or_init(|| async { Client::new(crate::shared_aws_config().await) }).await
     }
@@ -370,7 +371,7 @@ async fn sync(State(app): State<Arc<App>>, headers: HeaderMap, Query(query): Que
 
 async fn sync_once(app: &App,session: &Session,headers: &HeaderMap,query: &SyncQuery,options: &filters::Options) -> Result<Json<Value>> {
     let timeline_limit = options.timeline_limit;
-    let fixture_member = member(&session.user);
+    let fixture_member = app.fixture_member(&session.user);
     if !fixture_member && !app.experimental_rooms {
         let mut prior = rooms::Positions::new();
         let mut data_since = 0;
@@ -457,7 +458,7 @@ fn add_default_push_rules(app: &App,session: &Session,data: &mut Value) -> Resul
 fn history_position(app: &App,session: &Session,room: &str,experimental: bool,token: &str) -> Result<u64> {
     let mut parts = token.splitn(7,'~');
     let base = parts.next().ok_or_else(invalid)?;
-    let fixture = member(&session.user);
+    let fixture = app.fixture_member(&session.user);
     let kind = if !fixture {"unjoined"} else if app.encrypted {"sync-encrypted"} else {"sync"};
     let seq = session.parse(kind,base)?;
     let rest = parts.collect::<Vec<_>>();
@@ -592,7 +593,8 @@ pub(crate) fn router(table: String, server: String) -> Router {
     let encrypted = std::env::var("MATRIX_DM_ENCRYPTED").is_ok_and(|value| value == "true");
     let managed_users = std::env::var("MATRIX_MANAGED_USERS").is_ok_and(|value| value == "true");
     let experimental_rooms = managed_users && std::env::var("MATRIX_EXPERIMENTAL_ROOMS").is_ok_and(|v| v == "true");
-    let state = Arc::new(App {table,server,encrypted,managed_users,experimental_rooms,client:OnceCell::new(),passwords:Arc::new(Semaphore::new(2)),login_queue:Arc::new(Semaphore::new(8))});
+    let fixture_enabled = !managed_users || !std::env::var("MATRIX_DISABLE_DM_FIXTURE").is_ok_and(|v|v=="true");
+    let state = Arc::new(App {table,server,encrypted,managed_users,experimental_rooms,fixture_enabled,client:OnceCell::new(),passwords:Arc::new(Semaphore::new(2)),login_queue:Arc::new(Semaphore::new(8))});
     let state_route = if experimental_rooms { get(state_default).put(rooms::put_state) } else { get(state_default) };
     let api = device_keys::routes().merge(backup::routes())
         .route("/login", get(|| async { Json(json!({"flows":[{"type":"m.login.password"}]})) }).post(login))

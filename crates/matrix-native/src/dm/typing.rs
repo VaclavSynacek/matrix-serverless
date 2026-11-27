@@ -43,7 +43,7 @@ async fn active(app: &App,room: &str) -> Result<Vec<String>> {
         if integer(row,"deadline").unwrap_or(0)<=now { continue; }
         let user = text(row,"sk").ok_or_else(unavailable)?;
         if room==app.room_id() {
-            if !member(user) { continue; }
+            if !app.fixture_member(user) { continue; }
         } else {
             if members.is_none() {
                 let id = RoomId::parse(room).map_err(|_|unavailable())?;

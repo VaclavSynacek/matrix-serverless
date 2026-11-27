@@ -330,7 +330,7 @@ pub(super) async fn leave(State(app): State<Arc<App>>, headers: HeaderMap, Path(
 pub(super) async fn forget(State(app): State<Arc<App>>,headers: HeaderMap,Path(id): Path<String>) -> Result<Json<Value>> {
     let session = app.auth(&headers).await?;
     let room = RoomId::parse(id).map_err(|_|invalid())?;
-    if room.as_str()==app.room_id() && member(&session.user) { return Err(invalid()); }
+    if room.as_str()==app.room_id() && app.fixture_member(&session.user) { return Err(invalid()); }
     let pk = user_partition(&session.user);
     {
         let Some(row) = app.read(&pk,room.as_str()).await? else { return Ok(Json(json!({}))); };
@@ -407,7 +407,7 @@ pub(super) async fn membership_positions(app: &App, user: &str) -> Result<Vec<(O
 
 pub(super) async fn authorized_partition(app: &App, session: &Session, room: &str) -> Result<(String,bool)> {
     if room == app.room_id() {
-        return if member(&session.user) { Ok((app.room_partition().into(),false)) } else { Err(forbidden()) };
+        return if app.fixture_member(&session.user) { Ok((app.room_partition().into(),false)) } else { Err(forbidden()) };
     }
     if !app.experimental_rooms { return Err(forbidden()); }
     let id = RoomId::parse(room).map_err(|_|invalid())?;
@@ -425,7 +425,7 @@ pub(super) fn account_localpart<'a>(app: &App, mxid: &'a UserId) -> Result<&'a s
 
 pub(super) async fn key_peers(app: &App, user: &str) -> Result<std::collections::BTreeSet<String>> {
     let mut users = std::collections::BTreeSet::from([user.to_owned()]);
-    if member(user) { users.extend(["alice".into(),"bob".into()]); }
+    if app.fixture_member(user) { users.extend(["alice".into(),"bob".into()]); }
     for (room,status) in list(app,user).await? {
         if status == "join" { users.extend(joined_users(app,&room).await?); }
     }
@@ -439,7 +439,7 @@ pub(super) async fn key_peers(app: &App, user: &str) -> Result<std::collections:
 }
 
 pub(super) fn key_features(app: &App, user: &str) -> Result<()> {
-    if member(user) || app.experimental_rooms { Ok(()) } else { Err(forbidden()) }
+    if app.fixture_member(user) || app.experimental_rooms { Ok(()) } else { Err(forbidden()) }
 }
 
 async fn membership_rows(app: &App, room: &RoomId) -> Result<Vec<Item>> {
