@@ -815,9 +815,17 @@ try {
       assert.equal(missedRejoin.rooms[newRoom].initial,true,'a missed leave/rejoin must replace the old projection');
       assert.equal(missedRejoin.rooms[newRoom].num_live,0);
       console.log('PASS: Sliding Sync reports lost device peers and resets after a missed rejoin');
+      await action(current,'forget',undefined,400);
       await action(current,'leave');
       await action(current,'leave');
-      assert.equal((await request('/sync',{token:current})).rooms.join[newRoom],undefined);
+      await action(current,'forget');
+      await action(current,'forget');
+      const forgotten = (await request('/sync',{token:current})).rooms;
+      assert.equal(forgotten.join[newRoom],undefined);
+      assert.equal(forgotten.leave[newRoom],undefined);
+      assert.equal((await slide(current,missedRejoin.pos,200,listed)).rooms[newRoom],undefined);
+      assert.equal((await getEvent(bob,newest)).event_id,newest);
+      console.log('PASS: forgetting a departed room hides it in both sync modes without removing shared history');
       console.log('PASS: kick, ban, unban, re-invite and leave; removed members lose send, history and peer-key access');
       await request(`${path}/state/m.room.name`,{method:'PUT',token:alice,body:{name:''}});
       const avatar = {url:'mxc://localhost/test-avatar',info:{w:48,h:48,mimetype:'image/png'}};
