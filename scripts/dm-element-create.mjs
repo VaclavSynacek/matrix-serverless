@@ -186,8 +186,8 @@ try {
   await displays(bob,'Message deleted');
   assert.ok(!(await bob.evaluate(text=>document.body.innerText.includes(text),finalMarker)));
   console.log('PASS: stock Element removed an encrypted message from both timelines and it remained redacted after reload');
-  const messageTile = async page => (await page.waitForFunction(text=>[...document.querySelectorAll('.mx_EventTile')]
-    .find(element=>element.innerText.includes(text)),{timeout},marker)).asElement();
+  const messageTile = async (page,text=marker) => (await page.waitForFunction(text=>[...document.querySelectorAll('.mx_EventTile')]
+    .find(element=>element.innerText.includes(text)),{timeout},text)).asElement();
   await bob.bringToFront();
   const bobTile = await messageTile(bob);
   await bobTile.hover();
@@ -208,6 +208,28 @@ try {
   assert.equal(unreacted.status(),200);
   await aliceTile.waitForSelector('.mx_ReactionsRowButton',{timeout,hidden:true});
   console.log('PASS: stock Element showed an emoji reaction in both clients and removed it when toggled off');
+  await alice.bringToFront();
+  const originalTile = await messageTile(alice,afterRestart);
+  await originalTile.hover();
+  const editButton = await originalTile.waitForSelector('.mx_MessageActionBar [title="Edit"], .mx_MessageActionBar [aria-label="Edit"]',{timeout,visible:true});
+  await editButton.click();
+  const editor = await alice.waitForSelector('.mx_EditMessageComposer [contenteditable="true"]',{timeout,visible:true});
+  const replacement = `Edited encrypted message ${randomUUID()}`;
+  await editor.click();
+  await alice.keyboard.down('Control');
+  try { await alice.keyboard.press('a'); } finally { await alice.keyboard.up('Control'); }
+  await editor.type(replacement);
+  const [edit] = await Promise.all([encryptedSend(alice),byText(alice,'.mx_EditMessageComposer button,.mx_EditMessageComposer [role="button"]','^Save$').then(button=>button.click())]);
+  assert.equal(edit.status(),200);
+  const wireEdit = JSON.parse(edit.request().postData());
+  assert.equal(wireEdit['m.relates_to'].rel_type,'m.replace');
+  assert.equal(wireEdit.algorithm,'m.megolm.v1.aes-sha2');
+  assert.ok(!JSON.stringify(wireEdit).includes(replacement));
+  await displays(bob,replacement);
+  assert.ok(!(await bob.evaluate(text=>document.body.innerText.includes(text),afterRestart)));
+  await bob.reload({waitUntil:'domcontentloaded'});
+  await displays(bob,replacement);
+  console.log('PASS: stock Element encrypted an edit and showed the replacement on the recipient before and after reload');
 } catch (error) {
   for (const ctx of contexts) for (const page of await ctx.pages()) {
     console.error(await page.evaluate(()=>({body:document.body.innerText.slice(-1200),controls:[...document.querySelectorAll('button,[role="button"],input')].slice(-45).map(e=>e.getAttribute('aria-label')||e.getAttribute('placeholder')||e.textContent.trim()).filter(Boolean)})).catch(()=>undefined));
