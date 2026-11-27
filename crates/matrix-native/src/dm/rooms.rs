@@ -318,21 +318,22 @@ pub(super) async fn forget(State(app): State<Arc<App>>,headers: HeaderMap,Path(i
     let room = RoomId::parse(id).map_err(|_|invalid())?;
     if room.as_str()==app.room_id() && member(&session.user) { return Err(invalid()); }
     let pk = user_partition(&session.user);
-    for _ in 0..4 {
+    {
         let Some(row) = app.read(&pk,room.as_str()).await? else { return Ok(Json(json!({}))); };
         if !matches!(text(&row,"membership"),Some("leave" | "ban")) { return Err(invalid()); }
         if row.get("forgotten").and_then(|value|value.as_bool().ok())==Some(&true) { return Ok(Json(json!({}))); }
         let write = app.db().await.update_item().table_name(&app.table).set_key(Some(key(&pk,room.as_str())))
-            .condition_expression("membership IN (:leave, :ban)").update_expression("SET forgotten = :yes")
-            .expression_attribute_values(":leave",string("leave")).expression_attribute_values(":ban",string("ban"))
-            .expression_attribute_values(":yes",Av::Bool(true));
+            .update_expression("SET forgotten = :yes").expression_attribute_values(":yes",Av::Bool(true))
+            .expression_attribute_values(":status",string(text(&row,"membership").ok_or_else(unavailable)?));
+        let write = if let Some(id) = text(&row,"event_id") {
+            write.condition_expression("membership = :status AND event_id = :id").expression_attribute_values(":id",string(id))
+        } else { write.condition_expression("membership = :status AND attribute_not_exists(event_id)") };
         match write.send().await {
-            Ok(_) => return Ok(Json(json!({}))),
-            Err(error) if error.as_service_error().is_some_and(|err|err.is_conditional_check_failed_exception()) => continue,
-            Err(_) => return Err(unavailable()),
+            Ok(_) => Ok(Json(json!({}))),
+            Err(error) if error.as_service_error().is_some_and(|err|err.is_conditional_check_failed_exception()) => Err(invalid()),
+            Err(_) => Err(unavailable()),
         }
     }
-    Err(unavailable())
 }
 
 #[derive(Deserialize)]
