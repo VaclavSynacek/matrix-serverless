@@ -636,6 +636,10 @@ pub(super) async fn sliding_membership(app: &App,room: &RoomId,user: &str,status
     let id = event["event_id"].as_str().ok_or_else(unavailable)?.to_owned();
     let ts = event["origin_server_ts"].as_u64().ok_or_else(unavailable)?;
     if status!="invite" { return Ok(Some((id,ts,json!({"membership":status})))); }
+    Ok(Some((id,ts,json!({"membership":"invite","invite_state":invite_preview(app,&state,&event)}))))
+}
+
+fn invite_preview(app: &App,state: &Room,event: &Value) -> Vec<Value> {
     let creator = app.user_id(&state.creator);
     let mut stripped = fixed_state(&creator,state.name.as_deref(),state.topic.as_deref());
     stripped.push(json!({"type":"m.room.member","state_key":creator,"sender":creator,"content":{"membership":"join"}}));
@@ -645,7 +649,7 @@ pub(super) async fn sliding_membership(app: &App,room: &RoomId,user: &str,status
     if let Some(avatar) = state.metadata_events.get("m.room.avatar").filter(|event|event["content"]["url"].is_string()) {
         stripped.push(json!({"type":"m.room.avatar","state_key":"","sender":avatar["sender"],"content":avatar["content"]}));
     }
-    Ok(Some((id,ts,json!({"membership":"invite","invite_state":stripped}))))
+    stripped
 }
 
 pub(super) fn summary(events: &[Value],own_id: &str) -> Value {
@@ -704,23 +708,15 @@ pub(super) async fn sync_snapshot(app: &App, session: &Session, prior: &Position
         }
         let creator = app.user_id(&state.creator);
         let mxid = app.user_id(user);
-        let event = |kind: &str, state_key: &str, content: Value| json!({"type":kind,"state_key":state_key,"sender":creator,"content":content});
-        let mut events = fixed_state(&creator,state.name.as_deref(),state.topic.as_deref());
-        events.push(event("m.room.member",&creator,json!({"membership":"join"})));
+
         if status == "invite" {
             let Some(row) = app.read(&reverse_partition(&room),user).await? else { continue; };
             if text(&row,"membership")!=Some("invite") { continue; }
             let invite = member_event(app,&room,user,state.created_at,&row)?;
-            let mut content = invite["content"].clone();
-            if state.is_direct { content["is_direct"] = json!(true); }
-            events.push(json!({"type":"m.room.member","state_key":mxid,"sender":invite["sender"],"content":content}));
-            if let Some(avatar) = state.metadata_events.get("m.room.avatar").filter(|event|event["content"]["url"].is_string()) {
-                events.push(json!({"type":"m.room.avatar","state_key":"","sender":avatar["sender"],"content":avatar["content"]}));
-            }
             // Keep the persisted invite ID for sync deduplication, not in the stripped state.
-            invited.insert(room.to_string(),json!({"invite_state":{"events":events},"invite_id":invite["event_id"]}));
+            invited.insert(room.to_string(),json!({"invite_state":{"events":invite_preview(app,&state,&invite)},"invite_id":invite["event_id"]}));
         } else if let Some((partition,head,since,after)) = cursor {
-            events.retain(|event| event["type"] != "m.room.member");
+            let mut events = fixed_state(&creator,state.name.as_deref(),state.topic.as_deref());
             for item in &mut events {
                 decorate_state(&room,state.created_at,item);
             }
