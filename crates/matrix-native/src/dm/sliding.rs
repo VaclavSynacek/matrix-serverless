@@ -1,5 +1,5 @@
 //! Partial MSC4186 implementation on the deployed unstable wire format.
-//! Do not advertise until changing configurations and client conformance are supported.
+//! Do not advertise until client conformance is verified.
 use super::*;
 use std::collections::BTreeMap;
 
@@ -24,6 +24,7 @@ struct ListFilter { is_invite: Option<bool>, is_encrypted: Option<bool> }
 #[derive(Default,Deserialize,serde::Serialize,PartialEq)]
 struct Position {
     joined: rooms::Positions,
+    #[serde(default)] room_configs: BTreeMap<String,String>,
     membership: BTreeMap<String,String>,
     lists: BTreeMap<String,String>,
     #[serde(default,skip_serializing_if="Option::is_none")]
@@ -78,8 +79,7 @@ pub(super) async fn sync(State(app): State<Arc<App>>,headers: HeaderMap,Query(qu
         return Err(invalid());
     }
     for room in body.room_subscriptions.keys() { ruma_common::RoomId::parse(room.as_str()).map_err(|_|invalid())?; }
-    let config = serde_json::to_string(&(body.conn_id,&body.room_subscriptions,&body.lists)).map_err(|_|unavailable())?;
-    let scope = format!("sliding-lists:{}",digest(&config));
+    let scope = format!("sliding-connection:{}",digest(&body.conn_id));
     let prior = if let Some(pos) = &query.pos {
         let (body,tag) = pos.rsplit_once('~').filter(|_|pos.len()<=12500).ok_or_else(unknown_pos)?;
         session.parse(&format!("{scope}:{body}"),tag).map_err(|_|unknown_pos())?;
@@ -142,10 +142,16 @@ pub(super) async fn sync(State(app): State<Arc<App>>,headers: HeaderMap,Query(qu
                 Err(error) => return Err(error),
             };
             let head = app.head(&partition).await?;
-            let since = prior.joined.get(room).copied();
-            if since.is_some_and(|seq|seq>head) { return Err(unknown_pos()); }
+            let config = typing::marker(&serde_json::to_string(sub).map_err(|_|unavailable())?);
+            let previous = prior.joined.get(room).copied();
+            let reconfigured = prior.room_configs.get(room)!=Some(&config);
+            if previous.is_some_and(|seq|seq>head) { return Err(unknown_pos()); }
+            let since = previous.filter(|_|!reconfigured);
+            next.room_configs.insert(room.clone(),config);
             next.joined.insert(room.clone(),head);
             if since==Some(head) { continue; }
+            // For a changed projection, send a replacement snapshot, including
+            // older events if the client expanded its requested timeline.
             let start = since.unwrap_or(0).max(head.saturating_sub(sub.timeline_limit.min(50)));
             let timeline = app.events(&partition,start,head,&session).await?;
             let mut state = if experimental {
@@ -160,13 +166,13 @@ pub(super) async fn sync(State(app): State<Arc<App>>,headers: HeaderMap,Query(qu
             state.retain(|event|selected(event,&sub.required_state,&own,&senders));
             match rooms::authorized_partition(&app,&session,room).await {
                 Ok(_) => {},
-                Err(Error(StatusCode::FORBIDDEN,_,_)) => { next.joined.remove(room); continue; },
+                Err(Error(StatusCode::FORBIDDEN,_,_)) => { next.joined.remove(room); next.room_configs.remove(room); continue; },
                 Err(error) => return Err(error),
             }
             let scope = if experimental {format!("back:{room}")} else {"back".into()};
             result.insert(room.clone(),json!({"membership":"join","bump_stamp":activity,"initial":since.is_none(),"name":name,"avatar":avatar,"joined_count":joined_count,
                 "invited_count":invited_count,"required_state":state,"timeline":timeline,"limited":start>since.unwrap_or(0),
-                "prev_batch":session.cursor(&scope,start),"num_live":if since.is_some() {head-start} else {0}}));
+                "prev_batch":session.cursor(&scope,start),"num_live":previous.map_or(0,|seq|head-start.max(seq))}));
         }
         for (id,status) in &member_rooms {
             let room = id.as_str();

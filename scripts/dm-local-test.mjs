@@ -504,6 +504,13 @@ try {
       assert.ok(bobList.lists.all.ops[0].room_ids.includes(newRoom));
       assert.equal(bobList.rooms[newRoom].timeline.length,1);
       assert.deepEqual((await slide(bob,bobList.pos,200,listed)).lists.all.ops,[]);
+      const expanded = {...listed,lists:{...listed.lists,all:{...listed.lists.all,timeline_limit:3,required_state:[['m.room.name','']]}}};
+      const refreshed = await slide(bob,bobList.pos,200,expanded);
+      assert.equal(refreshed.rooms[newRoom].initial,true);
+      assert.equal(refreshed.rooms[newRoom].num_live,0);
+      assert.ok(refreshed.rooms[newRoom].timeline.length>1);
+      assert.ok(refreshed.rooms[newRoom].required_state.some(e=>e.type==='m.room.name'));
+      console.log('PASS: Sliding Sync accepts a changed room projection on the same connection');
       const bobCursor = (await request('/sync',{token:bob})).next_batch;
       await send(alice,'plaintext','no plaintext',path,400);
       const duplicate = await Promise.all([encryptedSend(alice,'same','first'),encryptedSend(alice,'same','first')]);
