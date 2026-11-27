@@ -5,7 +5,7 @@ use futures_util::{StreamExt,TryStreamExt,stream};
 use ruma_common::{OwnedRoomId, RoomId, UserId};
 use std::collections::BTreeMap;
 
-pub(super) const ROOM_LIMIT: usize = 24;
+const MEMBERSHIP_PAGE_SIZE: i32 = 24;
 pub(super) const ROOM_VERSION: &str = "6";
 const INVITE_LIMIT: usize = 8;
 
@@ -173,7 +173,7 @@ pub(super) async fn create(State(app): State<Arc<App>>, headers: HeaderMap, Json
         || body.invite.len() > INVITE_LIMIT || body.name.as_ref().is_some_and(|s|s.len()>255) || body.topic.as_ref().is_some_and(|s|s.len()>1024) { return Err(invalid()); }
     let initial = body.initial_metadata()?;
     let room = RoomId::parse(format!("!{}:{}",random()?,app.server)).map_err(|_| unavailable())?;
-    let mut actions = vec![roster_check(&app,&session.user).await?, reserve_slot(&app,&user_partition(&session.user),ROOM_LIMIT)?, insert(&app,membership(&session.user,&room,"join"))?,
+    let mut actions = vec![roster_check(&app,&session.user).await?, insert(&app,membership(&session.user,&room,"join"))?,
         insert(&app,reverse_membership(&session.user,&room,"join",&session.user))?];
     let created_at = now_ms();
     let mut history = vec![member_event(&app,&room,&session.user,created_at,&reverse_membership(&session.user,&room,"join",&session.user))?];
@@ -183,7 +183,6 @@ pub(super) async fn create(State(app): State<Arc<App>>, headers: HeaderMap, Json
         let user = local_user(&app,&id)?.to_owned();
         if user == session.user || !invitees.insert(user.clone()) { continue; }
         actions.push(roster_check(&app,&user).await?);
-        actions.push(reserve_slot(&app,&user_partition(&user),ROOM_LIMIT)?);
         actions.push(insert(&app,membership(&user,&room,"invite"))?);
         let row = reverse_membership(&user,&room,"invite",&session.user);
         history.push(member_event(&app,&room,&user,created_at,&row)?);
@@ -298,7 +297,7 @@ pub(super) async fn invite(State(app): State<Arc<App>>, headers: HeaderMap, Path
     row.insert("event_ts".into(),number(now));
     let event = member_event(&app,&room,user,now,&row)?;
     let base = vec![check,permission,roster_check(&app,&session.user).await?,membership_check(&app,&room,&session.user)?,
-        reserve_slot(&app,&user_partition(user),ROOM_LIMIT)?,reserve_slot(&app,&reverse_partition(&room),1+INVITE_LIMIT)?,
+        reserve_slot(&app,&reverse_partition(&room),1+INVITE_LIMIT)?,
         insert(&app,row)?,insert(&app,membership(user,&room,"invite"))?];
     for attempt in 0..6 {
         let mut actions = base.clone();
@@ -461,8 +460,9 @@ pub(super) async fn list(app: &App,user: &str) -> Result<Vec<(OwnedRoomId,String
 pub(super) async fn membership_positions(app: &App, user: &str) -> Result<Vec<(OwnedRoomId,String,Option<String>)>> {
     if !app.experimental_rooms { return Ok(vec![]); }
     let mut rooms = Vec::new();
-    {
-        let page = app.db().await.query().table_name(&app.table).consistent_read(true).limit((ROOM_LIMIT+1) as i32)
+    let mut cursor=None;
+    loop {
+        let page = app.db().await.query().table_name(&app.table).consistent_read(true).limit(MEMBERSHIP_PAGE_SIZE).set_exclusive_start_key(cursor)
             .key_condition_expression("pk = :pk AND begins_with(sk,:room)").expression_attribute_values(":pk",string(user_partition(user)))
             .expression_attribute_values(":room",string("!")).send().await.map_err(|_| unavailable())?;
         for row in page.items() {
@@ -470,7 +470,8 @@ pub(super) async fn membership_positions(app: &App, user: &str) -> Result<Vec<(O
             rooms.push((RoomId::parse(text(row,"sk").ok_or_else(unavailable)?).map_err(|_|unavailable())?,
                 text(row,"membership").ok_or_else(unavailable)?.to_owned(),text(row,"event_id").map(str::to_owned)));
         }
-        if page.last_evaluated_key.is_some_and(|key| !key.is_empty()) || rooms.len()>ROOM_LIMIT { return Err(unavailable()); }
+        cursor=page.last_evaluated_key.filter(|key| !key.is_empty());
+        if cursor.is_none() { break; }
     }
     Ok(rooms)
 }
@@ -799,7 +800,6 @@ pub(super) fn decode(session: &Session, value: Option<&str>) -> Result<Positions
     let (body,tag) = value.split_once('.').filter(|_| value.len() <= 12000).ok_or_else(invalid)?;
     session.parse(&format!("rooms:{body}"),tag)?;
     let positions: Positions = serde_json::from_slice(&B64.decode(body).map_err(|_|invalid())?).map_err(|_|invalid())?;
-    if positions.len() > ROOM_LIMIT { return Err(invalid()); }
     Ok(positions)
 }
 

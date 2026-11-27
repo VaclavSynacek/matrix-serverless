@@ -1339,6 +1339,14 @@ try {
         assert.throws(()=>check('verify',copy,manifest),error=>error.stderr.includes('Missing probe 3'));
         console.log('PASS: restore checker verifies copied room and roster probes and rejects missing data');
       } finally { rmSync(probeDir,{recursive:true,force:true}); }
+      const manyRooms=[];
+      for(let i=0;i<26;i++) manyRooms.push((await request('/createRoom',{method:'POST',token:current,body:{name:`Page test ${i}`}})).room_id);
+      const discovered=new Set((await request('/joined_rooms',{token:current})).joined_rooms);
+      assert.ok(manyRooms.every(id=>discovered.has(id)));
+      const pageSync=await request('/sync',{token:current});
+      assert.ok(manyRooms.every(id=>Object.hasOwn(pageSync.rooms.join,id)));
+      await request('/sync?since='+encodeURIComponent(pageSync.next_batch),{token:current});
+      console.log('PASS: creation, discovery and classic sync across membership pages');
       await stop(); disableFixture = false; await start();
     }
     const other = (await login('charlie',reset)).access_token;

@@ -190,9 +190,9 @@ pub(super) async fn sync(State(app): State<Arc<App>>,headers: HeaderMap,query: s
     let lists = body.lists.unwrap_or_default();
     let requested_extensions = body.extensions.unwrap_or_default();
     if conn_id.len()>64 || conn_id.chars().any(char::is_control)
-        || subscriptions.len()>rooms::ROOM_LIMIT || subscriptions.values().any(|r|!valid_selectors(&r.required_state))
+        || subscriptions.len()>24 || subscriptions.values().any(|r|!valid_selectors(&r.required_state))
         || lists.len()>16 || lists.iter().any(|(name,list)|name.is_empty() || name.len()>64 || name.chars().any(char::is_control) || !valid_selectors(&list.required_state)
-            || list.ranges.as_ref().is_some_and(|ranges|ranges.len()>16 || ranges.iter().any(|[first,last]|first>last || *last>1000))) {
+            || list.ranges.as_ref().is_some_and(|ranges|ranges.len()>16 || ranges.iter().any(|[first,last]|first>last || last.saturating_sub(*first)>1000))) {
         return Err(invalid());
     }
     for room in subscriptions.keys() { ruma_common::RoomId::parse(room.as_str()).map_err(|_|invalid())?; }
@@ -263,8 +263,7 @@ pub(super) async fn sync(State(app): State<Arc<App>>,headers: HeaderMap,query: s
                 && filter.matches_tags(data.tags(id))
                 && search.as_ref().is_none_or(|needle|names.get(id.as_str()).is_some_and(|name|name.contains(needle)))
                 && filter.is_dm.is_none_or(|wanted|wanted==direct.contains(id.as_str()))).collect::<Vec<_>>();
-            // The room-engine roster cap also bounds requests for all rooms.
-            let all = [[0,rooms::ROOM_LIMIT]];
+            let all = [[0,matching.len().saturating_sub(1)]];
             let ranges = if list.slow_get_all_rooms==Some(true) { &all[..] } else {list.ranges.as_deref().unwrap_or(&all)};
             let mut ops = Vec::new();
             let mut configured = std::collections::BTreeSet::new();
@@ -543,7 +542,7 @@ mod tests {
     fn compact_position_round_trips_full_room_roster() {
         let server = format!("{}.example.org","a".repeat(60));
         let mut pos = Position::default();
-        for seq in 0..=rooms::ROOM_LIMIT {
+        for seq in 0..=24 {
             let room = format!("!{}-{seq}:{server}","a".repeat(43));
             pos.joined.insert(room.clone(),seq as u64);
             pos.direct.insert(room.clone(),true);
