@@ -7,6 +7,7 @@ mod account_data;
 mod rooms;
 mod backup;
 mod filters;
+mod media;
 
 use argon2::{Argon2, PasswordHash, PasswordVerifier};
 use aws_sdk_dynamodb::{Client, types::{AttributeValue as Av, Put, TransactWriteItem, Update}};
@@ -465,7 +466,7 @@ pub(crate) fn router(table: String, server: String) -> Router {
             .route("/rooms/{room}/unban",post(rooms::unban))
             .route("/join/{room}",post(rooms::join))
     } else { api };
-    let router = Router::new()
+    let router = Router::new().merge(media::routes())
         .route("/_matrix/client/versions", get(|| async { Json(json!({"versions":["v1.1"]})) }))
         .nest("/_matrix/client/v3", api.clone()).nest("/_matrix/client/r0", api)
         .fallback(|| async { Error(StatusCode::NOT_FOUND,"M_UNRECOGNIZED","Not implemented by the DM fixture") })

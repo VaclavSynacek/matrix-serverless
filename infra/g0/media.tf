@@ -18,6 +18,12 @@ resource "aws_s3_bucket_lifecycle_configuration" "media_probe" {
     abort_incomplete_multipart_upload { days_after_initiation = 1 }
     expiration { days = 1 }
   }
+  rule {
+    id     = "abort-client-media-multipart"
+    status = "Enabled"
+    filter { prefix = "matrix-media/" }
+    abort_incomplete_multipart_upload { days_after_initiation = 1 }
+  }
 }
 resource "aws_iam_role_policy" "media_probe" {
   role = aws_iam_role.web.id

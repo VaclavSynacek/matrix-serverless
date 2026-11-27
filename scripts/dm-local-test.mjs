@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn, execFileSync } from 'node:child_process';
-import { generateKeyPairSync, randomBytes, sign } from 'node:crypto';
+import { createCipheriv, createDecipheriv, generateKeyPairSync, randomBytes, sign } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -13,6 +13,10 @@ const base = 'http://127.0.0.1:31988';
 const api = '/_matrix/client/v3';
 const aws = (...args) => execFileSync('aws', ['--endpoint-url', localAws.AWS_ENDPOINT_URL, 'dynamodb', ...args], { env: localAws, stdio: ['ignore', 'pipe', 'pipe'] });
 const container = `matrix-dm-test-${process.pid}`;
+const mediaContainer = `${container}-media`;
+const testMedia = process.argv.includes('--media');
+const s3Endpoint = 'http://127.0.0.1:38082';
+const mediaBucket = 'matrix-test-media';
 let server;
 let profiles;
 const interactive = process.argv.includes('--interactive');
@@ -26,7 +30,7 @@ const experimentalRooms = process.argv.includes('--experimental-rooms');
 if (experimentalRooms && !managed) throw Error('--experimental-rooms requires --managed-users');
 if (interactive && commander) throw Error('Choose --interactive or --commander, not both');
 async function start() {
-  server = spawn(process.execPath, ['bootstrap/index.js'], { env: { ...localAws, AWS_LAMBDA_HTTP_ENDPOINT: '127.0.0.1:31988', MATRIX_DM_TABLE: table, MATRIX_DM_SERVER: serverName, MATRIX_DM_ENCRYPTED: String(encrypted), MATRIX_MANAGED_USERS: String(managed), MATRIX_EXPERIMENTAL_ROOMS: String(experimentalRooms), ...(commander && { MATRIX_DM_TRACE_LOCAL: '1' }) }, stdio: 'inherit' });
+  server = spawn(process.execPath, ['bootstrap/index.js'], { env: { ...localAws, AWS_LAMBDA_HTTP_ENDPOINT: '127.0.0.1:31988', MATRIX_DM_TABLE: table, MATRIX_DM_SERVER: serverName, MATRIX_DM_ENCRYPTED: String(encrypted), MATRIX_MANAGED_USERS: String(managed), MATRIX_EXPERIMENTAL_ROOMS: String(experimentalRooms), ...(commander && { MATRIX_DM_TRACE_LOCAL: '1' }), ...(testMedia && { AWS_ENDPOINT_URL_S3:s3Endpoint,MATRIX_DM_MEDIA_BUCKET:mediaBucket,MATRIX_LOCAL_S3_PATH_STYLE:'true' }) }, stdio: 'inherit' });
   for (let i = 0; i < 60; i++) {
     if (server.exitCode !== null) throw Error('DM server exited');
     try { if ((await fetch(base + '/health/live', { signal: AbortSignal.timeout(1000) })).ok) return; } catch {}
@@ -50,6 +54,16 @@ async function request(path, { method = 'GET', body, token, status = 200 } = {})
   return res.json();
 }
 try {
+  if (testMedia) {
+    execFileSync('docker',['run','--rm','-d','--name',mediaContainer,'-p','127.0.0.1:38082:5000',
+      'motoserver/moto@sha256:1e3802c95726373544967b428201c548f0247c15b00db2d96a5ba0a77d8643b8'],{stdio:'inherit'});
+    for (let attempt=0; ;attempt++) {
+      try {
+        execFileSync('aws',['--endpoint-url',s3Endpoint,'s3api','create-bucket','--bucket',mediaBucket],{env:localAws,stdio:'ignore'});
+        break;
+      } catch (error) {if(attempt===12)throw error;await sleep(300);}
+    }
+  }
   execFileSync('docker', ['run', '--rm', '-d', '--name', container, '-p', '127.0.0.1:38080:8000', 'amazon/dynamodb-local@sha256:7ef4a2c45b58c2901e70a4f28e0953a422c2c631baaaf5e2c15e0805740c7752', '-jar', 'DynamoDBLocal.jar', '-inMemory', '-sharedDb'], { stdio: 'inherit' });
   for (let i = 0; ; i++) {
     try { aws('list-tables'); break; } catch (e) { if (i === 20) throw e; await sleep(300); }
@@ -75,6 +89,42 @@ try {
   await request('/sync', { status: 401 });
   const { access_token: alice, device_id: aliceDevice } = await login('alice', passwords.alice);
   const { access_token: bob, device_id: bobDevice } = await login('bob', passwords.bob);
+  if (testMedia) {
+    const localMedia = (path,{token,...opts}={}) => fetch(base+path,{...opts,signal:AbortSignal.timeout(30000),
+      headers:{...opts.headers,...(token&&{authorization:`Bearer ${token}`})}});
+    const config = await localMedia('/_matrix/client/v1/media/config',{token:alice});
+    assert.equal(config.status,200);
+    const limit = (await config.json())['m.upload.size'];
+    const message = randomBytes(6*1024*1024);
+    const key = randomBytes(32), iv = randomBytes(16);
+    const cipher = createCipheriv('aes-256-ctr',key,iv);
+    const ciphertext = Buffer.concat([cipher.update(message),cipher.final()]);
+    const uploadUrl = '/_matrix/media/v3/upload?filename=test.bin';
+    const upload = await localMedia(uploadUrl,{method:'POST',token:alice,body:ciphertext});
+    assert.equal(upload.status,200);
+    const {content_uri:mxc} = await upload.json();
+    assert.match(mxc,/^mxc:\/\/localhost\/[a-zA-Z0-9_-]{43}$/);
+    const id = mxc.split('/').at(-1);
+    const download = `/_matrix/client/v1/media/download/localhost/${id}`;
+    assert.equal((await localMedia(download)).status,401);
+    assert.equal((await localMedia(`/_matrix/media/v3/download/localhost/${id}`,{token:bob})).status,404);
+    assert.equal((await localMedia(download.replace('localhost/','other.example/'),{token:bob})).status,404);
+    const result = await localMedia(download+'/untrusted.html',{token:bob});
+    assert.equal(result.status,200);
+    assert.equal(result.headers.get('content-type'),'application/octet-stream');
+    assert.equal(result.headers.get('content-disposition'),'attachment');
+    assert.equal(result.headers.get('cache-control'),'private, no-store');
+    const downloaded = Buffer.from(await result.arrayBuffer());
+    assert.deepEqual(downloaded,ciphertext);
+    const decrypt = createDecipheriv('aes-256-ctr',key,iv);
+    assert.deepEqual(Buffer.concat([decrypt.update(downloaded),decrypt.final()]),message);
+    async function* tooLarge() {
+      const chunk = Buffer.alloc(1024*1024);
+      for (let size=0;size<=limit;size+=chunk.length) yield chunk;
+    }
+    assert.equal((await localMedia(uploadUrl,{method:'POST',token:alice,body:tooLarge(),duplex:'half'})).status,413);
+    console.log('PASS: authenticated MXC multipart upload and download, client decryption, and streaming size enforcement');
+  }
   const device = await request(`/devices/${bobDevice}`,{token:bob});
   assert.equal(device.device_id,bobDevice);
   assert.equal(typeof device.last_seen_ts,'number');
@@ -581,5 +631,6 @@ try {
 } finally {
   await stop();
   if (profiles) rmSync(profiles, { recursive: true, force: true });
+  if (testMedia) { try {execFileSync('docker',['rm','-f',mediaContainer],{stdio:'ignore'});} catch {} }
   try { execFileSync('docker', ['rm', '-f', container], { stdio: 'ignore' }); } catch {}
 }
