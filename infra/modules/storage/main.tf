@@ -25,6 +25,12 @@ variable "deletion_protection" {
   default     = false
 }
 
+variable "push_stream" {
+  description = "Enable a keys-only stream for the Matrix push outbox."
+  type        = bool
+  default     = false
+}
+
 variable "restore" {
   description = "Optional point-in-time restore into this new table from another table in the same region."
   type        = object({ source_name = string, at = string })
@@ -41,6 +47,8 @@ resource "aws_dynamodb_table" "matrix" {
   hash_key                    = "pk"
   range_key                   = "sk"
   deletion_protection_enabled = var.deletion_protection
+  stream_enabled              = var.push_stream
+  stream_view_type            = var.push_stream ? "KEYS_ONLY" : null
   restore_source_name         = try(var.restore.source_name, null)
   restore_date_time           = try(var.restore.at, null)
   lifecycle {
@@ -69,9 +77,10 @@ resource "aws_dynamodb_table" "matrix" {
 
 output "table" {
   value = {
-    name      = aws_dynamodb_table.matrix.name
-    arn       = aws_dynamodb_table.matrix.arn
-    hash_key  = aws_dynamodb_table.matrix.hash_key
-    range_key = aws_dynamodb_table.matrix.range_key
+    name       = aws_dynamodb_table.matrix.name
+    arn        = aws_dynamodb_table.matrix.arn
+    hash_key   = aws_dynamodb_table.matrix.hash_key
+    range_key  = aws_dynamodb_table.matrix.range_key
+    stream_arn = aws_dynamodb_table.matrix.stream_arn
   }
 }

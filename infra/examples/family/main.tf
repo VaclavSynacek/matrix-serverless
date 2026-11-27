@@ -18,6 +18,11 @@ variable "route53_zone_id" {
   default = null
 }
 variable "users" { type = map(object({ display_name = string })) }
+variable "push_archive" {
+  description = "Optional absolute path to the push worker ZIP. Omit until ready to rehearse live delivery."
+  type        = string
+  default     = null
+}
 
 module "family" {
   source          = "../../modules/family"
@@ -27,6 +32,7 @@ module "family" {
   archive         = var.archive
   route53_zone_id = var.route53_zone_id
   users           = var.users
+  push_archive    = var.push_archive
 }
 
 output "public_url" { value = module.family.public_url }

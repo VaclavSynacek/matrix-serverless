@@ -43,6 +43,12 @@ variable "users" {
   type        = map(object({ display_name = string }))
 }
 
+variable "push_archive" {
+  description = "Optional worker ZIP from scripts/package-push-worker.sh. Enables the Element gateway only; do not enable before a delivery rehearsal."
+  type        = string
+  default     = null
+}
+
 variable "recovery_days" {
   type    = number
   default = 35
@@ -69,6 +75,7 @@ module "storage" {
   name                = "${var.name}-matrix"
   recovery_days       = var.recovery_days
   deletion_protection = var.deletion_protection
+  push_stream         = var.push_archive != null
 }
 
 module "users" {
@@ -97,6 +104,17 @@ module "artifact" {
   archive     = var.archive
 }
 
+module "push" {
+  count      = var.push_archive == null ? 0 : 1
+  source     = "../push"
+  name       = var.name
+  archive    = var.push_archive
+  table_name = module.storage.table.name
+  table_arn  = module.storage.table.arn
+  stream_arn = module.storage.table.stream_arn
+  server     = var.hostname
+}
+
 resource "aws_lambdaweb_function" "matrix" { function_name = var.name }
 
 resource "aws_lambdaweb_function_revision" "matrix" {
@@ -116,14 +134,17 @@ resource "aws_lambdaweb_function_revision" "matrix" {
     execution_role_arn              = module.runtime_role.role_arn
     timeout_seconds                 = 120
     max_concurrency_per_environment = 64
-    environment_variables = {
+    environment_variables = merge({
       MATRIX_DM_TABLE           = module.storage.table.name
       MATRIX_DM_SERVER          = terraform_data.matrix_identity.input
       MATRIX_DM_MEDIA_BUCKET    = module.media.bucket.name
       MATRIX_MANAGED_USERS      = "true"
       MATRIX_EXPERIMENTAL_ROOMS = "true"
       MATRIX_DISABLE_DM_FIXTURE = "true"
-    }
+      }, var.push_archive == null ? {} : {
+      MATRIX_PUSH_GATEWAY_URL    = "https://matrix.org/_matrix/push/v1/notify"
+      MATRIX_PUSH_OUTBOX_ENABLED = tostring(module.push[0].enabled)
+    })
   }
 }
 

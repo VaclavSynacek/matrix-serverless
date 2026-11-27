@@ -14,6 +14,15 @@ mock_provider "aws" {
   mock_resource "aws_lambdaweb_function_endpoint" {
     defaults = { domain_name = "origin.example.org" }
   }
+  mock_resource "aws_dynamodb_table" {
+    defaults = { arn = "arn:aws:dynamodb:eu-central-1:123456789012:table/family-example-matrix", stream_arn = "arn:aws:dynamodb:eu-central-1:123456789012:table/family-example-matrix/stream/2026-01-01T00:00:00.000" }
+  }
+  mock_resource "aws_sqs_queue" {
+    defaults = { arn = "arn:aws:sqs:eu-central-1:123456789012:family-example-push" }
+  }
+  mock_resource "aws_lambda_function" {
+    defaults = { arn = "arn:aws:lambda:eu-central-1:123456789012:function:family-example-push" }
+  }
   mock_resource "aws_cloudfront_distribution" {
     defaults = { domain_name = "edge.cloudfront.net", hosted_zone_id = "Z2FDTNDATAQYW2" }
   }
@@ -55,6 +64,18 @@ run "managed_family_plan" {
       aws_lambdaweb_function_revision.matrix.service_config[0].environment_variables.MATRIX_MANAGED_USERS == "true"
     )
     error_message = "The family runtime must use the managed roster and must not expose the old fixture room."
+  }
+}
+
+run "push_worker_plan" {
+  command = plan
+  variables { push_archive = "main.tf" }
+  assert {
+    condition = (
+      aws_lambdaweb_function_revision.matrix.service_config[0].environment_variables.MATRIX_PUSH_OUTBOX_ENABLED == "true" &&
+      aws_lambdaweb_function_revision.matrix.service_config[0].environment_variables.MATRIX_PUSH_GATEWAY_URL == "https://matrix.org/_matrix/push/v1/notify"
+    )
+    error_message = "The optional worker must enable the outbox and the exact Element gateway."
   }
 }
 
