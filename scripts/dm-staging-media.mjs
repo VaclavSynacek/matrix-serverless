@@ -55,27 +55,34 @@ const path = `/_matrix/client/v1/media/download/${url.hostname}/${id}`;
 const unauthenticated = await call(path);
 assert.equal(unauthenticated.status,401);
 await unauthenticated.body?.cancel();
-const legacy = await call(`/_matrix/media/v3/download/${url.hostname}/${id}`);
-assert.equal(legacy.status,404);
-await legacy.body?.cancel();
-const download = await call(`${path}/fixture.html`,{token:receiver});
-assert.equal(download.status,200);
-assert.equal(download.headers.get('content-type'),'application/octet-stream');
-assert.equal(download.headers.get('content-disposition'),'attachment');
-assert.equal(download.headers.get('cache-control'),'private, no-store');
-const decipher = createDecipheriv('aes-256-ctr',key,iv);
-const downloadedHash = createHash('sha256');
-const clearHash = createHash('sha256');
-let received=0;
-for await (const chunk of download.body) {
-  received+=chunk.length;
-  downloadedHash.update(chunk);
-  clearHash.update(decipher.update(chunk));
+const legacyPath = `/_matrix/media/v3/download/${url.hostname}/${id}`;
+for (const [token, status] of [[undefined,404],['invalid-staging-media-token',401]]) {
+  const denied = await call(legacyPath,{token});
+  assert.equal(denied.status,status,'legacy media must require a valid bearer token');
+  await denied.body?.cancel();
 }
-clearHash.update(decipher.final());
-assert.equal(received,size);
-assert.equal(downloadedHash.digest('hex'),cipherHash.digest('hex'));
-assert.equal(clearHash.digest('hex'),plainHash.digest('hex'));
+const expectedCipher = cipherHash.digest('hex');
+const expectedClear = plainHash.digest('hex');
+for (const downloadPath of [`${path}/fixture.html`,legacyPath]) {
+  const download = await call(downloadPath,{token:receiver});
+  assert.equal(download.status,200);
+  assert.equal(download.headers.get('content-type'),'application/octet-stream');
+  assert.equal(download.headers.get('content-disposition'),'attachment');
+  assert.equal(download.headers.get('cache-control'),'private, no-store');
+  const decipher = createDecipheriv('aes-256-ctr',key,iv);
+  const downloadedHash = createHash('sha256');
+  const clearHash = createHash('sha256');
+  let received=0;
+  for await (const chunk of download.body) {
+    received+=chunk.length;
+    downloadedHash.update(chunk);
+    clearHash.update(decipher.update(chunk));
+  }
+  clearHash.update(decipher.final());
+  assert.equal(received,size);
+  assert.equal(downloadedHash.digest('hex'),expectedCipher);
+  assert.equal(clearHash.digest('hex'),expectedClear);
+}
 async function* oversized() {
   const block = Buffer.alloc(1024*1024);
   for(let remaining=limit+1;remaining>0;remaining-=block.length) yield block.subarray(0,Math.min(block.length,remaining));
@@ -83,4 +90,4 @@ async function* oversized() {
 const tooBig = await call(upload,{method:'POST',token:uploader,duplex:'half',body:oversized(),headers:{'content-length':String(limit+1)}});
 assert.equal(tooBig.status,413);
 assert.equal((await tooBig.json()).errcode,'M_TOO_LARGE');
-console.log(`PASS: ${received} encrypted bytes through CloudFront and S3, local decryption, authenticated access and upload limit`);
+console.log(`PASS: ${size} encrypted bytes through CloudFront and S3; modern and legacy downloads, local decryption, bearer enforcement and upload limit`);

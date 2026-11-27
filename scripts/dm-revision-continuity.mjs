@@ -2,12 +2,15 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
 
-const [mode, origin, profiles] = process.argv.slice(2);
+const [mode, origin, profiles, scenario] = process.argv.slice(2);
+assert.ok(scenario===undefined || scenario==='--managed');
+const managed = scenario==='--managed';
 const url = new URL(origin);
 assert.equal(url.protocol, 'https:');
 assert.ok(url.hostname.endsWith('.cloudfront.net'));
-const room = `!dm-fixture:${url.hostname}`;
-const roomPath = `/rooms/${encodeURIComponent(room)}`;
+const fixture = `!dm-fixture:${url.hostname}`;
+const roomPath = room => `/rooms/${encodeURIComponent(room)}`;
+const users = managed ? ['charlie','delta'] : ['alice','bob'];
 const checkpoint = `${profiles}/revision-continuity.json`;
 async function call(path, { token, method = 'GET', body } = {}) {
   const response = await fetch(`${url.origin}/_matrix/client/v3${path}`, {
@@ -24,23 +27,34 @@ async function login(user) {
   return response.access_token;
 }
 if (mode === 'before') {
-  const bob = await login('bob');
-  const { next_batch: cursor } = await call('/sync', { token: bob });
-  const alice = await login('alice');
+  const [sender,receiver] = await Promise.all(users.map(login));
+  let room = fixture;
+  if (managed) {
+    room = (await call('/createRoom',{method:'POST',token:sender,body:{name:'Disposable revision continuity test',invite:[`@${users[1]}:${url.hostname}`]}})).room_id;
+    await call(`/join/${encodeURIComponent(room)}`,{method:'POST',token:receiver,body:{}});
+  }
+  const { next_batch: cursor } = await call('/sync', { token: receiver });
   const txn = randomUUID();
-  const marker = `Revision continuity test ${txn}`;
-  const { event_id: eventId } = await call(`${roomPath}/send/m.room.message/${txn}`, {token:alice, method:'PUT', body:{msgtype:'m.text',body:marker}});
-  await writeFile(checkpoint, JSON.stringify({ origin:url.origin, bob, cursor, marker, eventId }), { mode:0o600, flag:'wx' });
+  // This checks persistence of opaque ciphertext. Real Megolm is tested by the upstream CLI.
+  const kind = managed ? 'm.room.encrypted' : 'm.room.message';
+  const marker = managed ? txn : `Revision continuity test ${txn}`;
+  const body = managed ? {algorithm:'m.megolm.v1.aes-sha2',session_id:'rollout-test',ciphertext:marker} : {msgtype:'m.text',body:marker};
+  const { event_id: eventId } = await call(`${roomPath(room)}/send/${kind}/${txn}`, {token:sender,method:'PUT',body});
+  await writeFile(checkpoint, JSON.stringify({origin:url.origin,receiver,cursor,marker,eventId,room,managed}), {mode:0o600,flag:'wx'});
   console.log('Captured a pre-rollout session, cursor and committed test message.');
 } else if (mode === 'after') {
   const saved = JSON.parse(await readFile(checkpoint, 'utf8'));
   assert.equal(saved.origin, url.origin);
-  const who = await call('/account/whoami', { token:saved.bob });
-  assert.equal(who.user_id, `@bob:${url.hostname}`);
-  const sync = await call(`/sync?since=${encodeURIComponent(saved.cursor)}`, { token:saved.bob });
-  const history = await call(`${roomPath}/messages?dir=b&limit=50`, { token:saved.bob });
-  for (const events of [sync.rooms.join[room].timeline.events, history.chunk]) {
-    assert.equal(events.filter(e => e.event_id === saved.eventId && e.content.body === saved.marker).length, 1);
+  assert.equal(Boolean(saved.managed),managed);
+  const token = saved.receiver ?? saved.bob;
+  const room = saved.room ?? fixture;
+  const who = await call('/account/whoami', {token});
+  assert.equal(who.user_id, `@${users[1]}:${url.hostname}`);
+  const sync = await call(`/sync?since=${encodeURIComponent(saved.cursor)}`, {token});
+  const history = await call(`${roomPath(room)}/messages?dir=b&limit=50`, {token});
+  const field = managed ? 'ciphertext' : 'body';
+  for (const events of [sync.rooms.join[room].timeline.events,history.chunk]) {
+    assert.equal(events.filter(e => e.event_id===saved.eventId && e.content[field]===saved.marker).length,1);
   }
   console.log('PASS: pre-rollout login token, sync cursor and committed message survived the revision switch');
 } else throw Error('Specify before or after');

@@ -40,7 +40,13 @@ fi
 tofu -chdir=infra/g0 plan -input=false -var-file="$profiles/staging.tfvars.json" -out=tfplan -no-color > artifacts/dm-staging-plan.log
 tofu -chdir=infra/g0 apply -input=false -no-color tfplan
 url=$(tofu -chdir=infra/g0 output -raw public_url)
-curl -fsS --max-time 20 "$url/health/live"
+if node -e 'const v=require(process.argv[1]); process.exit(v.experimental_rooms && v.dm_test_server_name === "unassigned-fixture.cloudfront.net" ? 0 : 1)' "$profiles/staging.tfvars.json"; then
+  node scripts/dm-staging-managed-users.mjs bind "$profiles" "$url"
+  tofu -chdir=infra/g0 plan -input=false -var-file="$profiles/staging.tfvars.json" -out=tfplan -no-color > artifacts/dm-staging-bind-plan.log
+  tofu -chdir=infra/g0 apply -input=false -no-color tfplan
+  test "$(tofu -chdir=infra/g0 output -raw public_url)" = "$url"
+fi
+curl -fsS --retry 5 --retry-all-errors --retry-delay 3 --max-time 20 "$url/health/live"
 printf '\n'
 if node -e 'process.exit(require(process.argv[1]).experimental_rooms === true ? 0 : 1)' "$profiles/staging.tfvars.json"; then
   table=$(tofu -chdir=infra/g0 output -raw dm_test_table)
