@@ -720,7 +720,9 @@ pub(crate) fn router(table: String, server: String) -> Router {
         .route("/user/{user}/rooms/{room}/tags",get(account_data::get_tags))
         .route("/user/{user}/rooms/{room}/tags/{tag}",put(account_data::set_tag).delete(account_data::delete_tag))
         .route("/sync", get(sync))
-        .route("/sendToDevice/{kind}/{txn}", put(to_device::send))
+        // A Megolm session share contains a separate Olm ciphertext per device.
+        .route("/sendToDevice/{kind}/{txn}", put(to_device::send)
+            .layer(axum::extract::DefaultBodyLimit::max(128*1024)))
         .route("/rooms/{room}/send/{kind}/{txn}", put(send))
         .route("/rooms/{room}/messages", get(messages))
         .route("/rooms/{room}/event/{event}",get(event))

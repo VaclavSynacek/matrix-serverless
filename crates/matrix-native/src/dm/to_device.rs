@@ -88,7 +88,7 @@ pub(super) async fn send(State(app): State<Arc<App>>, headers: HeaderMap, Path((
         for (device,content) in recipients(&app,user,devices).await? {
             let event = json!({"sender":app.user_id(&session.user),"type":kind,"content":content});
             deliveries.push((partition(user,&device),event.to_string()));
-            if deliveries.len() > 8 { return Err(invalid()); }
+            if deliveries.len() > 16 { return Err(invalid()); }
         }
     }
     for attempt in 0..6 {

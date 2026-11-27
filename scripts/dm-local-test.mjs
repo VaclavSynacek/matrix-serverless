@@ -336,6 +336,8 @@ try {
   const results = await Promise.all([send(alice, 'a', 'hello Bob'), send(alice, 'a', 'hello Bob')]);
   assert.equal(results[0].event_id, results[1].event_id);
   const opaque = {algorithm:'m.olm.v1.curve25519-aes-sha2',ciphertext:{fixture:{type:0,body:'opaque test ciphertext'}}};
+  await request('/sendToDevice/m.room.encrypted/large-batch-envelope',{method:'PUT',token:alice,body:{messages:{},padding:'x'.repeat(20*1024)}});
+  console.log('PASS: to-device batch envelope can exceed the ordinary JSON body limit');
   const deliver = () => request('/sendToDevice/m.room.encrypted/retry', {method:'PUT', token:alice, body:{messages:{'@bob:localhost':{[bobDevice]:opaque}}}});
   await Promise.all([deliver(),deliver()]);
   const oldSync = token => request(`/sync?since=${encodeURIComponent(initial.next_batch)}`, {token});
