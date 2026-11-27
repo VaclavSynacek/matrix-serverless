@@ -344,7 +344,11 @@ pub(super) async fn unban(State(app): State<Arc<App>>, headers: HeaderMap, Path(
     moderate(&app,&headers,id,body,"unban").await
 }
 
-pub(super) async fn list(app: &App, user: &str) -> Result<Vec<(OwnedRoomId,String)>> {
+pub(super) async fn list(app: &App,user: &str) -> Result<Vec<(OwnedRoomId,String)>> {
+    Ok(membership_positions(app,user).await?.into_iter().map(|(room,status,_)|(room,status)).collect())
+}
+
+pub(super) async fn membership_positions(app: &App, user: &str) -> Result<Vec<(OwnedRoomId,String,Option<String>)>> {
     if !app.experimental_rooms { return Ok(vec![]); }
     let mut rooms = Vec::new();
     {
@@ -353,7 +357,7 @@ pub(super) async fn list(app: &App, user: &str) -> Result<Vec<(OwnedRoomId,Strin
             .expression_attribute_values(":room",string("!")).send().await.map_err(|_| unavailable())?;
         for row in page.items() {
             rooms.push((RoomId::parse(text(row,"sk").ok_or_else(unavailable)?).map_err(|_|unavailable())?,
-                text(row,"membership").ok_or_else(unavailable)?.to_owned()));
+                text(row,"membership").ok_or_else(unavailable)?.to_owned(),text(row,"event_id").map(str::to_owned)));
         }
         if page.last_evaluated_key.is_some_and(|key| !key.is_empty()) || rooms.len()>ROOM_LIMIT { return Err(unavailable()); }
     }

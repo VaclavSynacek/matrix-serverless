@@ -193,8 +193,8 @@ pub(super) async fn sync(State(app): State<Arc<App>>,headers: HeaderMap,query: s
         let direct = data.direct_rooms();
         let fixture = app.room_id();
         let mut candidates = Vec::new();
-        let member_rooms = rooms::list(&app,&session.user).await?;
-        for (id,status) in &member_rooms {
+        let member_rooms = rooms::membership_positions(&app,&session.user).await?;
+        for (id,status,_) in &member_rooms {
             if status=="join" {
                 if body.lists.is_empty() && !selected_rooms.contains_key(id.as_str()) { continue; }
                 if let Some(activity) = activity(&app,&session,id.as_str()).await? { candidates.push((activity,id.to_string(),false,true)); }
@@ -326,7 +326,7 @@ pub(super) async fn sync(State(app): State<Arc<App>>,headers: HeaderMap,query: s
             }
             result.insert(room.clone(),payload);
         }
-        for (id,status) in &member_rooms {
+        for (id,status,_) in &member_rooms {
             let room = id.as_str();
             if !(status=="invite" && selected_rooms.contains_key(room)
                 || matches!(status.as_str(),"leave" | "ban") && (prior.joined.contains_key(room) || prior.membership.contains_key(room))) { continue; }
@@ -430,7 +430,7 @@ pub(super) async fn sync(State(app): State<Arc<App>>,headers: HeaderMap,query: s
         // Lists and scoped extensions must agree with the same membership
         // snapshot. Discard the whole projection if a join, kick or invitation
         // raced with the reads rather than signing a partially visible result.
-        if member_rooms!=rooms::list(&app,&session.user).await? {
+        if member_rooms!=rooms::membership_positions(&app,&session.user).await? {
             membership_retries += 1;
             if membership_retries>=3 { return Err(unavailable()); }
             continue;
