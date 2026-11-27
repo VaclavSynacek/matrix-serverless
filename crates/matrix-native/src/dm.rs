@@ -262,7 +262,10 @@ async fn send(State(app): State<Arc<App>>, headers: HeaderMap, Path((room, kind,
             .transact_items(receipts::index_action(&app,&partition,&event_id,seq)?);
         if experimental {
             let id = ruma_common::RoomId::parse(room.as_str()).map_err(|_|invalid())?;
-            if reaction { request = request.transact_items(reactions::authorize(&app,&session,&partition,&content).await?); }
+            if reaction {
+                request = request.transact_items(reactions::authorize(&app,&session,&partition,&content).await?)
+                    .transact_items(reactions::index(&app,&partition,&content,seq)?);
+            }
             if control {
                 for action in verification::authorize(&app,&session,&id,&partition,&kind,&content).await? {
                     request = request.transact_items(action);
@@ -680,6 +683,9 @@ pub(crate) fn router(table: String, server: String) -> Router {
         .route("/.well-known/matrix/client",get(accounts::discovery))
         .route("/_matrix/client/versions", get(|| async { Json(json!({"versions":["v1.1"]})) }))
         .route("/_matrix/client/v1/rooms/{room}/timestamp_to_event",get(timestamp::lookup))
+        .route("/_matrix/client/v1/rooms/{room}/relations/{event}",get(reactions::list))
+        .route("/_matrix/client/v1/rooms/{room}/relations/{event}/{relation}",get(reactions::list_relation))
+        .route("/_matrix/client/v1/rooms/{room}/relations/{event}/{relation}/{kind}",get(reactions::list_type))
         .route("/_matrix/client/unstable/org.matrix.simplified_msc3575/sync",axum::routing::post(sliding::sync))
         .nest("/_matrix/client/v3", api.clone()).nest("/_matrix/client/r0", api)
         .fallback(|| async { Error(StatusCode::NOT_FOUND,"M_UNRECOGNIZED","Not implemented by the DM fixture") })

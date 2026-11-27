@@ -1041,11 +1041,27 @@ try {
       const reactionDelta = (await request(`/sync?since=${encodeURIComponent(reactionCursor)}`,{token:alice})).rooms.join[newRoom].timeline.events;
       assert.deepEqual(reactionDelta.map(e=>[e.event_id,e.type,e.content['m.relates_to']]),[[reaction.event_id,'m.reaction',
         {rel_type:'m.annotation',event_id:memberMessage.event_id,key:'👍'}]]);
+      const secondReaction = await react(alice,memberMessage.event_id,'second-reaction');
+      // Target removal does not disturb the room sequence or its relation cursor.
+      const relatedPath = `${path}/relations/${encodeURIComponent(memberMessage.event_id)}`;
+      const relations = (suffix='',token=alice,status=200) => request(relatedPath+suffix,{prefix:'/_matrix/client/v1',token,status});
+      const firstPage = await relations('/m.annotation/m.reaction?dir=f&limit=1');
+      assert.equal(firstPage.chunk[0].event_id,reaction.event_id);
+      assert.equal(firstPage.chunk[0].room_id,newRoom);
+      assert.deepEqual((await relations(`?dir=f&from=${encodeURIComponent(firstPage.next_batch)}`)).chunk.map(e=>e.event_id),[secondReaction.event_id]);
+      await relations(`?dir=f&from=${encodeURIComponent(firstPage.next_batch)}`,bob,400);
+      assert.deepEqual((await relations('/m.replace')).chunk,[]);
       await redact(bob,reaction.event_id,'remove-reaction');
+      const hiddenPage = await relations('?dir=f&limit=1');
+      assert.deepEqual(hiddenPage.chunk,[]);
+      assert.ok(hiddenPage.next_batch);
+      assert.deepEqual((await relations(`?dir=f&from=${encodeURIComponent(hiddenPage.next_batch)}`)).chunk.map(e=>e.event_id),[secondReaction.event_id]);
       assert.deepEqual((await getEvent(alice,reaction.event_id)).content,{});
       console.log('PASS: encrypted rooms deliver scoped reactions and let senders remove them');
       await redact(alice,memberMessage.event_id,'moderate');
       assert.deepEqual((await context(bob,memberMessage.event_id,0)).event.content,{});
+      assert.deepEqual((await relations()).chunk,[]);
+      console.log('PASS: reaction pagination skips redactions and does not expose children of a redacted parent');
       console.log('PASS: authorized message redaction is transactional, idempotent and visible in sync and history');
       await stop(); disableFixture = true; await start();
       assert.ok(!(await request('/joined_rooms',{token:bob})).joined_rooms.includes(room));

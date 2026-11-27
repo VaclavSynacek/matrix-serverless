@@ -2,6 +2,78 @@
 use super::*;
 use aws_sdk_dynamodb::types::ConditionCheck;
 
+fn relation_key(target: &str,seq: u64) -> String { format!("annotation#{}#{seq:020}",digest(target)) }
+
+pub(super) fn index(app: &App,partition: &str,content: &Value,seq: u64) -> Result<TransactWriteItem> {
+    let target = content["m.relates_to"]["event_id"].as_str().ok_or_else(invalid)?;
+    let mut row = key(partition,&relation_key(target,seq));
+    row.insert("seq".into(),number(seq));
+    let put = Put::builder().table_name(&app.table).set_item(Some(row)).condition_expression("attribute_not_exists(pk)")
+        .build().map_err(|_|unavailable())?;
+    Ok(TransactWriteItem::builder().put(put).build())
+}
+
+#[derive(Deserialize)]
+pub(super) struct Page { dir: Option<String>, from: Option<String>, to: Option<String>, limit: Option<u64> }
+
+pub(super) async fn list(State(app): State<Arc<App>>,headers: HeaderMap,Path((room,event)): Path<(String,String)>,Query(page): Query<Page>) -> Result<Json<Value>> {
+    related(&app,&headers,&room,&event,None,None,page).await
+}
+
+pub(super) async fn list_relation(State(app): State<Arc<App>>,headers: HeaderMap,Path((room,event,relation)): Path<(String,String,String)>,Query(page): Query<Page>) -> Result<Json<Value>> {
+    related(&app,&headers,&room,&event,Some(&relation),None,page).await
+}
+
+pub(super) async fn list_type(State(app): State<Arc<App>>,headers: HeaderMap,Path((room,event,relation,kind)): Path<(String,String,String,String)>,Query(page): Query<Page>) -> Result<Json<Value>> {
+    related(&app,&headers,&room,&event,Some(&relation),Some(&kind),page).await
+}
+
+async fn related(app: &App,headers: &HeaderMap,room: &str,target: &str,relation: Option<&str>,kind: Option<&str>,page: Page) -> Result<Json<Value>> {
+    let session = app.auth(headers).await?;
+    let (partition,experimental) = rooms::authorized_partition(app,&session,room).await?;
+    let (_,parent) = indexed_event(app,&session,&partition,target).await?;
+    let backwards = match page.dir.as_deref().unwrap_or("b") {"b"=>true,"f"=>false,_=>return Err(invalid())};
+    if !experimental || parent["unsigned"].get("redacted_because").is_some() || relation.is_some_and(|value|value!="m.annotation")
+        || kind.is_some_and(|value|value!="m.reaction") { return Ok(Json(json!({"chunk":[]}))); }
+    let scope = format!("relations:{}:{}:{}",digest(room),digest(target),if backwards {"b"} else {"f"});
+    let position = |token: &str|session.parse(&scope,token).or_else(|_|history_boundary(app,&session,room,experimental,token));
+    let head = app.head(&partition).await?;
+    let from = page.from.as_deref().map(position).transpose()?.unwrap_or(if backwards {head} else {0});
+    let to = page.to.as_deref().map(position).transpose()?.unwrap_or(if backwards {0} else {head});
+    if from>head || to>head { return Err(invalid()); }
+    let (lower,upper) = if backwards {(to,from)} else {(from,to)};
+    let limit = page.limit.unwrap_or(10).min(32);
+    if lower>=upper || limit==0 { return Ok(Json(json!({"chunk":[]}))); }
+    // Limit the number of index rows examined, even if all were redacted.
+    let rows = app.db().await.query().table_name(&app.table).consistent_read(true).scan_index_forward(!backwards).limit(limit as i32)
+        .key_condition_expression("pk = :pk AND sk BETWEEN :first AND :last")
+        .expression_attribute_values(":pk",string(&partition))
+        .expression_attribute_values(":first",string(relation_key(target,lower+1)))
+        .expression_attribute_values(":last",string(relation_key(target,upper))).send().await.map_err(|_|unavailable())?;
+    let mut chunk = Vec::new();
+    let mut end = from;
+    let data = account_data::snapshot(app,&session.user).await?;
+    for row in rows.items() {
+        let seq = integer(row,"seq").ok_or_else(unavailable)?;
+        end = if backwards {seq-1} else {seq};
+        let event = app.read(&partition,&event_key(seq)).await?.ok_or_else(unavailable)?;
+        let mut event = event_response(&event,&session)?;
+        if event["type"]=="m.reaction" && event["content"]["m.relates_to"]["event_id"]==target && data.allows_timeline_event(&event) {
+            event["room_id"] = json!(room);
+            chunk.push(event);
+        }
+    }
+    app.auth(headers).await?;
+    rooms::authorized_partition(app,&session,room).await?;
+    let (_,parent) = indexed_event(app,&session,&partition,target).await?;
+    if parent["unsigned"].get("redacted_because").is_some() { return Ok(Json(json!({"chunk":[]}))); }
+    let mut response = json!({"chunk":chunk});
+    if rows.last_evaluated_key().is_some_and(|key|!key.is_empty()) && end!=from && (backwards && end>to || !backwards && end<to) {
+        response["next_batch"] = json!(session.cursor(&scope,end));
+    }
+    Ok(Json(response))
+}
+
 pub(super) async fn authorize(app: &App,session: &Session,partition: &str,content: &Value) -> Result<TransactWriteItem> {
     if content.as_object().is_none_or(|fields|fields.len()!=1) { return Err(invalid()); }
     let relation = content["m.relates_to"].as_object().filter(|fields|fields.len()==3).ok_or_else(invalid)?;
