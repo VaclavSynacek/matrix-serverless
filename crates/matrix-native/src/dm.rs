@@ -415,10 +415,11 @@ async fn sync(State(app): State<Arc<App>>, headers: HeaderMap, Query(query): Que
     } else { json!({}) };
     let (inbox_end,events) = to_device::batch(&app,&session,inbox_since,inbox_head).await?;
     let (count,unused_fallback) = device_keys::counts(&app,&session).await?;
-    let (mut joined,invited,left,positions) = rooms::sync_snapshot(&app,&session,&prior,full || directory_head > directory_since,timeline_limit).await?;
+    let (mut joined,mut invited,mut left,positions) = rooms::sync_snapshot(&app,&session,&prior,full || directory_head > directory_since,timeline_limit).await?;
     joined.extend(fixture.as_object().ok_or_else(unavailable)?.clone());
     options.filter_members(&mut joined,&app.user_id(&session.user));
-    let typing_next = typing::sync(&app,&session,&typing_prior,&positions,fixture_member,&mut joined).await?;
+    let mut typing_next = typing::sync(&app,&session,&typing_prior,&positions,fixture_member,&mut joined).await?;
+    rooms::changed_memberships(&mut invited,&mut left,&typing_prior,&mut typing_next,full);
     app.auth(&headers).await?;
     // Store all inbox entries in the disposable fixture. Only a client that
     // received the response can advance its signed position. No TTL or garbage collection.

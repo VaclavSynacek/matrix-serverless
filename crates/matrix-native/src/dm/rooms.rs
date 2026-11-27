@@ -563,6 +563,21 @@ pub(super) fn decode(session: &Session, value: Option<&str>) -> Result<Positions
     Ok(positions)
 }
 
+pub(super) fn changed_memberships(invites: &mut serde_json::Map<String,Value>,left: &mut serde_json::Map<String,Value>,prior: &typing::Snapshot,next: &mut typing::Snapshot,full: bool) {
+    let mut changed = |room: &str,id: &str| {
+        let key = typing::marker(&format!("membership:{room}"));
+        let version = typing::marker(id);
+        let include = full || prior.get(&key)!=Some(&version);
+        next.insert(key,version);
+        include
+    };
+    invites.retain(|room,entry| {
+        let id = entry.as_object_mut().and_then(|value|value.remove("invite_id"));
+        id.as_ref().and_then(Value::as_str).is_some_and(|id|changed(room,id))
+    });
+    left.retain(|room,entry|entry["timeline"]["events"][0]["event_id"].as_str().is_some_and(|id|changed(room,id)));
+}
+
 fn summary(events: &[Value],own_id: &str) -> Value {
     let named = events.iter().any(|event|event["type"]=="m.room.name"
         && event["content"]["name"].as_str().is_some_and(|name|!name.is_empty()));
@@ -623,8 +638,14 @@ pub(super) async fn sync_snapshot(app: &App, session: &Session, prior: &Position
         let mut events = fixed_state(&creator,state.name.as_deref(),state.topic.as_deref());
         events.push(event("m.room.member",&creator,json!({"membership":"join"})));
         if status == "invite" {
-            events.push(event("m.room.member",&mxid,json!({"membership":"invite","is_direct":state.is_direct})));
-            invited.insert(room.to_string(),json!({"invite_state":{"events":events}}));
+            let Some(row) = app.read(&reverse_partition(&room),user).await? else { continue; };
+            if text(&row,"membership")!=Some("invite") { continue; }
+            let invite = member_event(app,&room,user,state.created_at,&row)?;
+            let mut content = invite["content"].clone();
+            if state.is_direct { content["is_direct"] = json!(true); }
+            events.push(json!({"type":"m.room.member","state_key":mxid,"sender":invite["sender"],"content":content}));
+            // Keep the persisted invite ID for sync deduplication, not in the stripped state.
+            invited.insert(room.to_string(),json!({"invite_state":{"events":events},"invite_id":invite["event_id"]}));
         } else if let Some((partition,head,since,after)) = cursor {
             events.retain(|event| event["type"] != "m.room.member");
             for item in &mut events {
