@@ -651,6 +651,21 @@ try {
       await request(typingPath,{method:'PUT',token:alice,body:{typing:false}});
       assert.deepEqual((await slide(bob,activeSlide.pos,200,typingSlide)).extensions.typing.rooms[newRoom].content.user_ids,[]);
       console.log('PASS: Sliding Sync typing is scoped, deduplicated and cleared on stop');
+      const roomRule = `/pushrules/global/room/${encodeURIComponent(newRoom)}`;
+      const beforeMute = (await request('/sync',{token:bob})).next_batch;
+      await request(roomRule,{method:'PUT',token:bob,body:{actions:['dont_notify']}});
+      const matchRule = rules => rules.global.room?.find(rule=>rule.rule_id===newRoom);
+      assert.deepEqual(matchRule(await request('/pushrules/',{token:bob})).actions,['dont_notify']);
+      assert.equal(matchRule(await request('/pushrules/',{token:alice})),undefined);
+      const pushEvents = response => response.account_data.events.filter(event=>event.type==='m.push_rules');
+      for (const suffix of ['',`?since=${encodeURIComponent(beforeMute)}`]) {
+        const events = pushEvents(await request(`/sync${suffix}`,{token:bob}));
+        assert.equal(events.length,1);
+        assert.deepEqual(matchRule(events[0].content).actions,['dont_notify']);
+      }
+      await request(roomRule,{method:'DELETE',token:bob});
+      assert.equal(matchRule(await request('/pushrules/',{token:bob})),undefined);
+      console.log('PASS: room mute rules are private, synced, and removable');
       const bobCursor = (await request('/sync',{token:bob})).next_batch;
       await send(alice,'plaintext','no plaintext',path,400);
       const duplicate = await Promise.all([encryptedSend(alice,'same','first'),encryptedSend(alice,'same','first')]);

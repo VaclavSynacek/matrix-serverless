@@ -63,6 +63,23 @@ test('ignore lists, redaction, and rejoin after the event suppress pending deliv
   }
 });
 
+test('an enabled mute suppresses only its own room and account',async()=>{
+  const sample=fixture();
+  const setRule=(rule_id,enabled,actions)=>sample.data('account-data#bob',{
+    global:{'m.push_rules':{content:{global:{room:[{rule_id,enabled,actions}]}}}},
+  });
+  setRule(room,true,['dont_notify']);
+  assert.deepEqual(await sample.resolve(),[]);
+  setRule(room,true,[]);
+  assert.deepEqual(await sample.resolve(),[]);
+  setRule(room,false,['dont_notify']);
+  assert.equal((await sample.resolve()).length,1);
+  setRule(`!other:${server}`,true,['dont_notify']);
+  assert.equal((await sample.resolve()).length,1);
+  setRule(room,true,['notify']);
+  assert.equal((await sample.resolve()).length,1);
+});
+
 test('stale credentials, newly enrolled pushers and missing ownership are not used',async()=>{
   for (const change of [
     f=>f.set('credential','bob',{activation:'valid',epoch:'reissued'}),

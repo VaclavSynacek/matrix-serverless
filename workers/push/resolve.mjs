@@ -16,13 +16,19 @@ function alreadyRead(receipts,user,sequence,thread) {
     .some(kind=>Number.isSafeInteger(own[kind]?.seq) && own[kind].seq>=sequence);
 }
 
-function suppress(account,sender) {
+function suppress(account,room,sender) {
   if (Object.hasOwn(account.global?.['m.ignored_user_list']?.content?.ignored_users??{},sender)) return true;
   const rules = account.global?.['m.push_rules']?.content?.global;
-  // The homeserver currently does not allow user-authored push rules. If
-  // imported rules exist, fail closed until the full evaluator can read them.
-  if (rules!==undefined) return true;
-  return false;
+  if (rules===undefined) return false;
+  if (!rules || typeof rules!=='object' || Array.isArray(rules)) return true;
+  // This homeserver only writes custom room rules. Fail closed if a restored
+  // snapshot has custom rules of a kind we cannot evaluate.
+  for (const kind of ['override','content','sender','underride']) {
+    if (rules[kind]!==undefined && (!Array.isArray(rules[kind]) || rules[kind].some(rule=>rule?.default!==true))) return true;
+  }
+  if (!Array.isArray(rules.room)) return true;
+  const rule=rules.room.find(entry=>entry?.rule_id===room && entry.enabled);
+  return rule!==undefined && (rule.actions?.length!==1 || rule.actions[0]!=='notify');
 }
 
 export async function resolvePush(event,{store,server,now=Date.now}) {
@@ -55,7 +61,7 @@ export async function resolvePush(event,{store,server,now=Date.now}) {
       store.get(`pushers#${user}`,'data'),store.get(`rooms#${user}`,room),
     ]);
     if (!roster?.activation || credential?.activation!==roster.activation || typeof credential?.epoch!=='string'
-        || member?.membership!=='join' || (member.event_ts??0)>message.origin_server_ts || suppress(object(account?.json),message.sender)) continue;
+        || member?.membership!=='join' || (member.event_ts??0)>message.origin_server_ts || suppress(object(account?.json),room,message.sender)) continue;
     for (const [id,pusher] of Object.entries(object(pushers?.json))) {
       if (pusher.epoch!==credential.epoch || !Number.isSafeInteger(pusher.registered_at) || pusher.registered_at<=0
           || pusher.registered_at>message.origin_server_ts || pusher.data?.url!==elementGateway || pusher.data?.format!=='event_id_only'

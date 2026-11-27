@@ -510,8 +510,11 @@ async fn sync_once(app: &App,session: &Session,headers: &HeaderMap,query: &SyncQ
 }
 
 fn add_default_push_rules(app: &App,session: &Session,data: &mut Value) -> Result<()> {
-    let rules = accounts::default_push_rules(app,session)?;
-    data["events"].as_array_mut().ok_or_else(unavailable)?.push(json!({"type":"m.push_rules","content":rules}));
+    let events = data["events"].as_array_mut().ok_or_else(unavailable)?;
+    if !events.iter().any(|event|event["type"]=="m.push_rules") {
+        let rules = accounts::default_push_rules(app,session)?;
+        events.push(json!({"type":"m.push_rules","content":rules}));
+    }
     Ok(())
 }
 
@@ -705,6 +708,7 @@ pub(crate) fn router(table: String, server: String) -> Router {
         .route("/joined_rooms", get(accounts::joined_rooms))
         .route("/pushrules",get(accounts::push_rules))
         .route("/pushrules/",get(accounts::push_rules))
+        .route("/pushrules/global/room/{room}",put(accounts::set_room_rule).delete(accounts::delete_room_rule))
         .route("/pushers",get(pushers::list))
         .route("/pushers/set",axum::routing::post(pushers::set))
         .route("/user/{user}/filter",axum::routing::post(filters::create))

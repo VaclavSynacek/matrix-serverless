@@ -60,6 +60,7 @@ impl Snapshot {
         self.global.get("m.direct").and_then(|entry|entry.content.as_object()).into_iter()
             .flat_map(|users|users.values()).filter_map(Value::as_array).flatten().filter_map(Value::as_str).collect()
     }
+    pub(super) fn push_rules(&self) -> Option<&Value> { self.global.get("m.push_rules").map(|entry| &entry.content) }
     pub fn global_events(&self,since: u64) -> Vec<Value> { Self::event_list(&self.global,since) }
     pub fn room_events(&self,room: &str,since: u64) -> Vec<Value> {
         self.rooms.get(room).map_or_else(Vec::new,|entries|Self::event_list(entries,since))
@@ -102,7 +103,7 @@ async fn put(app: &App,headers: &HeaderMap,user: &str,room: Option<&str>,kind: &
     change(app,headers,user,room,kind,|_|Ok(content.clone())).await
 }
 
-async fn change(app: &App,headers: &HeaderMap,user: &str,room: Option<&str>,kind: &str,edit: impl Fn(Option<&Value>)->Result<Value>) -> Result<Json<Value>> {
+pub(super) async fn change(app: &App,headers: &HeaderMap,user: &str,room: Option<&str>,kind: &str,edit: impl Fn(Option<&Value>)->Result<Value>) -> Result<Json<Value>> {
     let session = authorize(app,headers,user,room,kind).await?;
     for attempt in 0..6 {
         let (old,mut data) = read(app,&session.user).await?.map_or((None,Snapshot::default()),|(raw,data)|(Some(raw),data));
