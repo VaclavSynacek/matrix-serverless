@@ -90,9 +90,15 @@ fn selected(event: &Value,rules: &[(String,String)],own: &str,senders: &std::col
     })
 }
 
-pub(super) async fn sync(State(app): State<Arc<App>>,headers: HeaderMap,Query(query): Query<Params>,Json(body): Json<Request>) -> Result<Json<Value>> {
+pub(super) async fn sync(State(app): State<Arc<App>>,headers: HeaderMap,query: std::result::Result<Query<Params>,axum::extract::rejection::QueryRejection>,
+    body: std::result::Result<Json<Request>,axum::extract::rejection::JsonRejection>) -> Result<Json<Value>> {
     let session = app.auth(&headers).await?;
     if !app.experimental_rooms { return Err(Error(StatusCode::NOT_FOUND,"M_UNRECOGNIZED","Sliding sync is not enabled")); }
+    let Query(query) = query.map_err(|_|invalid())?;
+    let Json(body) = body.map_err(|error|match error {
+        axum::extract::rejection::JsonRejection::JsonSyntaxError(_) => Error(StatusCode::BAD_REQUEST,"M_BAD_JSON","Invalid sliding sync JSON"),
+        _ => invalid(),
+    })?;
     if body.conn_id.len()>64 || body.room_subscriptions.len()>24 || body.room_subscriptions.values().any(|r|r.required_state.len()>64)
         || body.lists.len()>16 || body.lists.iter().any(|(name,list)|name.is_empty() || name.len()>64 || list.required_state.len()>64
             || list.ranges.len()>16 || list.ranges.iter().any(|[first,last]|first>last || *last>1000)) {
