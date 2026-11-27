@@ -8,10 +8,11 @@
     "client": "Unmodified matrix-commander-rs 0.13.0 exchanged encrypted messages in both directions in a newly created invite-only room. Raw sync returned ciphertext and plaintext sends were rejected.",
     "media": "6 MiB and 50 MiB uploads; modern and authenticated legacy downloads matched ciphertext and decrypted checksums. Legacy anonymous and invalid-bearer requests failed. The oversized upload was rejected.",
     "revision": "OpenTofu replaced only the Lambda Web Function revision and updated its endpoint weight. CloudFront served the new revision and a pre-rollout session, sync cursor and committed ciphertext remained valid. This was a same-code revision replacement, not an upgrade between different application versions.",
-    "configuration": "A subsequent OpenTofu plan found no drift. The staging passwords were issued outside OpenTofu."
+    "configuration": "A subsequent OpenTofu plan found no drift. The staging passwords were issued outside OpenTofu.",
+    "element_web": "Two stock Element Web v1.12.0 browser sessions logged in to the replacement revision, and shared an encrypted attachment. The recipient downloaded and decrypted it byte-for-byte in Chromium."
   },
   "not_verified": [
-    "Element Web against this staging revision: browser launcher did not expose a debugging port, so the UI test did not run.",
+    "Chromium disk save of the decrypted attachment.",
     "Element Desktop or Element X, interactive verification, recovery UI, background push, cross-version schema migration, and production backup/restore."
   ]
 }

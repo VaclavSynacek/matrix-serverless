@@ -1,4 +1,4 @@
-// Run against the disposable local fixture in scripts/dm-element-local.sh.
+// Run against the local fixture or disposable managed AWS staging.
 // A Chromium with DevTools listening on loopback is required. No real accounts.
 import assert from 'node:assert/strict';
 import {randomBytes} from 'node:crypto';
@@ -7,13 +7,24 @@ import {mkdir, mkdtemp, readFile, rm, writeFile} from 'node:fs/promises';
 import {resolve} from 'node:path';
 import {setTimeout as sleep} from 'node:timers/promises';
 
-const [port,profiles] = process.argv.slice(2);
-if (!/^\d{4,5}$/.test(port??'') || !profiles) throw Error('Usage: node scripts/dm-element-smoke.mjs <CDP-port> <local-fixture-profile-dir>');
+const [port,profiles,mode] = process.argv.slice(2);
+if (!/^\d{4,5}$/.test(port??'') || !profiles || (mode!==undefined && mode!=='--staging')) {
+  throw Error('Usage: node scripts/dm-element-smoke.mjs <CDP-port> <fixture-profile-dir> [--staging]');
+}
+const staging = mode==='--staging';
+const [sender,receiver] = staging ? ['charlie','delta'] : ['alice','bob'];
+if (staging) {
+  const config = JSON.parse(await readFile(`${profiles}/staging.tfvars.json`,'utf8'));
+  assert.match(config.dm_test_server_name,/^[a-z0-9]+\.cloudfront\.net$/);
+  const element = await fetch('http://127.0.0.1:38083/config.json',{signal:AbortSignal.timeout(5000)});
+  assert.ok(element.ok);
+  assert.equal((await element.json()).default_server_config['m.homeserver'].base_url,`https://${config.dm_test_server_name}`);
+}
 const tools = process.env.BROWSER_TOOLS_DIR ?? `${process.env.HOME}/.agents/skills/browser-tools`;
 const {connect} = createRequire(`${tools}/package.json`)('puppeteer-core');
 const browser = await connect({browserURL:`http://localhost:${port}`});
 const origin = 'http://127.0.0.1:38083';
-const room = 'Alice & Bob (test only)';
+const room = staging ? 'Disposable staged private room' : 'Alice & Bob (test only)';
 const contexts = [];
 let work;
 let passed = false;
@@ -24,7 +35,7 @@ try {
     const page = await ctx.newPage();
     // Observe only the test attachment's AES-CTR decryption output. Chromium
     // may suppress Element's sandboxed automatic file save in this harness.
-    if (user==='bob') await page.evaluateOnNewDocument(() => {
+    if (user===receiver) await page.evaluateOnNewDocument(() => {
       if (window!==window.top || !globalThis.crypto?.subtle) return;
       const decrypt = SubtleCrypto.prototype.decrypt;
       SubtleCrypto.prototype.decrypt = async function(algorithm,key,ciphertext) {
@@ -62,8 +73,8 @@ try {
     await keysReady;
     return page;
   }
-  const alice = await open('alice');
-  const bob = await open('bob');
+  const alice = await open(sender);
+  const bob = await open(receiver);
   await mkdir('artifacts',{recursive:true});
   work = await mkdtemp(resolve('artifacts/element-file-'));
   const filename = `u${randomBytes(3).toString('hex')}.txt`;
