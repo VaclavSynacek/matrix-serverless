@@ -45,6 +45,8 @@ impl ListFilter {
 
 #[derive(Default,Deserialize,serde::Serialize,PartialEq)]
 struct Position {
+    #[serde(default,skip_serializing_if="Vec::is_empty")]
+    room_ids: Vec<String>,
     joined: rooms::Positions,
     #[serde(default)] room_configs: BTreeMap<String,String>,
     #[serde(default,skip_serializing_if="BTreeMap::is_empty")]
@@ -84,11 +86,18 @@ impl Position {
 
     fn compact(&mut self,server: &str) {
         let suffix = format!(":{server}");
-        self.map_room_ids(|id|id.strip_suffix(&suffix).map(str::to_owned).unwrap_or(id));
+        let ids = self.joined.keys().chain(self.membership.keys()).cloned().collect::<std::collections::BTreeSet<_>>();
+        let dictionary = ids.iter().enumerate().map(|(i,id)|(id.as_str(),i.to_string())).collect::<BTreeMap<_,_>>();
+        self.map_room_ids(|id|dictionary.get(id.as_str()).cloned().unwrap_or(id));
+        self.room_ids = ids.into_iter().map(|id|id.strip_suffix(&suffix).map(str::to_owned).unwrap_or(id)).collect();
     }
 
     fn expand(&mut self,server: &str) {
-        self.map_room_ids(|id|if id.contains(':') {id} else {format!("{id}:{server}")});
+        let dictionary = std::mem::take(&mut self.room_ids);
+        self.map_room_ids(|id| {
+            let id = id.parse::<usize>().ok().and_then(|index|dictionary.get(index)).cloned().unwrap_or(id);
+            if id.contains(':') {id} else {format!("{id}:{server}")}
+        });
     }
 }
 
