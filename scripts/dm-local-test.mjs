@@ -1099,6 +1099,11 @@ try {
       assert.deepEqual((await threadPage()).chunk.map(e=>e.event_id),[threadFirst.event_id,threadSecond.event_id]);
       await redact(bob,threadFirst.event_id,'redact-thread-reply');
       assert.deepEqual((await threadPage()).chunk.map(e=>e.event_id),[threadSecond.event_id]);
+      const afterThreadRedaction = await replyInThread(alice,threadRoot.event_id,threadFirst.event_id,'thread-after-redacted-anchor');
+      assert.deepEqual((await threadPage()).chunk.map(e=>e.event_id),[threadSecond.event_id,afterThreadRedaction.event_id]);
+      await replyInThread(alice,editTarget.event_id,threadFirst.event_id,'thread-redacted-anchor-wrong-root',400);
+      assert.deepEqual((await getEvent(alice,threadFirst.event_id)).content,{});
+      console.log('PASS: a redacted fallback anchor still routes replies only to its original thread');
       console.log('PASS: encrypted thread replies page in order and cannot attach to another room or thread');
       const threadedRead = (token,kind,id,thread_id,status=200) => request(`${path}/receipt/${kind}/${encodeURIComponent(id)}`,{
         method:'POST',token,status,body:{thread_id},

@@ -134,7 +134,15 @@ pub(super) async fn authorize_thread(app: &App,session: &Session,partition: &str
         if id!=root {
             let (_,target) = indexed_event(app,session,partition,id).await?;
             let meta = &target["content"]["m.relates_to"];
-            if target["type"]!="m.room.encrypted" || !(meta["rel_type"]=="m.thread" && meta["event_id"]==root) { return Err(invalid()); }
+            if target["type"]!="m.room.encrypted" { return Err(invalid()); }
+            if target["unsigned"].get("redacted_because").is_some() {
+                // Older client timelines may keep a redacted reply as their
+                // fallback anchor. Verify the original thread in the durable
+                // event index without putting removed metadata back on the wire.
+                if relation.get("is_falling_back")!=Some(&Value::Bool(true)) { return Err(invalid()); }
+                let row = app.read(partition,&format!("id#{id}")).await?.ok_or_else(unavailable)?;
+                if text(&row,"thread_root")!=Some(root) { return Err(invalid()); }
+            } else if !(meta["rel_type"]=="m.thread" && meta["event_id"]==root) { return Err(invalid()); }
         }
     }
     target_check(app,session,partition,root,"m.thread").await
