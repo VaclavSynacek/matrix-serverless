@@ -45,7 +45,10 @@ impl Create {
             match event.kind.as_str() {
                 "m.room.encryption" if event.content==json!({"algorithm":"m.megolm.v1.aes-sha2"}) => {},
                 "m.room.join_rules" if event.content==json!({"join_rule":"invite"}) => {},
-                "m.room.guest_access" if event.content==json!({"guest_access":"forbidden"}) => {
+                // Element sets can_join on private DMs. This room-state flag
+                // does not create guest accounts or bypass our invite-only join.
+                "m.room.guest_access" if event.content==json!({"guest_access":"forbidden"})
+                    || event.content==json!({"guest_access":"can_join"}) => {
                     metadata.insert(event.kind.clone(),event.content.clone());
                 },
                 "m.room.avatar" if room_avatar_valid(&event.content) => {

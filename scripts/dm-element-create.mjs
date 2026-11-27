@@ -1,0 +1,70 @@
+// Run against `bash scripts/dm-element-local.sh --experimental-rooms`.
+// This only uses disposable accounts and drives the unmodified Element UI.
+import assert from 'node:assert/strict';
+import {createRequire} from 'node:module';
+import {readFile} from 'node:fs/promises';
+import {randomUUID} from 'node:crypto';
+
+const [port,profiles,extra] = process.argv.slice(2);
+if (!/^\d{4,5}$/.test(port??'') || !profiles || extra) throw Error('Usage: node scripts/dm-element-create.mjs <CDP-port> <fixture-profiles>');
+const tools = process.env.BROWSER_TOOLS_DIR ?? `${process.env.HOME}/.agents/skills/browser-tools`;
+const {connect} = createRequire(`${tools}/package.json`)('puppeteer-core');
+const browser = await connect({browserURL:`http://localhost:${port}`});
+const contexts = [];
+const origin = 'http://127.0.0.1:38083';
+const timeout = 20000;
+const byText = async (page,selector,pattern) => {
+  const handle = await page.waitForFunction((selector,source)=>[...document.querySelectorAll(selector)].find(element=>
+    element.getClientRects().length && !element.matches(':disabled,[aria-disabled="true"]') && new RegExp(source,'i').test((element.getAttribute('aria-label')??element.textContent).trim())),{timeout},selector,pattern);
+  return handle.asElement();
+};
+const waitResponse = (page,path,method) => page.waitForResponse(r=>new URL(r.url()).pathname.endsWith(path)&&r.request().method()===method,{timeout});
+async function open(user) {
+  const context = await browser.createBrowserContext(); contexts.push(context);
+  const page = await context.newPage();
+  await page.goto(`${origin}/#/login`,{waitUntil:'domcontentloaded'});
+  await page.waitForSelector('#mx_LoginForm_username',{timeout});
+  await page.type('#mx_LoginForm_username',user);
+  await page.type('#mx_LoginForm_password',await readFile(`${profiles}/${user}/password`,'utf8'));
+  const ready = waitResponse(page,'/keys/upload','POST'); ready.catch(()=>{});
+  const [login] = await Promise.all([waitResponse(page,'/login','POST'),page.click('input.mx_Login_submit')]);
+  assert.equal(login.status(),200,`Login for ${user}`);
+  assert.equal((await ready).status(),200,`Device key upload for ${user}`);
+  return page;
+}
+try {
+  const [alice,bob] = await Promise.all([open('alice'),open('bob')]);
+  await (await byText(alice,'button,[role="button"]','^Start (a new |new )?chat$')).click();
+  const entry = await alice.waitForSelector('[role="dialog"] input:not([type="checkbox"])',{timeout});
+  const [search] = await Promise.all([waitResponse(alice,'/user_directory/search','POST'),entry.type('Bob')]);
+  assert.equal(search.status(),200);
+  await (await byText(alice,'[role="dialog"] button,[role="dialog"] [role="option"],[role="dialog"] [role="button"]','@bob:localhost$')).click();
+  await (await byText(alice,'[role="dialog"] button,[role="dialog"] [role="button"],button','^Go$')).click();
+  const composer = await alice.waitForSelector('[contenteditable="true"][role="textbox"], .mx_BasicMessageComposer_input[contenteditable="true"]',{timeout});
+  const marker = `Element-created encrypted chat ${randomUUID()}`;
+  await composer.type(marker);
+  const sent = alice.waitForResponse(r=>new URL(r.url()).pathname.includes('/send/m.room.encrypted/')&&r.request().method()==='PUT',{timeout});
+  sent.catch(()=>{});
+  const [created] = await Promise.all([waitResponse(alice,'/createRoom','POST'),composer.press('Enter')]);
+  assert.equal(created.status(),200,`Element createRoom failed: ${await created.text()} (local fixture request: ${created.request().postData()})`);
+  assert.equal(JSON.parse(created.request().postData()).preset,'trusted_private_chat');
+  const {room_id:room} = await created.json();
+  assert.ok(room.startsWith('!'));
+  // Open the room from its actual invite entry rather than a synthetic room URL.
+  await (await byText(bob,'.mx_RoomListItemView','Alice')).click();
+  const join = await byText(bob,'button,[role="button"]','^(Accept|Join|Start chatting)$');
+  const accepted = bob.waitForResponse(r=>/\/(join\/|rooms\/.*\/join)/.test(new URL(r.url()).pathname)&&r.request().method()==='POST',{timeout});
+  const [,joined] = await Promise.all([join.click(),accepted]);
+  assert.equal(joined.status(),200);
+  assert.equal((await sent).status(),200,'Element sent an encrypted event');
+  await bob.waitForFunction(text=>[...document.querySelectorAll('.mx_EventTile')].some(e=>e.innerText.includes(text)),{timeout},marker);
+  console.log('PASS: stock Element found Bob, created an encrypted DM, and Bob accepted and decrypted the message');
+} catch (error) {
+  for (const ctx of contexts) for (const page of await ctx.pages()) {
+    console.error(await page.evaluate(()=>({body:document.body.innerText.slice(-1200),controls:[...document.querySelectorAll('button,[role="button"],input')].slice(-45).map(e=>e.getAttribute('aria-label')||e.getAttribute('placeholder')||e.textContent.trim()).filter(Boolean)})).catch(()=>undefined));
+  }
+  throw error;
+} finally {
+  for (const ctx of contexts) await ctx.close();
+  browser.disconnect();
+}

@@ -913,8 +913,10 @@ try {
       await encryptedSend(bob,'threshold-reset','permitted again');
       console.log('PASS: encrypted sends respect transactional room power thresholds');
       await request(ignoredPath,{method:'PUT',token:bob,body:{ignored_users:{}}});
-      const trusted = (await create({preset:'trusted_private_chat',is_direct:true,invite:['@bob:localhost'],initial_state:[encryption]})).room_id;
+      const trusted = (await create({preset:'trusted_private_chat',is_direct:true,invite:['@bob:localhost'],initial_state:[encryption,
+        {type:'m.room.guest_access',content:{guest_access:'can_join'}}]})).room_id;
       const trustedPath = `/rooms/${encodeURIComponent(trusted)}`;
+      await request(`/join/${encodeURIComponent(trusted)}`,{method:'POST',token:current,body:{},status:403});
       const trustedPreview = (await request('/sync',{token:bob})).rooms.invite[trusted].invite_state.events;
       assert.equal(trustedPreview.find(e=>e.type==='m.room.power_levels').content.users['@bob:localhost'],100);
       assert.equal(trustedPreview.find(e=>e.type==='m.room.member' && e.state_key==='@bob:localhost').content.is_direct,true);
@@ -1111,6 +1113,7 @@ try {
     await stop();
     encrypted = true;
     table = 'matrix-element-test';
+    disableFixture = experimentalRooms;
     createTable();
     for (const user of ['alice','bob']) seed(user,hashes[user]);
     await start();
