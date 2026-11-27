@@ -532,6 +532,19 @@ try {
       assert.deepEqual((await request(`${path}/messages?dir=f&to=${encodeURIComponent(forward.end)}&limit=50`,{token:bob})).chunk,forward.chunk);
       assert.equal(forwardNext.end,undefined);
       console.log('PASS: forward history pagination agrees with backward history and stops at a signed boundary');
+      const context = (token,id,limit,status=200) => request(`${path}/context/${encodeURIComponent(id)}?limit=${limit}`,{token,status});
+      const original = await context(bob,duplicate[0].event_id,0);
+      assert.equal(original.event.event_id,duplicate[0].event_id);
+      assert.deepEqual(original.events_before,[]);
+      assert.deepEqual(original.events_after,[]);
+      assert.equal(original.state.find(e=>e.type==='m.room.name').content.name,'Family chat');
+      assert.equal(original.state.find(e=>e.type==='m.room.topic'),undefined);
+      const around = await context(bob,newest,4);
+      assert.equal(around.events_before.length+around.events_after.length,4);
+      const following = await request(`${path}/messages?dir=f&from=${encodeURIComponent(original.end)}&limit=50`,{token:bob});
+      assert.equal(following.chunk[0].content.ciphertext,'encrypted-0');
+      assert.ok((await context(bob,nameEvent.event_id,0)).state.some(event=>event.event_id===nameEvent.event_id));
+      console.log('PASS: event context uses historical state, bounded surroundings and room-scoped continuation');
       await stop(); await start();
       assert.deepEqual(await request(`${path}/state/m.room.name`,{token:bob}),{name:'New family chat'});
       assert.deepEqual(await request(`${path}/state/m.room.topic`,{token:bob}),{topic:'Family topic'});
@@ -542,6 +555,7 @@ try {
       const action = (token,verb,user,status=200) => request(`${path}/${verb}`,{method:'POST',token,status,body:user ? {user_id:user,reason:'Test moderation'}:{}});
       await action(bob,'kick','@charlie:localhost',403);
       await action(alice,'kick','@charlie:localhost');
+      await context(current,newest,4,403);
       assert.equal((await request('/sync',{token:current})).rooms.leave[newRoom].timeline.events[0].content.membership,'leave');
       assert.deepEqual((await lookupCharlie()).device_keys,{});
       await encryptedSend(current,'after-kick','not allowed',403);

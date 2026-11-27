@@ -68,6 +68,18 @@ fn reverse_membership(user: &str, room: &RoomId, status: &str, sender: &str) -> 
     row
 }
 
+fn state_history_key(kind: &str,state_key: &str,seq: u64) -> String {
+    format!("state-history#{}#{}#{seq:020}",digest(kind),digest(state_key))
+}
+
+fn index_state(app: &App,pk: &str,seq: u64,event: &Value) -> Result<TransactWriteItem> {
+    let kind = event["type"].as_str().ok_or_else(unavailable)?;
+    let state_key = event["state_key"].as_str().ok_or_else(unavailable)?;
+    let mut row = key(pk,&state_history_key(kind,state_key,seq));
+    row.insert("json".into(),string(event.to_string()));
+    insert(app,row)
+}
+
 async fn append_events(app: &App,room: &RoomId,entries: Vec<Value>,actions: &mut Vec<TransactWriteItem>) -> Result<()> {
     let pk = room_partition(room);
     let old = app.head(&pk).await?;
@@ -82,6 +94,7 @@ async fn append_events(app: &App,room: &RoomId,entries: Vec<Value>,actions: &mut
         let seq = old+index as u64+1;
         let id = event["event_id"].as_str().ok_or_else(unavailable)?;
         actions.push(receipts::index_action(app,&pk,id,seq)?);
+        if event.get("state_key").is_some() { actions.push(index_state(app,&pk,seq,&event)?); }
         let mut row = key(&pk,&event_key(seq));
         row.insert("json".into(),string(event.to_string()));
         actions.push(insert(app,row)?);
@@ -124,7 +137,14 @@ pub(super) async fn create(State(app): State<Arc<App>>, headers: HeaderMap, Json
     let mut count = key(&reverse_partition(&room),"#count");
     count.insert("room_count".into(),number((1+invitees.len()) as u64));
     actions.push(insert(&app,count)?);
-    let mut state = key(&room_partition(&room),"state");
+    let pk = room_partition(&room);
+    let creator = app.user_id(&session.user);
+    for mut event in fixed_state(&creator,body.name.as_deref(),body.topic.as_deref()) {
+        decorate_state(&room,created_at,&mut event);
+        actions.push(index_state(&app,&pk,0,&event)?);
+    }
+    let mut state = key(&pk,"state");
+    state.insert("history_indexed".into(),Av::Bool(true));
     let data = json!({"creator":session.user,"name":body.name,"topic":body.topic,"is_direct":body.is_direct,"created_at":created_at});
     state.insert("json".into(),string(data.to_string()));
     actions.push(insert(&app,state)?);
@@ -449,6 +469,52 @@ pub(super) async fn put_state(State(app): State<Arc<App>>, headers: HeaderMap, P
     Err(unavailable())
 }
 
+fn fixed_state(creator: &str,name: Option<&str>,topic: Option<&str>) -> Vec<Value> {
+    let event = |kind: &str,content: Value| json!({"type":kind,"state_key":"","sender":creator,"content":content});
+    let mut events = vec![
+        event("m.room.create",json!({"creator":creator,"room_version":"6","m.federate":false})),
+        event("m.room.join_rules",json!({"join_rule":"invite"})),
+        event("m.room.power_levels",json!({"users":{(creator):100},"users_default":0,"invite":50,"kick":50,"ban":50})),
+        event("m.room.encryption",json!({"algorithm":"m.megolm.v1.aes-sha2"})),
+    ];
+    if let Some(name) = name { events.push(event("m.room.name",json!({"name":name}))); }
+    if let Some(topic) = topic { events.push(event("m.room.topic",json!({"topic":topic}))); }
+    events
+}
+
+fn decorate_state(room: &RoomId,created_at: u64,event: &mut Value) {
+    let signature = format!("{}:{}:{}",room,event["type"],event["state_key"]);
+    event["event_id"] = json!(format!("${}",digest(&signature)));
+    event["origin_server_ts"] = json!(created_at);
+}
+
+pub(super) async fn state_at(app: &App,room: &RoomId,seq: u64) -> Result<Vec<Value>> {
+    let pk = room_partition(room);
+    let row = app.read(&pk,"state").await?.ok_or_else(not_found)?;
+    if !row.get("history_indexed").and_then(|value|value.as_bool().ok()).copied().unwrap_or(false) {
+        return Err(Error(StatusCode::NOT_IMPLEMENTED,"M_UNRECOGNIZED","Room predates the historical state index"));
+    }
+    let mut state_keys = ["m.room.create","m.room.join_rules","m.room.power_levels","m.room.encryption","m.room.name","m.room.topic"]
+        .into_iter().map(|kind|(kind,String::new())).collect::<Vec<_>>();
+    for row in &membership_rows(app,room).await? {
+        let user = text(row,"sk").ok_or_else(unavailable)?;
+        state_keys.push(("m.room.member",app.user_id(user)));
+    }
+    let mut result = Vec::new();
+    for (kind,state_key) in state_keys {
+        let page = app.db().await.query().table_name(&app.table).consistent_read(true).scan_index_forward(false).limit(1)
+            .key_condition_expression("pk = :pk AND sk BETWEEN :first AND :last")
+            .expression_attribute_values(":pk",string(&pk))
+            .expression_attribute_values(":first",string(state_history_key(kind,&state_key,0)))
+            .expression_attribute_values(":last",string(state_history_key(kind,&state_key,seq)))
+            .send().await.map_err(|_|unavailable())?;
+        if let Some(row) = page.items().first() {
+            result.push(serde_json::from_str(text(row,"json").ok_or_else(unavailable)?).map_err(|_|unavailable())?);
+        }
+    }
+    Ok(result)
+}
+
 pub(super) async fn state(app: &App, session: &Session, room: &str) -> Result<Vec<Value>> {
     authorized_partition(app,session,room).await?;
     let (joined,_,_,_) = sync_snapshot(app,session,&Positions::new(),true,Some(0)).await?;
@@ -498,24 +564,15 @@ pub(super) async fn sync_snapshot(app: &App, session: &Session, prior: &Position
         let creator = app.user_id(&state.creator);
         let mxid = app.user_id(user);
         let event = |kind: &str, state_key: &str, content: Value| json!({"type":kind,"state_key":state_key,"sender":creator,"content":content});
-        let mut events = vec![
-            event("m.room.create","",json!({"creator":creator,"room_version":"6","m.federate":false})),
-            event("m.room.join_rules","",json!({"join_rule":"invite"})),
-            event("m.room.power_levels","",json!({"users":{(creator.clone()):100},"users_default":0,"invite":50,"kick":50,"ban":50})),
-            event("m.room.encryption","",json!({"algorithm":"m.megolm.v1.aes-sha2"})),
-            event("m.room.member",&creator,json!({"membership":"join"})),
-        ];
-        if let Some(name) = state.name { events.push(event("m.room.name","",json!({"name":name}))); }
-        if let Some(topic) = state.topic { events.push(event("m.room.topic","",json!({"topic":topic}))); }
+        let mut events = fixed_state(&creator,state.name.as_deref(),state.topic.as_deref());
+        events.push(event("m.room.member",&creator,json!({"membership":"join"})));
         if status == "invite" {
             events.push(event("m.room.member",&mxid,json!({"membership":"invite","is_direct":state.is_direct})));
             invited.insert(room.to_string(),json!({"invite_state":{"events":events}}));
         } else if let Some((partition,head,since,after)) = cursor {
             events.retain(|event| event["type"] != "m.room.member");
             for item in &mut events {
-                let signature = format!("{}:{}:{}",room,item["type"],item["state_key"]);
-                item["event_id"] = json!(format!("${}",digest(&signature)));
-                item["origin_server_ts"] = json!(state.created_at);
+                decorate_state(&room,state.created_at,item);
             }
             events.retain(|event| !event["type"].as_str().is_some_and(|kind|state.metadata_events.contains_key(kind)));
             events.extend(state.metadata_events.into_values());

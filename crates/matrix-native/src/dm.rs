@@ -447,19 +447,64 @@ async fn messages(State(app): State<Arc<App>>, headers: HeaderMap, Path(room): P
     Ok(Json(response))
 }
 
+async fn indexed_event(app: &App,session: &Session,partition: &str,id: &str) -> Result<(u64,Value)> {
+    ruma_common::EventId::parse(id).map_err(|_|invalid())?;
+    let row = app.read(partition,&format!("id#{id}")).await?.ok_or(Error(StatusCode::NOT_FOUND,"M_NOT_FOUND","Room event not found"))?;
+    let seq = integer(&row,"seq").filter(|seq|*seq>0).ok_or_else(unavailable)?;
+    let row = app.read(partition,&event_key(seq)).await?.ok_or_else(unavailable)?;
+    let value = event_response(&row,session)?;
+    if value["event_id"] != id { return Err(unavailable()); }
+    Ok((seq,value))
+}
+
 async fn event(State(app): State<Arc<App>>,headers: HeaderMap,Path((room,event)): Path<(String,String)>) -> Result<Json<Value>> {
     let session = app.auth(&headers).await?;
-    ruma_common::EventId::parse(event.as_str()).map_err(|_|invalid())?;
     let (partition,experimental) = rooms::authorized_partition(&app,&session,&room).await?;
-    let row = app.read(&partition,&format!("id#{event}")).await?.ok_or(Error(StatusCode::NOT_FOUND,"M_NOT_FOUND","Room event not found"))?;
-    let seq = integer(&row,"seq").ok_or_else(unavailable)?;
-    let row = app.read(&partition,&event_key(seq)).await?.ok_or_else(unavailable)?;
-    let mut value = event_response(&row,&session)?;
-    if value["event_id"] != event { return Err(unavailable()); }
+    let (_,mut value) = indexed_event(&app,&session,&partition,&event).await?;
     app.auth(&headers).await?;
     if experimental { rooms::authorized_partition(&app,&session,&room).await?; }
     value["room_id"] = json!(room);
     Ok(Json(value))
+}
+
+#[derive(Deserialize)]
+struct ContextQuery { limit: Option<u64>, filter: Option<String> }
+#[derive(Default,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ContextFilter { #[serde(default)] lazy_load_members: bool }
+
+async fn context(State(app): State<Arc<App>>,headers: HeaderMap,Path((room,id)): Path<(String,String)>,Query(query): Query<ContextQuery>) -> Result<Json<Value>> {
+    let session = app.auth(&headers).await?;
+    let (partition,experimental) = rooms::authorized_partition(&app,&session,&room).await?;
+    let filter: ContextFilter = query.filter.as_deref().map(serde_json::from_str).transpose().map_err(|_|invalid())?.unwrap_or_default();
+    let (seq,mut target) = indexed_event(&app,&session,&partition,&id).await?;
+    let head = app.head(&partition).await?;
+    if seq>head { return Err(unavailable()); }
+    let limit = query.limit.unwrap_or(10).min(50);
+    let mut after_count = (head-seq).min(limit.div_ceil(2));
+    let before_count = (seq-1).min(limit-after_count);
+    after_count = (head-seq).min(limit-before_count);
+    let from = seq-1-before_count;
+    let to = seq+after_count;
+    let (mut before,mut after) = tokio::try_join!(app.events(&partition,from,seq-1,&session),app.events(&partition,seq,to,&session))?;
+    let mut state = if experimental {
+        let id = ruma_common::RoomId::parse(room.as_str()).map_err(|_|invalid())?;
+        rooms::state_at(&app,&id,to).await?
+    } else {room_state(&app)};
+    if filter.lazy_load_members {
+        let mut senders = std::collections::HashSet::from([app.user_id(&session.user)]);
+        for event in before.iter().chain(std::iter::once(&target)).chain(after.iter()) {
+            if let Some(sender) = event["sender"].as_str() { senders.insert(sender.into()); }
+        }
+        state.retain(|event|event["type"]!="m.room.member" || event["state_key"].as_str().is_some_and(|id|senders.contains(id)));
+    }
+    before.reverse();
+    for event in before.iter_mut().chain(std::iter::once(&mut target)).chain(after.iter_mut()).chain(state.iter_mut()) { event["room_id"] = json!(&room); }
+    app.auth(&headers).await?;
+    if experimental { rooms::authorized_partition(&app,&session,&room).await?; }
+    let backward_scope = if experimental {format!("back:{room}")} else {"back".into()};
+    Ok(Json(json!({"event":target,"events_before":before,"events_after":after,"state":state,
+        "start":session.cursor(&backward_scope,from),"end":session.cursor(&format!("forward:{room}"),to)})))
 }
 
 pub(crate) fn router(table: String, server: String) -> Router {
@@ -491,6 +536,7 @@ pub(crate) fn router(table: String, server: String) -> Router {
         .route("/rooms/{room}/send/{kind}/{txn}", put(send))
         .route("/rooms/{room}/messages", get(messages))
         .route("/rooms/{room}/event/{event}",get(event))
+        .route("/rooms/{room}/context/{event}",get(context))
         .route("/rooms/{room}/typing/{user}",put(typing::set))
         .route("/rooms/{room}/receipt/{kind}/{event}",axum::routing::post(receipts::set))
         .route("/rooms/{room}/read_markers",axum::routing::post(receipts::set_markers))
