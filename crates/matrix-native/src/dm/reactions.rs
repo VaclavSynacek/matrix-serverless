@@ -114,7 +114,7 @@ async fn related(app: &App,headers: &HeaderMap,room: &str,target: &str,relation:
     Ok(Json(response))
 }
 
-pub(super) async fn authorize(app: &App,session: &Session,partition: &str,content: &Value) -> Result<TransactWriteItem> {
+pub(super) async fn authorize(app: &App,session: &Session,partition: &str,content: &Value) -> Result<(TransactWriteItem,Option<String>)> {
     if content.as_object().is_none_or(|fields|fields.len()!=1) { return Err(invalid()); }
     let relation = content["m.relates_to"].as_object().filter(|fields|fields.len()==3).ok_or_else(invalid)?;
     if relation.get("rel_type").and_then(Value::as_str)!=Some("m.annotation") { return Err(invalid()); }
@@ -124,7 +124,7 @@ pub(super) async fn authorize(app: &App,session: &Session,partition: &str,conten
     target_check(app,session,partition,id,"m.annotation").await
 }
 
-pub(super) async fn authorize_edit(app: &App,session: &Session,partition: &str,content: &Value) -> Result<TransactWriteItem> {
+pub(super) async fn authorize_edit(app: &App,session: &Session,partition: &str,content: &Value) -> Result<(TransactWriteItem,Option<String>)> {
     let relation = content["m.relates_to"].as_object().filter(|relation|relation.len()==2).ok_or_else(invalid)?;
     let id = relation.get("event_id").and_then(Value::as_str).ok_or_else(invalid)?;
     target_check(app,session,partition,id,"m.replace").await
@@ -152,7 +152,7 @@ pub(super) async fn authorize_thread(app: &App,session: &Session,partition: &str
             } else if !(meta["rel_type"]=="m.thread" && meta["event_id"]==root) { return Err(invalid()); }
         }
     }
-    let target = target_check(app,session,partition,root,"m.thread").await?;
+    let (target,_) = target_check(app,session,partition,root,"m.thread").await?;
     // Record that this is an established thread in the same transaction as
     // the reply, so deleting the root cannot accidentally open a new thread.
     let root_marker = Update::builder().table_name(&app.table).set_key(Some(key(partition,&format!("id#{root}"))))
@@ -161,7 +161,7 @@ pub(super) async fn authorize_thread(app: &App,session: &Session,partition: &str
     Ok([target,TransactWriteItem::builder().update(root_marker).build()])
 }
 
-async fn target_check(app: &App,session: &Session,partition: &str,id: &str,relation: &str) -> Result<TransactWriteItem> {
+async fn target_check(app: &App,session: &Session,partition: &str,id: &str,relation: &str) -> Result<(TransactWriteItem,Option<String>)> {
     let (seq,event) = indexed_event(app,session,partition,id).await?;
     if event["type"]!="m.room.encrypted" { return Err(invalid()); }
     let redacted = event["unsigned"].get("redacted_because").is_some();
@@ -183,5 +183,11 @@ async fn target_check(app: &App,session: &Session,partition: &str,id: &str,relat
     let check = ConditionCheck::builder().table_name(&app.table).set_key(Some(key(partition,&sk)))
         .condition_expression("#json = :current").expression_attribute_names("#json","json")
         .expression_attribute_values(":current",string(raw)).build().map_err(|_|unavailable())?;
-    Ok(TransactWriteItem::builder().condition_check(check).build())
+    let meta = &target["content"]["m.relates_to"];
+    let thread = if meta["rel_type"]=="m.thread" { meta["event_id"].as_str().map(str::to_owned) }
+        else if meta["rel_type"]=="m.replace" && relation=="m.annotation" {
+            // An annotation of a replacement inherits the edited event's thread.
+            app.read(partition,&format!("id#{id}")).await?.as_ref().and_then(|index|text(index,"thread_root")).map(str::to_owned)
+        } else { None };
+    Ok((TransactWriteItem::builder().condition_check(check).build(),thread))
 }

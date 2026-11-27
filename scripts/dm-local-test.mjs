@@ -1160,6 +1160,16 @@ try {
       await replyInThread(alice,target.event_id,target.event_id,'start-thread-on-redacted-message',400);
       await replyInThread(alice,threadFirst.event_id,threadFirst.event_id,'start-thread-on-redacted-reply',400);
       console.log('PASS: a redacted root permits replies only if the thread already existed');
+      const threadEdit = await edit(alice,afterThreadRedaction.event_id,'edit-thread-reply');
+      const reactionToEdit = await react(bob,threadEdit.event_id,'reaction-in-thread');
+      for (const id of [threadEdit.event_id,reactionToEdit.event_id]) {
+        await threadedRead(bob,'m.read',id,'main',400);
+        await threadedRead(bob,'m.read',id,threadRoot.event_id);
+      }
+      await redact(bob,reactionToEdit.event_id,'remove-thread-reaction');
+      const inheritedReceipt = (await threadReceipts(alice))[reactionToEdit.event_id]['m.read']['@bob:localhost'];
+      assert.equal(inheritedReceipt.thread_id,threadRoot.event_id);
+      console.log('PASS: edits and reactions to threaded messages inherit the thread receipt scope');
       console.log('PASS: authorized message redaction is transactional, idempotent and visible in sync and history');
       await stop(); disableFixture = true; await start();
       assert.ok(!(await request('/joined_rooms',{token:bob})).joined_rooms.includes(room));

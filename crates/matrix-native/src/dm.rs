@@ -259,17 +259,18 @@ async fn send(State(app): State<Arc<App>>, headers: HeaderMap, Path((room, kind,
         let mut request = app.db().await.transact_write_items()
             .transact_items(TransactWriteItem::builder().update(update.build().map_err(|_| unavailable())?).build())
             .transact_items(TransactWriteItem::builder().put(put(event)?).build())
-            .transact_items(TransactWriteItem::builder().put(put(txn_row)?).build())
-            .transact_items(receipts::index_action_with_thread(&app,&partition,&event_id,seq,
-                (encrypted_relation==Some("m.thread")).then(||content["m.relates_to"]["event_id"].as_str()).flatten())?);
+            .transact_items(TransactWriteItem::builder().put(put(txn_row)?).build());
+        let mut thread_root = None;
         if experimental {
             let id = ruma_common::RoomId::parse(room.as_str()).map_err(|_|invalid())?;
             match encrypted_relation {
                 Some("m.replace") => {
-                    request = request.transact_items(reactions::authorize_edit(&app,&session,&partition,&content).await?)
-                        .transact_items(reactions::index(&app,&partition,&content,seq)?);
+                    let (check,inherited) = reactions::authorize_edit(&app,&session,&partition,&content).await?;
+                    thread_root = inherited;
+                    request = request.transact_items(check).transact_items(reactions::index(&app,&partition,&content,seq)?);
                 },
                 Some("m.thread") => {
+                    thread_root = content["m.relates_to"]["event_id"].as_str().map(str::to_owned);
                     for action in reactions::authorize_thread(&app,&session,&partition,&content).await? {
                         request = request.transact_items(action);
                     }
@@ -278,7 +279,8 @@ async fn send(State(app): State<Arc<App>>, headers: HeaderMap, Path((room, kind,
                 _ => {},
             }
             if reaction {
-                let target = reactions::authorize(&app,&session,&partition,&content).await?;
+                let (target,inherited) = reactions::authorize(&app,&session,&partition,&content).await?;
+                thread_root = inherited;
                 let slot = match reactions::reserve(&app,&partition,&payload).await {
                     Ok(slot) => slot,
                     Err(error @ Error(_,"M_DUPLICATE_ANNOTATION",_)) => {
@@ -301,7 +303,7 @@ async fn send(State(app): State<Arc<App>>, headers: HeaderMap, Path((room, kind,
                 .transact_items(rooms::can_send(&app,&partition,&session.user).await?)
                 .transact_items(timestamp::index(&app,&partition,seq,&payload)?);
         }
-        let result = request.send().await;
+        let result = request.transact_items(receipts::index_action_with_thread(&app,&partition,&event_id,seq,thread_root.as_deref())?).send().await;
         if experimental && result.is_err() { rooms::authorized_partition(&app,&session,&room).await?; }
         if result.is_ok() { return Ok(Json(json!({"event_id":event_id}))); }
         tokio::time::sleep(Duration::from_millis(20 * (attempt + 1))).await;
