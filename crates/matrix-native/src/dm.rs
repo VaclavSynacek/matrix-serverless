@@ -11,6 +11,7 @@ mod media;
 mod typing;
 mod receipts;
 mod timestamp;
+mod sliding;
 
 use argon2::{Argon2, PasswordHash, PasswordVerifier};
 use aws_sdk_dynamodb::{Client, types::{AttributeValue as Av, Put, TransactWriteItem, Update}};
@@ -643,6 +644,7 @@ pub(crate) fn router(table: String, server: String) -> Router {
         .route("/.well-known/matrix/client",get(accounts::discovery))
         .route("/_matrix/client/versions", get(|| async { Json(json!({"versions":["v1.1"]})) }))
         .route("/_matrix/client/v1/rooms/{room}/timestamp_to_event",get(timestamp::lookup))
+        .route("/_matrix/client/unstable/org.matrix.simplified_msc3575/sync",axum::routing::post(sliding::sync))
         .nest("/_matrix/client/v3", api.clone()).nest("/_matrix/client/r0", api)
         .fallback(|| async { Error(StatusCode::NOT_FOUND,"M_UNRECOGNIZED","Not implemented by the DM fixture") })
         .layer(axum::extract::DefaultBodyLimit::max(16*1024))
