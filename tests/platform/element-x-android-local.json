@@ -1,0 +1,14 @@
+{
+  "scope": "Local Android emulator compatibility, not an end-to-end push test",
+  "client": "Official Element X Android 26.11.1 release APK",
+  "emulator": "Android 14 x86_64 Google Play image in Docker with KVM",
+  "verified": [
+    "Password login to the local managed account, then successful native Sliding Sync with the debug discovery flag.",
+    "An optional extension unknown to the server did not block native sync or require changing Element X.",
+    "The app accepted a private encrypted room invite, sent an m.room.encrypted event, and displayed a decrypted reply sent by unmodified matrix-commander-rs.",
+    "After notification permission was granted, Element X registered an HTTP pusher using app_id im.vector.app.android, format event_id_only, and https://matrix.org/_matrix/push/v1/notify. The private push token was not included in the test evidence."
+  ],
+  "not_verified": [
+    "DynamoDB Streams and queue wiring, recipient selection and push rules, delivery to the real gateway, and a notification on a locked emulator."
+  ]
+}
