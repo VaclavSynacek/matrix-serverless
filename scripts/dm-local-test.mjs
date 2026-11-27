@@ -110,7 +110,15 @@ try {
   console.log('PASS: signed one-time key claimed exactly once under concurrency');
   const readKeys = () => request('/keys/query', {method:'POST', body:{device_keys:{'@alice:localhost':[]}}, token:bob});
   assert.deepEqual((await readKeys()).device_keys['@alice:localhost'][aliceDevice], signed);
-  await upload(publicKeys('@bob:localhost',bobDevice).deviceKeys,200,bob);
+  const bobKeys = publicKeys('@bob:localhost',bobDevice);
+  await upload(bobKeys.deviceKeys,200,bob);
+  const bobFallback = bobKeys.fallbackKey();
+  const countWithFallback = await request('/keys/upload',{method:'POST',token:bob,body:{one_time_keys:bobKeys.oneTimeKeys,fallback_keys:{'signed_curve25519:test':bobFallback}}});
+  assert.equal(countWithFallback.one_time_key_counts.signed_curve25519,1);
+  const claimBob = () => request('/keys/claim',{method:'POST',token:alice,body:{one_time_keys:{'@bob:localhost':{[bobDevice]:'signed_curve25519'}}}});
+  assert.deepEqual((await claimBob()).one_time_keys['@bob:localhost'][bobDevice],bobKeys.oneTimeKeys);
+  assert.deepEqual((await request('/sync',{token:bob})).device_unused_fallback_key_types,['signed_curve25519']);
+  assert.deepEqual((await claimBob()).one_time_keys['@bob:localhost'][bobDevice],{'signed_curve25519:test':bobFallback});
   const room = '!dm-fixture:localhost';
   const roomPath = `/rooms/${encodeURIComponent(room)}`;
   const noEncryption = await request(`${roomPath}/state/m.room.encryption/`, { token: bob, status: 404 });
@@ -141,15 +149,16 @@ try {
   const fallbackA = fallbackKey();
   const fallbackB = fallbackKey();
   const uploadFallback = (id,key) => request('/keys/upload',{method:'POST',token:alice,body:{fallback_keys:{[id]:key}}});
-  await uploadFallback('signed_curve25519:fallback-a',fallbackA);
+  // A real client can reuse an identifier across the OTK and fallback maps.
+  await uploadFallback('signed_curve25519:test',fallbackA);
   assert.deepEqual((await request('/sync',{token:alice})).device_unused_fallback_key_types,['signed_curve25519']);
   for (const result of await Promise.all([claim(),claim()])) {
-    assert.deepEqual(result.one_time_keys['@alice:localhost'][aliceDevice],{'signed_curve25519:fallback-a':fallbackA});
+    assert.deepEqual(result.one_time_keys['@alice:localhost'][aliceDevice],{'signed_curve25519:test':fallbackA});
   }
-  await uploadFallback('signed_curve25519:fallback-a',fallbackA);
+  await uploadFallback('signed_curve25519:test',fallbackA);
   assert.deepEqual((await request('/sync',{token:alice})).device_unused_fallback_key_types,[]);
   await uploadFallback('signed_curve25519:fallback-b',fallbackB);
-  await uploadFallback('signed_curve25519:fallback-a',fallbackA);
+  await uploadFallback('signed_curve25519:test',fallbackA);
   assert.deepEqual((await request('/sync',{token:alice})).device_unused_fallback_key_types,['signed_curve25519']);
   assert.deepEqual((await claim()).one_time_keys['@alice:localhost'][aliceDevice],{'signed_curve25519:fallback-b':fallbackB});
   console.log('PASS: reusable fallback key, used/unused sync state and safe replacement on retries');
@@ -365,6 +374,7 @@ try {
       run(user, '--login', 'password', '--homeserver', base, '--user-login', `@${user}:${serverName}`,
         `--password=${passwords[user]}`, '--room-default', targetRoom);
     }
+    if (encryptedCommander) console.log('BEGIN upstream encrypted client exchange');
     if (encryptedCommander) run(clients[1], '--listen', 'once'); // Drive key replenishment before Alice claims a key.
     for (const [sender, receiver] of encryptedCommander ? [clients,[...clients].reverse()] : [clients]) {
       const plaintext = `hello from matrix-commander-rs ${sender}`;

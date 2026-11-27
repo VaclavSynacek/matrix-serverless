@@ -84,7 +84,6 @@ pub(super) async fn upload(app: &App, session: &Session, mut keys: Map<String,Va
         let (rev,mut pool,mut fallback) = load(app,&pk,&session.device).await?;
         let mut changed = false;
         for (id,value) in &keys {
-            if fallback_keys.contains_key(id) || fallback.retired.contains(id) || fallback.active.as_ref().is_some_and(|key|key.id==*id) { return Err(invalid()); }
             use std::collections::btree_map::Entry;
             match pool.entry(id.clone()) {
                 Entry::Vacant(entry) => { entry.insert(Some(value.clone())); changed = true; },
@@ -94,7 +93,8 @@ pub(super) async fn upload(app: &App, session: &Session, mut keys: Map<String,Va
             }
         }
         for (id,value) in &fallback_keys {
-            if pool.contains_key(id) { return Err(invalid()); }
+            // Upload separates the two key maps. Clients can reuse a label
+            // across maps; a claim still selects an available one-time key first.
             if let Some(current) = fallback.active.as_ref().filter(|key|key.id==*id) {
                 if current.key!=*value { return Err(invalid()); }
             } else if !fallback.retired.contains(id) {
