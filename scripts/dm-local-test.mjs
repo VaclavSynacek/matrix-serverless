@@ -898,6 +898,27 @@ try {
       assert.ok(noFixture.rooms.join[newRoom]);
       await request(`${roomPath}/messages?dir=b`,{token:bob,status:403});
       console.log('PASS: managed homeservers can disable the built-in test room without disabling private rooms');
+      const probeDir = mkdtempSync(resolve('artifacts/restore-check-'));
+      try {
+        const copy = `${table}-restore-check`;
+        aws('create-table','--table-name',copy,'--attribute-definitions','AttributeName=pk,AttributeType=S','AttributeName=sk,AttributeType=S',
+          '--key-schema','AttributeName=pk,KeyType=HASH','AttributeName=sk,KeyType=RANGE','--billing-mode','PAY_PER_REQUEST');
+        const keys = [{pk:'roster',sk:'bob'},{pk:`private#${newRoom}`,sk:'head'},{pk:`private#${newRoom}`,sk:`id#${newest}`}];
+        const manifest = `${probeDir}/manifest.json`;
+        const probes = `${probeDir}/keys.json`;
+        writeFileSync(probes,JSON.stringify(keys));
+        const check = (...args) => execFileSync(process.execPath,['scripts/check-matrix-restore.mjs',...args],{env:localAws,encoding:'utf8',timeout:30000});
+        check('capture',table,manifest,probes);
+        for (const {pk,sk} of keys) {
+          const {Item} = JSON.parse(aws('get-item','--table-name',table,'--consistent-read','--key',JSON.stringify({pk:{S:pk},sk:{S:sk}})));
+          aws('put-item','--table-name',copy,'--item',JSON.stringify(Item));
+        }
+        assert.match(check('verify',copy,manifest),/PASS: 3 restored DynamoDB probes/);
+        const key = Object.fromEntries(Object.entries(keys.at(-1)).map(([field,value])=>[field,{S:value}]));
+        aws('delete-item','--table-name',copy,'--key',JSON.stringify(key));
+        assert.throws(()=>check('verify',copy,manifest),error=>error.stderr.includes('Missing probe 3'));
+        console.log('PASS: restore checker verifies copied room and roster probes and rejects missing data');
+      } finally { rmSync(probeDir,{recursive:true,force:true}); }
       await stop(); disableFixture = false; await start();
     }
     const other = (await login('charlie',reset)).access_token;
