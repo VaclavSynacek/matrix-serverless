@@ -374,7 +374,7 @@ async fn membership_rows(app: &App, room: &RoomId) -> Result<Vec<Item>> {
     Ok(page.items.unwrap_or_default().into_iter().filter(|row|text(row,"membership").is_some()).collect())
 }
 
-async fn joined_users(app: &App, room: &RoomId) -> Result<Vec<String>> {
+pub(super) async fn joined_users(app: &App, room: &RoomId) -> Result<Vec<String>> {
     membership_rows(app,room).await?.iter().filter(|row|text(row,"membership")==Some("join"))
         .map(|row|text(row,"sk").map(str::to_owned).ok_or_else(unavailable)).collect()
 }

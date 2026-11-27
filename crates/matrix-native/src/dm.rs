@@ -8,6 +8,7 @@ mod rooms;
 mod backup;
 mod filters;
 mod media;
+mod typing;
 
 use argon2::{Argon2, PasswordHash, PasswordVerifier};
 use aws_sdk_dynamodb::{Client, types::{AttributeValue as Av, Put, TransactWriteItem, Update}};
@@ -346,12 +347,12 @@ async fn sync(State(app): State<Arc<App>>, headers: HeaderMap, Query(query): Que
     let initial = query.since.is_none();
     let full = initial || query.full_state.unwrap_or(false);
     let cursor_kind = if !fixture_member { "unjoined" } else if app.encrypted { "sync-encrypted" } else { "sync" };
-    let (since, inbox_since, directory_since, prior, data_since) = match query.since.as_deref() {
-        None => (0,0,0,rooms::Positions::new(),0),
+    let (since, inbox_since, directory_since, prior, data_since, typing_prior) = match query.since.as_deref() {
+        None => (0,0,0,rooms::Positions::new(),0,typing::Snapshot::new()),
         Some(token) if !fixture_member && token.split('~').count() <= 2 => {
             let (base,extension) = token.split_once('~').map_or((token,None),|(a,b)|(a,Some(b)));
             session.parse(cursor_kind,base)?;
-            (0,0,0,rooms::decode(&session,extension)?,0)
+            (0,0,0,rooms::decode(&session,extension)?,0,typing::Snapshot::new())
         },
         Some(token) => {
             let mut parts = token.split('~');
@@ -360,8 +361,9 @@ async fn sync(State(app): State<Arc<App>>, headers: HeaderMap, Query(query): Que
             let devices = parts.next().map(|part| session.parse("directory",part)).transpose()?.unwrap_or(0);
             let prior = rooms::decode(&session,parts.next())?;
             let data_since = parts.next().map(|s|session.parse("account-data",s)).transpose()?.unwrap_or(0);
+            let typing_prior = typing::decode(&session,parts.next())?;
             if parts.next().is_some() { return Err(invalid()); }
-            (room,inbox,devices,prior,data_since)
+            (room,inbox,devices,prior,data_since,typing_prior)
         },
     };
     let fixture_head = || async { if fixture_member { app.head(app.room_partition()).await } else { Ok(0) } };
@@ -384,10 +386,11 @@ async fn sync(State(app): State<Arc<App>>, headers: HeaderMap, Query(query): Que
     let (mut joined,invited,left,positions) = rooms::sync_snapshot(&app,&session,&prior,full || directory_head > directory_since,timeline_limit).await?;
     joined.extend(fixture.as_object().ok_or_else(unavailable)?.clone());
     options.filter_members(&mut joined,&app.user_id(&session.user));
+    let typing_next = typing::sync(&app,&typing_prior,&positions,fixture_member,&mut joined).await?;
     app.auth(&headers).await?;
     // Store all inbox entries in the disposable fixture. Only a client that
     // received the response can advance its signed position. No TTL or garbage collection.
-    let cursor = format!("{}~{}~{}~{}~{}",session.cursor(cursor_kind,head),session.cursor("inbox",inbox_end),session.cursor("directory",directory_head),rooms::encode(&session,&positions)?,session.cursor("account-data",data.seq));
+    let cursor = format!("{}~{}~{}~{}~{}~{}",session.cursor(cursor_kind,head),session.cursor("inbox",inbox_end),session.cursor("directory",directory_head),rooms::encode(&session,&positions)?,session.cursor("account-data",data.seq),typing::encode(&session,&typing_next)?);
     let mut account_data = data.add_to_sync(data_since,&mut joined,|room|positions.contains_key(room) || (fixture_member && room==app.room_id()));
     if initial { add_default_push_rules(&app,&session,&mut account_data)?; }
     // For two users a single directory generation suffices: invalidate both
@@ -454,6 +457,7 @@ pub(crate) fn router(table: String, server: String) -> Router {
         .route("/sendToDevice/{kind}/{txn}", put(to_device::send))
         .route("/rooms/{room}/send/{kind}/{txn}", put(send))
         .route("/rooms/{room}/messages", get(messages))
+        .route("/rooms/{room}/typing/{user}",put(typing::set))
         .route("/rooms/{room}/members", get(members))
         .route("/rooms/{room}/state", get(state_all))
         .route("/rooms/{room}/state/{kind}", state_route.clone())
