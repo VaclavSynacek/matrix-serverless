@@ -105,6 +105,36 @@ try {
   await displays(bob,afterRestart);
   await displays(bob,marker);
   console.log('PASS: open Element sessions resumed encrypted chat after the homeserver process restarted');
+  await alice.bringToFront();
+  const typingRequest = alice.waitForResponse(response=>response.request().method()==='PUT'
+    && new URL(response.url()).pathname.includes('/typing/') && JSON.parse(response.request().postData()??'{}').typing===true,{timeout});
+  typingRequest.catch(()=>{});
+  const finalBox = await alice.waitForSelector(composerSelector,{timeout});
+  const finalMarker = `Element typing and receipts ${randomUUID()}`;
+  await finalBox.type(finalMarker);
+  assert.equal((await typingRequest).status(),200);
+  await bob.waitForSelector('.mx_WhoIsTypingTile_label',{timeout,visible:true});
+  const reads = [];
+  const onResponse = response=>{
+    const path = new URL(response.url()).pathname;
+    if (path.includes('/receipt/') || path.endsWith('/read_markers')) reads.push(response);
+  };
+  bob.on('response',onResponse);
+  try {
+    const [wire] = await Promise.all([encryptedSend(alice),finalBox.press('Enter')]);
+    assert.equal(wire.status(),200);
+    const {event_id:eventId} = await wire.json();
+    await bob.bringToFront();
+    await displays(bob,finalMarker);
+    const deadline = Date.now()+timeout;
+    const acknowledged = () => reads.some(response=>response.ok() && (
+      ['m.read','m.read.private'].some(kind=>decodeURIComponent(new URL(response.url()).pathname).endsWith(`/${kind}/${eventId}`))
+      || Object.values(JSON.parse(response.request().postData()??'{}')).includes(eventId)));
+    while (!acknowledged() && Date.now()<deadline) await sleep(100);
+    assert.ok(acknowledged(),'Element did not acknowledge the new event with a read receipt');
+    await bob.waitForSelector('.mx_WhoIsTypingTile_label',{timeout,hidden:true});
+  } finally { bob.off('response',onResponse); }
+  console.log('PASS: stock Element displays and clears typing and submits a read receipt for the new message');
 } catch (error) {
   for (const ctx of contexts) for (const page of await ctx.pages()) {
     console.error(await page.evaluate(()=>({body:document.body.innerText.slice(-1200),controls:[...document.querySelectorAll('button,[role="button"],input')].slice(-45).map(e=>e.getAttribute('aria-label')||e.getAttribute('placeholder')||e.textContent.trim()).filter(Boolean)})).catch(()=>undefined));
