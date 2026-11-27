@@ -124,21 +124,21 @@ pub(super) async fn fully_read(app: &App,session: &Session,room: &str) -> Result
 }
 
 pub(super) async fn sync(app: &App,session: &Session,room: &str,prior: &typing::Snapshot,next: &mut typing::Snapshot,joined: &mut serde_json::Map<String,Value>) -> Result<()> {
-    let (receipt,marker) = room_events(app,session,room,prior,next,true,true).await?;
+    let (receipts,marker) = room_events(app,session,room,prior,next,true,true,true).await?;
     if let Some(marker) = marker {
         let entry = joined.entry(room.to_owned()).or_insert_with(||json!({}));
         entry["account_data"] = json!({"events":[marker]});
     }
-    if let Some(receipt) = receipt {
+    if !receipts.is_empty() {
         let entry = joined.entry(room.to_owned()).or_insert_with(||json!({}));
         let events = &mut entry["ephemeral"]["events"];
         if events.is_null() { *events = json!([]); }
-        events.as_array_mut().ok_or_else(unavailable)?.push(receipt);
+        events.as_array_mut().ok_or_else(unavailable)?.extend(receipts);
     }
     Ok(())
 }
 
-pub(super) async fn room_events(app: &App,session: &Session,room: &str,prior: &typing::Snapshot,next: &mut typing::Snapshot,include_receipts: bool,include_marker: bool) -> Result<(Option<Value>,Option<Value>)> {
+pub(super) async fn room_events(app: &App,session: &Session,room: &str,prior: &typing::Snapshot,next: &mut typing::Snapshot,include_receipts: bool,include_marker: bool,split_collisions: bool) -> Result<(Vec<Value>,Option<Value>)> {
     let (_,receipts) = read(app,room).await?;
     let mut fully_read = None;
     if let Some(content) = marker(&receipts,&session.user).filter(|_|include_marker) {
@@ -149,22 +149,30 @@ pub(super) async fn room_events(app: &App,session: &Session,room: &str,prior: &t
             fully_read = Some(json!({"type":"m.fully_read","content":content}));
         }
     }
-    if !include_receipts { return Ok((None,fully_read)); }
+    if !include_receipts { return Ok((vec![],fully_read)); }
     let mut visible = json!({});
+    let mut overflow = Vec::new();
     for (user,kinds) in receipts {
         let mxid = app.user_id(&user);
         for (slot,receipt) in kinds {
             let kind = slot.split_once('#').map_or(slot.as_str(),|(kind,_)|kind);
             if kind=="m.fully_read" || (kind=="m.read.private" && user!=session.user) { continue; }
             let cell = &mut visible[&receipt.event_id][kind][&mxid];
-            if cell["ts"].as_u64().is_some_and(|ts|ts>receipt.ts) { continue; }
-            *cell = json!({"ts":receipt.ts});
-            if let Some(thread) = receipt.thread_id { cell["thread_id"] = json!(thread); }
+            let mut value = json!({"ts":receipt.ts});
+            if let Some(thread) = receipt.thread_id { value["thread_id"] = json!(thread); }
+            if !cell.is_null() && split_collisions {
+                // The Matrix map has only one cell for this event, kind and
+                // user. Classic sync can send additional receipt events.
+                overflow.push(json!({"type":"m.receipt","content":{(receipt.event_id):{(kind):{(mxid.clone()):value}}}}));
+            } else if !cell["ts"].as_u64().is_some_and(|ts|ts>receipt.ts) { *cell = value; }
         }
     }
-    if visible.as_object().is_none_or(|value|value.is_empty()) { return Ok((None,fully_read)); }
+    if visible.as_object().is_none_or(|value|value.is_empty()) { return Ok((vec![],fully_read)); }
+    let mut events = vec![json!({"type":"m.receipt","content":visible})];
+    events.extend(overflow);
     let id = typing::marker(&format!("receipts:{room}"));
-    let state = typing::marker(&visible.to_string());
+    let state = typing::marker(&serde_json::to_string(&events).map_err(|_|unavailable())?);
     next.insert(id.clone(),state.clone());
-    Ok(((prior.get(&id)!=Some(&state)).then(||json!({"type":"m.receipt","content":visible})),fully_read))
+    if prior.get(&id)==Some(&state) { events.clear(); }
+    Ok((events,fully_read))
 }

@@ -462,8 +462,9 @@ pub(super) async fn sync(State(app): State<Arc<App>>,headers: HeaderMap,query: s
             let deliver_receipt = receipt_ext.is_some_and(included);
             let deliver_marker = account_ext.is_some_and(included);
             if !deliver_receipt && !deliver_marker { continue; }
-            let (receipt,marker) = receipts::room_events(&app,&session,room,&prior.receipts,&mut next.receipts,deliver_receipt,deliver_marker).await?;
-            if let Some(event) = receipt { room_receipts.insert(room.clone(),event); }
+            // The Sliding Sync extension has one receipt event per room.
+            let (receipts,marker) = receipts::room_events(&app,&session,room,&prior.receipts,&mut next.receipts,deliver_receipt,deliver_marker,false).await?;
+            if let Some(event) = receipts.into_iter().next() { room_receipts.insert(room.clone(),event); }
             if let Some(event) = marker {
                 let events = &mut extensions.get_mut("account_data").ok_or_else(unavailable)?["rooms"][room];
                 if events.is_null() { *events = json!([]); }

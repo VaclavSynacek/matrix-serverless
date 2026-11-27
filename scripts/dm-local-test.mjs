@@ -1119,6 +1119,16 @@ try {
       await threadedRead(bob,'m.fully_read',threadSecond.event_id,threadRoot.event_id,400);
       await threadedRead(bob,'m.fully_read',threadSecond.event_id,undefined);
       console.log('PASS: main timeline and thread receipts advance independently and private thread receipts stay private');
+      await threadedRead(alice,'m.read',threadRoot.event_id,undefined);
+      await threadedRead(alice,'m.read',threadRoot.event_id,'main');
+      await threadedRead(alice,'m.read',threadRoot.event_id,threadRoot.event_id);
+      const collided = await request('/sync',{token:bob});
+      const scopes = collided.rooms.join[newRoom].ephemeral.events.filter(e=>e.type==='m.receipt')
+        .map(e=>e.content[threadRoot.event_id]?.['m.read']?.['@alice:localhost']).filter(Boolean).map(e=>e.thread_id??'unthreaded');
+      assert.deepEqual(new Set(scopes),new Set(['unthreaded','main',threadRoot.event_id]));
+      const receiptReplay = await request(`/sync?since=${encodeURIComponent(collided.next_batch)}`,{token:bob});
+      assert.ok(!receiptReplay.rooms.join[newRoom]?.ephemeral?.events.some(e=>e.type==='m.receipt'));
+      console.log('PASS: classic sync preserves colliding thread receipt scopes without repeating unchanged receipts');
       console.log('PASS: authorized message redaction is transactional, idempotent and visible in sync and history');
       await stop(); disableFixture = true; await start();
       assert.ok(!(await request('/joined_rooms',{token:bob})).joined_rooms.includes(room));
