@@ -36,6 +36,9 @@ impl Options {
         if !self.lazy_members { return; }
         for room in joined.values_mut() {
             let mut visible = std::collections::HashSet::from([user.to_owned()]);
+            if let Some(heroes) = room["summary"]["m.heroes"].as_array() {
+                visible.extend(heroes.iter().filter_map(Value::as_str).map(str::to_owned));
+            }
             if let Some(events) = room["timeline"]["events"].as_array() {
                 for event in events {
                     if let Some(sender) = event["sender"].as_str() { visible.insert(sender.into()); }

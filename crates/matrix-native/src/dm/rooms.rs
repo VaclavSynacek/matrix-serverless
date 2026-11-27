@@ -561,6 +561,34 @@ pub(super) fn decode(session: &Session, value: Option<&str>) -> Result<Positions
     Ok(positions)
 }
 
+fn summary(events: &[Value],own_id: &str) -> Value {
+    let named = events.iter().any(|event|event["type"]=="m.room.name"
+        && event["content"]["name"].as_str().is_some_and(|name|!name.is_empty()));
+    let mut joined = 0;
+    let mut invited = 0;
+    let mut active = Vec::new();
+    let mut former = Vec::new();
+    for event in events.iter().filter(|event|event["type"]=="m.room.member") {
+        let status = event["content"]["membership"].as_str();
+        if status==Some("join") { joined += 1; }
+        if status==Some("invite") { invited += 1; }
+        let Some(id) = event["state_key"].as_str().filter(|id|*id!=own_id) else { continue; };
+        let entry = (event["origin_server_ts"].as_u64().unwrap_or(0),id);
+        match status {
+            Some("join" | "invite") => active.push(entry),
+            Some("leave" | "ban") => former.push(entry),
+            _ => {},
+        }
+    }
+    let mut result = json!({"m.joined_member_count":joined,"m.invited_member_count":invited});
+    if !named {
+        let heroes = if active.is_empty() { &mut former } else { &mut active };
+        heroes.sort_unstable();
+        result["m.heroes"] = json!(heroes.iter().take(5).map(|(_,id)|*id).collect::<Vec<_>>());
+    }
+    result
+}
+
 pub(super) async fn sync_snapshot(app: &App, session: &Session, prior: &Positions, full: bool, timeline_limit: Option<u64>) -> Result<(serde_json::Map<String,Value>, serde_json::Map<String,Value>,serde_json::Map<String,Value>,Positions)> {
     let user = session.user.as_str();
     let mut positions = Positions::new();
@@ -610,7 +638,8 @@ pub(super) async fn sync_snapshot(app: &App, session: &Session, prior: &Position
                 .is_some_and(|row|text(&row,"membership")==Some("join"));
             if !still_joined { positions.remove(room.as_str()); continue; }
             let prev_batch = session.cursor(&format!("back:{room}"),after);
-            joined.insert(room.to_string(),json!({"state":{"events":events},"timeline":{"events":timeline,"limited":after>since,"prev_batch":prev_batch}}));
+            let summary = summary(&events,&mxid);
+            joined.insert(room.to_string(),json!({"summary":summary,"state":{"events":events},"timeline":{"events":timeline,"limited":after>since,"prev_batch":prev_batch}}));
         }
     }
     Ok((joined,invited,left,positions))

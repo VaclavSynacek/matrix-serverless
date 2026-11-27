@@ -605,6 +605,19 @@ try {
       await action(current,'leave');
       assert.equal((await request('/sync',{token:current})).rooms.join[newRoom],undefined);
       console.log('PASS: kick, ban, unban, re-invite and leave; removed members lose send, history and peer-key access');
+      await request(`${path}/state/m.room.name`,{method:'PUT',token:alice,body:{name:''}});
+      await invite(alice,'@charlie:localhost');
+      const summaryFilter = encodeURIComponent(JSON.stringify({room:{timeline:{limit:0},state:{lazy_load_members:true}}}));
+      const namedSync = await request(`/sync?filter=${summaryFilter}`,{token:bob});
+      const untitled = namedSync.rooms.join[newRoom];
+      assert.deepEqual(untitled.summary,{'m.joined_member_count':2,'m.invited_member_count':1,'m.heroes':['@alice:localhost','@charlie:localhost']});
+      assert.deepEqual(untitled.timeline.events,[]);
+      assert.ok(untitled.state.events.some(e=>e.type==='m.room.member' && e.state_key==='@charlie:localhost'));
+      await join(current);
+      const updated = (await request(`/sync?since=${encodeURIComponent(namedSync.next_batch)}&filter=${summaryFilter}`,{token:bob})).rooms.join[newRoom];
+      assert.equal(updated.summary['m.joined_member_count'],3);
+      assert.equal(updated.summary['m.invited_member_count'],0);
+      console.log('PASS: unnamed-room naming members survive lazy sync and membership counts update');
     }
     const other = (await login('charlie',reset)).access_token;
     const newPassword = randomBytes(24).toString('base64url');
