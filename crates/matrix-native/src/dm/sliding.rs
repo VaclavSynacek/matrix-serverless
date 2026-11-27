@@ -112,8 +112,9 @@ pub(super) struct Request {
     extensions: Option<Extensions>,
 }
 
+// Ignore unsupported extensions: newer clients can request them alongside the
+// subset we implement, without getting a response that claims support.
 #[derive(Default,Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Extensions { to_device: Option<Inbox>, e2ee: Option<Enabled>, account_data: Option<RoomExtension>, typing: Option<RoomExtension>, receipts: Option<RoomExtension> }
 
 #[derive(Default,Deserialize)]
@@ -169,9 +170,19 @@ pub(super) async fn sync(State(app): State<Arc<App>>,headers: HeaderMap,query: s
     let session = app.auth(&headers).await?;
     if !app.experimental_rooms { return Err(Error(StatusCode::NOT_FOUND,"M_UNRECOGNIZED","Sliding sync is not enabled")); }
     let Query(query) = query.map_err(|_|invalid())?;
-    let Json(body) = body.map_err(|error|match error {
-        axum::extract::rejection::JsonRejection::JsonSyntaxError(_) => Error(StatusCode::BAD_REQUEST,"M_BAD_JSON","Invalid sliding sync JSON"),
-        _ => invalid(),
+    let Json(body) = body.map_err(|error| {
+        #[cfg(debug_assertions)]
+        if std::env::var_os("MATRIX_DM_TRACE_LOCAL").is_some() {
+            // Report only the deserializer path and field name, never request values.
+            let message = error.body_text();
+            let location = message.split_once(": ").and_then(|(_,detail)|detail.split_once(": ")).map(|(path,_)|path).unwrap_or("body");
+            let unknown = message.split_once("unknown field `").and_then(|(_,rest)|rest.split_once('`')).map(|(field,_)|field);
+            eprintln!("dm-local Sliding Sync request rejected at {location}; unknown_field={unknown:?}");
+        }
+        match error {
+            axum::extract::rejection::JsonRejection::JsonSyntaxError(_) => Error(StatusCode::BAD_REQUEST,"M_BAD_JSON","Invalid sliding sync JSON"),
+            _ => invalid(),
+        }
     })?;
     if query.set_presence.as_deref().is_some_and(|state|!matches!(state,"online" | "offline" | "unavailable")) { return Err(invalid()); }
     let conn_id = body.conn_id.as_deref().unwrap_or_default();

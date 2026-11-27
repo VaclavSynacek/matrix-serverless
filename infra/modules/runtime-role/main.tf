@@ -46,7 +46,7 @@ resource "aws_iam_role_policy" "runtime" {
     { Effect = "Allow", Action = ["dynamodb:PutItem"], Resource = var.table_arn, Condition = { "ForAllValues:StringEquals" = { "dynamodb:LeadingKeys" = concat(["session"], local.fixture_room_keys, ["txn", "cross-signing"], local.fixture_user_keys) } } },
     { Effect = "Allow", Action = ["dynamodb:UpdateItem"], Resource = var.table_arn, Condition = { "ForAllValues:StringEquals" = { "dynamodb:LeadingKeys" = concat(local.fixture_room_keys, ["device-directory", "credential", "session"]) } } },
     { Effect = "Allow", Action = ["dynamodb:PutItem", "dynamodb:UpdateItem"], Resource = var.table_arn, Condition = { "ForAllValues:StringLike" = { "dynamodb:LeadingKeys" = ["txn", "inbox#*"] } } },
-    { Effect = "Allow", Action = ["dynamodb:PutItem", "dynamodb:UpdateItem"], Resource = var.table_arn, Condition = { "ForAllValues:StringLike" = { "dynamodb:LeadingKeys" = ["rooms#*", "private#*", "room-members#*", "device-keys#*", "one-time#*", "account-data#*", "backup#*", "key-signatures#*", "devices#*", "filters#*", "typing#*", "receipts#*"] } } }
+    { Effect = "Allow", Action = ["dynamodb:PutItem", "dynamodb:UpdateItem"], Resource = var.table_arn, Condition = { "ForAllValues:StringLike" = { "dynamodb:LeadingKeys" = ["rooms#*", "private#*", "room-members#*", "device-keys#*", "one-time#*", "account-data#*", "backup#*", "key-signatures#*", "devices#*", "filters#*", "typing#*", "receipts#*", "pushers#*", "push-owners", "push-outbox"] } } }
   ] })
 }
 

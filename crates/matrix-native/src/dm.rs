@@ -15,6 +15,7 @@ mod sliding;
 mod verification;
 mod redaction;
 mod reactions;
+mod pushers;
 
 use argon2::{Argon2, PasswordHash, PasswordVerifier};
 use aws_sdk_dynamodb::{Client, types::{AttributeValue as Av, Put, TransactWriteItem, Update}};
@@ -304,6 +305,9 @@ async fn send(State(app): State<Arc<App>>, headers: HeaderMap, Path((room, kind,
             request = request.transact_items(rooms::membership_check(&app,&id,&session.user)?)
                 .transact_items(rooms::can_send(&app,&partition,&session.user).await?)
                 .transact_items(timestamp::index(&app,&partition,seq,&payload)?);
+        }
+        if experimental && kind=="m.room.encrypted" && encrypted_relation!=Some("m.replace") {
+            if let Some(job) = pushers::enqueue(&app,&room,&event_id,seq)? { request = request.transact_items(job); }
         }
         let result = request.transact_items(receipts::index_action_with_thread(&app,&partition,&event_id,seq,thread_root.as_deref())?).send().await;
         if experimental && result.is_err() { rooms::authorized_partition(&app,&session,&room).await?; }
@@ -681,6 +685,8 @@ pub(crate) fn router(table: String, server: String) -> Router {
     let encrypted = std::env::var("MATRIX_DM_ENCRYPTED").is_ok_and(|value| value == "true");
     let managed_users = std::env::var("MATRIX_MANAGED_USERS").is_ok_and(|value| value == "true");
     let experimental_rooms = managed_users && std::env::var("MATRIX_EXPERIMENTAL_ROOMS").is_ok_and(|v| v == "true");
+    let advertise_sliding = cfg!(debug_assertions) && experimental_rooms
+        && std::env::var("MATRIX_TEST_ADVERTISE_SLIDING_SYNC").is_ok_and(|value|value=="true");
     let fixture_enabled = !managed_users || !std::env::var("MATRIX_DISABLE_DM_FIXTURE").is_ok_and(|v|v=="true");
     let state = Arc::new(App {table,server,encrypted,managed_users,experimental_rooms,fixture_enabled,client:OnceCell::new(),passwords:Arc::new(Semaphore::new(2)),login_queue:Arc::new(Semaphore::new(8))});
     let state_route = if experimental_rooms { get(state_default).put(rooms::put_state) } else { get(state_default) };
@@ -697,6 +703,8 @@ pub(crate) fn router(table: String, server: String) -> Router {
         .route("/joined_rooms", get(accounts::joined_rooms))
         .route("/pushrules",get(accounts::push_rules))
         .route("/pushrules/",get(accounts::push_rules))
+        .route("/pushers",get(pushers::list))
+        .route("/pushers/set",axum::routing::post(pushers::set))
         .route("/user/{user}/filter",axum::routing::post(filters::create))
         .route("/user/{user}/filter/{id}",get(filters::get_filter))
         .route("/devices",get(accounts::devices))
@@ -743,7 +751,11 @@ pub(crate) fn router(table: String, server: String) -> Router {
         .max_age(Duration::from_secs(600));
     let router = Router::new().merge(media::routes())
         .route("/.well-known/matrix/client",get(accounts::discovery))
-        .route("/_matrix/client/versions", get(|| async { Json(json!({"versions":["v1.1"]})) }))
+        .route("/_matrix/client/versions", get(move || async move {
+            let mut versions = json!({"versions":["v1.1"]});
+            if advertise_sliding { versions["unstable_features"] = json!({"org.matrix.simplified_msc3575":true}); }
+            Json(versions)
+        }))
         .route("/_matrix/client/v1/rooms/{room}/timestamp_to_event",get(timestamp::lookup))
         .route("/_matrix/client/v1/rooms/{room}/threads",get(reactions::threads))
         .route("/_matrix/client/v1/rooms/{room}/relations/{event}",get(reactions::list))

@@ -20,18 +20,26 @@ const mediaBucket = 'matrix-test-media';
 let server;
 let profiles;
 const interactive = process.argv.includes('--interactive');
+const androidOnly = process.argv.includes('--android-fixture-only');
+if (androidOnly && !['--interactive','--element','--advertise-sliding'].every(flag=>process.argv.includes(flag))) {
+  throw Error('--android-fixture-only requires the interactive Element fixture with Sliding Sync discovery');
+}
 const encryptedCommander = process.argv.includes('--encrypted-commander');
 const verifyCommander = process.argv.includes('--verify-commander');
 if (verifyCommander && !encryptedCommander) throw Error('--verify-commander requires --encrypted-commander');
 const commander = encryptedCommander || process.argv.includes('--commander');
 let encrypted = false;
 let disableFixture = false;
+let advertiseSliding = false;
+const pushFixture = process.argv.includes('--push-fixture');
+const gateway = 'https://matrix.org/_matrix/push/v1/notify';
 const managed = process.argv.includes('--managed-users');
 const experimentalRooms = process.argv.includes('--experimental-rooms');
 if (experimentalRooms && !managed) throw Error('--experimental-rooms requires --managed-users');
 if (interactive && commander) throw Error('Choose --interactive or --commander, not both');
 async function start() {
-  server = spawn(process.execPath, ['bootstrap/index.js'], { env: { ...localAws, AWS_LAMBDA_HTTP_ENDPOINT: '127.0.0.1:31988', MATRIX_DM_TABLE: table, MATRIX_DM_SERVER: serverName, MATRIX_DM_ENCRYPTED: String(encrypted), MATRIX_DISABLE_DM_FIXTURE:String(disableFixture), MATRIX_MANAGED_USERS: String(managed), MATRIX_EXPERIMENTAL_ROOMS: String(experimentalRooms), ...(commander && { MATRIX_DM_TRACE_LOCAL: '1' }), ...(testMedia && { AWS_ENDPOINT_URL_S3:s3Endpoint,MATRIX_DM_MEDIA_BUCKET:mediaBucket,MATRIX_LOCAL_S3_PATH_STYLE:'true' }) }, stdio: 'inherit' });
+  server = spawn(process.execPath, ['bootstrap/index.js'], { env: { ...localAws, AWS_LAMBDA_HTTP_ENDPOINT: '127.0.0.1:31988', MATRIX_DM_TABLE: table, MATRIX_DM_SERVER: serverName, MATRIX_DM_ENCRYPTED: String(encrypted), MATRIX_DISABLE_DM_FIXTURE:String(disableFixture), MATRIX_TEST_ADVERTISE_SLIDING_SYNC:String(advertiseSliding), MATRIX_MANAGED_USERS: String(managed), MATRIX_EXPERIMENTAL_ROOMS: String(experimentalRooms), ...((commander || advertiseSliding) && { MATRIX_DM_TRACE_LOCAL: '1' }), MATRIX_PUSH_GATEWAY_URL:pushFixture || advertiseSliding ? gateway : '',
+      MATRIX_PUSH_OUTBOX_ENABLED:String(pushFixture && !advertiseSliding), ...(testMedia && { AWS_ENDPOINT_URL_S3:s3Endpoint,MATRIX_DM_MEDIA_BUCKET:mediaBucket,MATRIX_LOCAL_S3_PATH_STYLE:'true' }) }, stdio: 'inherit' });
   for (let i = 0; i < 60; i++) {
     if (server.exitCode !== null) throw Error('DM server exited');
     try { if ((await fetch(base + '/health/live', { signal: AbortSignal.timeout(1000) })).ok) return; } catch {}
@@ -84,6 +92,7 @@ try {
     hashes[user] = execFileSync('target/debug/examples/dm_password_hash', { input: password, encoding: 'utf8' }).trim();
     seed(user,hashes[user]);
   }
+  if (!androidOnly) {
   await start();
   const discovery = await fetch(`${base}/.well-known/matrix/client`,{headers:{origin:'https://client.example'}});
   assert.equal(discovery.status,200);
@@ -143,6 +152,26 @@ try {
     }
     assert.equal((await localMedia(uploadUrl,{method:'POST',token:alice,body:tooLarge(),duplex:'half'})).status,413);
     console.log('PASS: authenticated MXC multipart upload and download, client decryption, and streaming size enforcement');
+  }
+  if (pushFixture) {
+    const pusher = {kind:'http',app_id:'io.element.android.x',pushkey:'fake-regression-token',app_display_name:'Element X',device_display_name:'Test',lang:'en',
+      profile_tag:null,data:{url:gateway,format:'event_id_only'}};
+    const pushers = token => request('/pushers',{token});
+    const setPusher = (token,body,status=200) => request('/pushers/set',{method:'POST',token,body,status});
+    await request('/pushers',{status:401});
+    await setPusher(alice,{...pusher,data:{url:'https://matrix.org.evil.test/_matrix/push/v1/notify'}},400);
+    await setPusher(alice,pusher);
+    const listed = await pushers(alice);
+    assert.deepEqual(listed.pushers,[Object.fromEntries(Object.entries(pusher).filter(([key])=>key!=='profile_tag'))]);
+    assert.deepEqual(await pushers(bob),{pushers:[]});
+    await setPusher(bob,{...pusher,append:true});
+    assert.deepEqual(await pushers(alice),listed);
+    await setPusher(bob,pusher);
+    assert.deepEqual(await pushers(alice),{pushers:[]});
+    assert.deepEqual(await pushers(bob),listed);
+    await setPusher(bob,{kind:null,app_id:pusher.app_id,pushkey:pusher.pushkey});
+    assert.deepEqual(await pushers(bob),{pushers:[]});
+    console.log('PASS: push registration is private and enforces gateway allowlisting and app/token ownership');
   }
   const device = await request(`/devices/${bobDevice}`,{token:bob});
   assert.equal(device.device_id,bobDevice);
@@ -659,6 +688,14 @@ try {
       assert.equal((await request(`/sync?since=${encodeURIComponent(delta.next_batch)}`,{token:bob})).rooms.join[newRoom],undefined);
       const receipt = (token,kind,id,status=200) => request(`${path}/receipt/${kind}/${encodeURIComponent(id)}`,{method:'POST',token,status,body:{}});
       const newest = tail.events.at(-1).event_id;
+      if (pushFixture) {
+        const getJob = id => JSON.parse(aws('get-item','--table-name',table,'--consistent-read','--key',JSON.stringify({pk:{S:'push-outbox'},sk:{S:id}}))).Item;
+        const job = getJob(newest);
+        assert.deepEqual(Object.keys(job).sort(),['pk','room_id','seq','sk']);
+        assert.equal(job.room_id.S,newRoom);
+        assert.equal(getJob(duplicate[0].event_id).sk.S,duplicate[0].event_id);
+        console.log('PASS: encrypted room commits queue a single metadata-only push candidate per event');
+      }
       const getEvent = (token,id,status=200) => request(`${path}/event/${encodeURIComponent(id)}`,{token,status});
       const indexed = await getEvent(alice,newest);
       assert.equal(indexed.room_id,newRoom);
@@ -1456,11 +1493,14 @@ try {
       device:starter.device_id,sliding:experimentalRooms,loginReplacement:()=>login('alice',passwords.alice)});
     disableFixture = false;
   }
+  }
   if (process.argv.includes('--element')) {
     if (!interactive) throw Error('--element requires --interactive');
     await stop();
     encrypted = true;
     table = 'matrix-element-test';
+    advertiseSliding = process.argv.includes('--advertise-sliding');
+    if (advertiseSliding && !experimentalRooms) throw Error('--advertise-sliding requires --experimental-rooms');
     disableFixture = experimentalRooms;
     createTable();
     for (const user of ['alice','bob']) seed(user,hashes[user]);

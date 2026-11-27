@@ -75,7 +75,11 @@ pub(super) async fn capabilities(State(app): State<Arc<App>>,headers: HeaderMap)
 
 pub(super) async fn discovery(State(app): State<Arc<App>>) -> Result<Json<Value>> {
     let name = ruma_common::ServerName::parse(&app.server).map_err(|_|unavailable())?;
-    Ok(Json(json!({"m.homeserver":{"base_url":format!("https://{name}")}})))
+    let base = if cfg!(debug_assertions) && app.server=="localhost" && app.experimental_rooms
+        && std::env::var("MATRIX_TEST_ADVERTISE_SLIDING_SYNC").is_ok_and(|v|v=="true") {
+        "http://10.0.2.2:31988".to_owned()
+    } else { format!("https://{name}") };
+    Ok(Json(json!({"m.homeserver":{"base_url":base}})))
 }
 
 pub(super) fn default_push_rules(app: &App,session: &Session) -> Result<Value> {
