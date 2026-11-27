@@ -50,7 +50,7 @@ resource "aws_lambdaweb_function_revision" "probe" {
   service_config {
     execution_role_arn = var.dm_test_server_name == null ? aws_iam_role.web.arn : aws_iam_role.dm_test[0].arn
     environment_variables = var.dm_test_server_name != null ? {
-      MATRIX_DM_TABLE           = aws_dynamodb_table.dm_test[0].name
+      MATRIX_DM_TABLE           = module.storage[0].table.name
       MATRIX_DM_SERVER          = var.dm_test_server_name
       MATRIX_DM_ENCRYPTED       = tostring(var.dm_test_encrypted)
       MATRIX_MANAGED_USERS      = tostring(var.users != null)
