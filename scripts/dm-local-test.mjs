@@ -265,6 +265,14 @@ try {
   assert.equal((await request(`${roomPath}/state/m.room.member/${encodeURIComponent('@alice:localhost')}`, { token: bob })).membership, 'join');
   await request(`/rooms/${encodeURIComponent('!other:localhost')}/state`, { token: bob, status: 403 });
   const initial = await request('/sync', { token: bob });
+  const capabilities = (await request('/capabilities',{token:bob})).capabilities;
+  assert.equal(capabilities['m.change_password'].enabled,managed);
+  assert.equal(capabilities['m.set_displayname'].enabled,false);
+  const savedLazy = (await request('/user/%40bob%3Alocalhost/filter',{method:'POST',token:bob,body:{room:{state:{lazy_load_members:true}}}})).filter_id;
+  const lazy = await request(`/sync?filter=${savedLazy}`,{token:bob});
+  assert.deepEqual(lazy.rooms.join[room].state.events.filter(e=>e.type==='m.room.member').map(e=>e.state_key),['@bob:localhost']);
+  assert.equal((await request(`${roomPath}/members?membership=join`,{token:bob})).chunk.length,2);
+  console.log('PASS: Element lazy-member filter keeps own state, with full membership available separately');
   const rules = await request('/pushrules/',{token:bob});
   assert.ok(rules.global.override.some(rule=>rule.rule_id==='.m.rule.master'));
   assert.deepEqual(initial.account_data.events.find(event=>event.type==='m.push_rules').content,rules);

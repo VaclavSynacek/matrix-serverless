@@ -1,12 +1,15 @@
 {
   "client": "Unmodified Element Web v1.12.0 Docker image",
   "goal": "Log in from Chromium to the local encrypted homeserver and share a file",
-  "result": "LOGIN_FORM_ACCESSIBLE_AUTOMATED_LOGIN_NOT_VERIFIED",
+  "result": "LOGIN_SYNC_AND_ENCRYPTED_SEND_PASS_ATTACHMENT_DOWNLOAD_FAIL",
   "observations": [
     "The Element Docker container was healthy and served its config and client assets.",
     "The first chrome_start attempt failed: the default PATH selected a Chromium wrapper which does not forward command-line flags. Selecting the installed Chromium directly via PATH let the same smoke script start a browser.",
     "Chromium prints the temporary profile notice before the CDP port. Using only the numeric port allowed the smoke scripts to read the login DOM and console.",
-    "The smoke scripts submitted Element's login form, but Element reported a 403. The same disposable credentials returned 200 when tested directly against the Matrix login API. The discrepancy is unresolved; manual login and attachment sharing were not verified."
+    "Real keyboard input through Chromium CDP fixed the earlier form automation error. Alice and Bob each logged in and completed initial sync in separate browser contexts.",
+    "Element's saved filter request used room.state.lazy_load_members=true. The server now supports it; before that change Element logged in but remained stuck at Syncing.",
+    "Alice used the Element upload dialog. The upload, encrypted to-device key delivery and room-event send returned HTTP 200. Bob's Element decrypted the room event and displayed the filename and size.",
+    "Bob's Element requested the legacy /_matrix/media/v3/download route, which intentionally returns 404. Element showed Error decrypting attachment and did not download the file. The server did not loosen authenticated media policy."
   ],
   "verified_elsewhere": "Local API smoke verified the Matrix media round trip and decryption. This is not an Element test result."
 }

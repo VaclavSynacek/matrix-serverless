@@ -1,4 +1,4 @@
-//! Bounded sync filter storage; only timeline limits are supported for now.
+//! Bounded sync filter storage for timeline limits and lazy member state.
 use super::*;
 use ruma_common::UserId;
 use std::collections::BTreeMap;
@@ -8,14 +8,47 @@ use std::collections::BTreeMap;
 struct Filter { room: Option<RoomFilter> }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RoomFilter { timeline: Option<Timeline> }
+struct RoomFilter { timeline: Option<Timeline>, state: Option<StateFilter> }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StateFilter {
+    #[serde(default)] lazy_load_members: bool,
+    #[serde(default,rename="include_redundant_members")] _include_redundant_members: bool,
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Timeline { limit: Option<u64> }
 
-fn limit(value: &Value) -> Result<Option<u64>> {
+#[derive(Default)]
+pub(super) struct Options { pub timeline_limit: Option<u64>, lazy_members: bool }
+
+fn parse(value: &Value) -> Result<Options> {
     let filter: Filter = serde_json::from_value(value.clone()).map_err(|_|invalid())?;
-    Ok(filter.room.and_then(|room|room.timeline).and_then(|timeline|timeline.limit))
+    let Some(room) = filter.room else { return Ok(Options::default()); };
+    Ok(Options {
+        timeline_limit:room.timeline.and_then(|timeline|timeline.limit),
+        lazy_members:room.state.is_some_and(|state|state.lazy_load_members),
+    })
+}
+
+impl Options {
+    pub fn filter_members(&self, joined: &mut serde_json::Map<String,Value>, user: &str) {
+        if !self.lazy_members { return; }
+        for room in joined.values_mut() {
+            let mut visible = std::collections::HashSet::from([user.to_owned()]);
+            if let Some(events) = room["timeline"]["events"].as_array() {
+                for event in events {
+                    if let Some(sender) = event["sender"].as_str() { visible.insert(sender.into()); }
+                    if event["type"]=="m.room.member" {
+                        if let Some(target) = event["state_key"].as_str() { visible.insert(target.into()); }
+                    }
+                }
+            }
+            if let Some(state) = room["state"]["events"].as_array_mut() {
+                state.retain(|event|event["type"]!="m.room.member" || event["state_key"].as_str().is_some_and(|id|visible.contains(id)));
+            }
+        }
+    }
 }
 fn partition(user: &str) -> String { format!("filters#{user}") }
 fn missing() -> Error { Error(StatusCode::NOT_FOUND,"M_NOT_FOUND","Filter not found") }
@@ -35,19 +68,19 @@ async fn load(app: &App,user: &str) -> Result<(Option<String>,BTreeMap<String,Va
     }
 }
 
-pub(super) async fn sync_limit(app: &App,session: &Session,raw: Option<&str>) -> Result<Option<u64>> {
-    let Some(raw) = raw else { return Ok(None); };
+pub(super) async fn sync_options(app: &App,session: &Session,raw: Option<&str>) -> Result<Options> {
+    let Some(raw) = raw else { return Ok(Options::default()); };
     if raw.starts_with('{') {
-        return limit(&serde_json::from_str(raw).map_err(|_|invalid())?);
+        return parse(&serde_json::from_str(raw).map_err(|_|invalid())?);
     }
     let (_,entries) = load(app,&session.user).await?;
-    limit(entries.get(raw).ok_or_else(missing)?)
+    parse(entries.get(raw).ok_or_else(missing)?)
 }
 
 pub(super) async fn create(State(app): State<Arc<App>>,headers: HeaderMap,Path(user): Path<String>,Json(body): Json<Value>) -> Result<Json<Value>> {
     let session = app.auth(&headers).await?;
     authorize(&app,&session,&user)?;
-    limit(&body)?;
+    parse(&body)?;
     let id = digest(&body.to_string());
     for attempt in 0..6 {
         let (old,mut entries) = load(&app,&session.user).await?;

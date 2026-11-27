@@ -24,6 +24,16 @@ pub(super) async fn display_name(State(app): State<Arc<App>>, headers: HeaderMap
     profile(State(app),headers,Path(user)).await
 }
 
+pub(super) async fn capabilities(State(app): State<Arc<App>>,headers: HeaderMap) -> Result<Json<Value>> {
+    app.auth(&headers).await?;
+    Ok(Json(json!({"capabilities":{
+        "m.change_password":{"enabled":app.managed_users},
+        "m.set_displayname":{"enabled":false},
+        "m.set_avatar_url":{"enabled":false},
+        "m.3pid_changes":{"enabled":false}
+    }})))
+}
+
 pub(super) async fn discovery(State(app): State<Arc<App>>) -> Result<Json<Value>> {
     let name = ruma_common::ServerName::parse(&app.server).map_err(|_|unavailable())?;
     Ok(Json(json!({"m.homeserver":{"base_url":format!("https://{name}")}})))

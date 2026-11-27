@@ -317,7 +317,8 @@ async fn state_keyed(State(app): State<Arc<App>>, headers: HeaderMap, Path((room
 
 async fn sync(State(app): State<Arc<App>>, headers: HeaderMap, Query(query): Query<SyncQuery>) -> Result<Json<Value>> {
     let session = app.auth(&headers).await?;
-    let timeline_limit = filters::sync_limit(&app,&session,query.filter.as_deref()).await?;
+    let options = filters::sync_options(&app,&session,query.filter.as_deref()).await?;
+    let timeline_limit = options.timeline_limit;
     let fixture_member = member(&session.user);
     if !fixture_member && !app.experimental_rooms {
         let mut prior = rooms::Positions::new();
@@ -336,6 +337,7 @@ async fn sync(State(app): State<Arc<App>>, headers: HeaderMap, Query(query): Que
         }
         let (mut join,invite,left,positions) = rooms::sync_snapshot(&app,&session,&prior,query.since.is_none() || query.full_state.unwrap_or(false),timeline_limit).await?;
         app.auth(&headers).await?;
+        options.filter_members(&mut join,&app.user_id(&session.user));
         let next = format!("{}~{}~{}",session.cursor("unjoined",0),rooms::encode(&session,&positions)?,session.cursor("account-data",data.seq));
         let mut account_data = data.add_to_sync(data_since,&mut join,|room|positions.contains_key(room));
         if query.since.is_none() { add_default_push_rules(&app,&session,&mut account_data)?; }
@@ -381,6 +383,7 @@ async fn sync(State(app): State<Arc<App>>, headers: HeaderMap, Query(query): Que
     let (count,unused_fallback) = device_keys::counts(&app,&session).await?;
     let (mut joined,invited,left,positions) = rooms::sync_snapshot(&app,&session,&prior,full || directory_head > directory_since,timeline_limit).await?;
     joined.extend(fixture.as_object().ok_or_else(unavailable)?.clone());
+    options.filter_members(&mut joined,&app.user_id(&session.user));
     app.auth(&headers).await?;
     // Store all inbox entries in the disposable fixture. Only a client that
     // received the response can advance its signed position. No TTL or garbage collection.
@@ -432,6 +435,7 @@ pub(crate) fn router(table: String, server: String) -> Router {
     let api = device_keys::routes().merge(backup::routes())
         .route("/login", get(|| async { Json(json!({"flows":[{"type":"m.login.password"}]})) }).post(login))
         .route("/account/whoami", get(whoami))
+        .route("/capabilities",get(accounts::capabilities))
         .route("/account/password", axum::routing::post(password::change))
         .route("/logout", axum::routing::post(accounts::logout))
         .route("/logout/all", axum::routing::post(accounts::logout_all))
