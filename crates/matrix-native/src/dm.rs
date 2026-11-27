@@ -220,7 +220,7 @@ async fn send(State(app): State<Arc<App>>, headers: HeaderMap, Path((room, kind,
     if !is_json && !control { return Err(unsupported()); }
     let bounded_string = |field: &str, limit| content[field].as_str().is_some_and(|value| !value.is_empty() && value.len() <= limit);
     let reaction = experimental && kind=="m.reaction";
-    let encrypted_relation = if experimental && kind=="m.room.encrypted" {content["m.relates_to"]["rel_type"].as_str()} else {None};
+    let encrypted_relation = if experimental && kind=="m.room.encrypted" {reactions::relation_type(&content)} else {None};
     let valid_content = if control || reaction { true } else if app.encrypted || experimental {
         kind == "m.room.encrypted" && content["algorithm"] == "m.megolm.v1.aes-sha2"
             && bounded_string("ciphertext", 7800) && bounded_string("session_id", 128)

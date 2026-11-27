@@ -2,6 +2,14 @@
 use super::*;
 use aws_sdk_dynamodb::types::ConditionCheck;
 
+pub(super) fn canonical_relation(kind: &str) -> &str {
+    if kind=="io.element.thread" { "m.thread" } else { kind }
+}
+
+pub(super) fn relation_type(content: &Value) -> Option<&str> {
+    content["m.relates_to"]["rel_type"].as_str().map(canonical_relation)
+}
+
 // Retain the original key prefix so existing indexed annotations remain visible.
 fn relation_key(target: &str,seq: u64) -> String { format!("annotation#{}#{seq:020}",digest(target)) }
 
@@ -9,7 +17,7 @@ pub(super) fn index(app: &App,partition: &str,content: &Value,seq: u64) -> Resul
     let target = content["m.relates_to"]["event_id"].as_str().ok_or_else(invalid)?;
     let mut row = key(partition,&relation_key(target,seq));
     row.insert("seq".into(),number(seq));
-    row.insert("relation_type".into(),string(content["m.relates_to"]["rel_type"].as_str().ok_or_else(invalid)?));
+    row.insert("relation_type".into(),string(relation_type(content).ok_or_else(invalid)?));
     let put = Put::builder().table_name(&app.table).set_item(Some(row)).condition_expression("attribute_not_exists(pk)")
         .build().map_err(|_|unavailable())?;
     Ok(TransactWriteItem::builder().put(put).build())
@@ -38,7 +46,7 @@ pub(super) async fn thread_bundle(app: &App,session: &Session,partition: &str,ev
         let row = app.read(partition,&event_key(seq)).await?.ok_or_else(unavailable)?;
         let reply = event_response(&row,session)?;
         let meta = &reply["content"]["m.relates_to"];
-        if reply["type"]!="m.room.encrypted" || meta["rel_type"]!="m.thread" || meta["event_id"]!=target
+        if reply["type"]!="m.room.encrypted" || relation_type(&reply["content"])!=Some("m.thread") || meta["event_id"]!=target
             || !data.allows_timeline_event(&reply) { continue; }
         participated |= reply["sender"]==own;
         count += 1;
@@ -97,6 +105,7 @@ async fn related(app: &App,headers: &HeaderMap,room: &str,target: &str,relation:
     let (_,parent) = indexed_event(app,&session,&partition,target).await?;
     let backwards = match page.dir.as_deref().unwrap_or("b") {"b"=>true,"f"=>false,_=>return Err(invalid())};
     if !experimental { return Ok(Json(json!({"chunk":[]}))); }
+    let relation = relation.map(canonical_relation);
     let redacted_at_start = parent["unsigned"].get("redacted_because").is_some();
     if redacted_at_start && relation.is_some_and(|kind|kind!="m.thread") { return Ok(Json(json!({"chunk":[]}))); }
     let scope = format!("relations:{}:{}:{}",digest(room),digest(target),if backwards {"b"} else {"f"});
@@ -123,10 +132,11 @@ async fn related(app: &App,headers: &HeaderMap,room: &str,target: &str,relation:
         let event = app.read(&partition,&event_key(seq)).await?.ok_or_else(unavailable)?;
         let mut event = event_response(&event,&session)?;
         let meta = &event["content"]["m.relates_to"];
-        let supported = matches!((event["type"].as_str(),meta["rel_type"].as_str()),
+        let event_relation = relation_type(&event["content"]);
+        let supported = matches!((event["type"].as_str(),event_relation),
             (Some("m.reaction"),Some("m.annotation")) | (Some("m.room.encrypted"),Some("m.replace" | "m.thread")));
-        if supported && (!redacted_at_start || meta["rel_type"]=="m.thread")
-            && meta["event_id"]==target && relation.is_none_or(|value|meta["rel_type"]==value)
+        if supported && (!redacted_at_start || event_relation==Some("m.thread"))
+            && meta["event_id"]==target && relation.is_none_or(|value|event_relation==Some(value))
             && kind.is_none_or(|value|event["type"]==value) && data.allows_timeline_event(&event) {
             event["room_id"] = json!(room);
             chunk.push(event);
@@ -138,7 +148,7 @@ async fn related(app: &App,headers: &HeaderMap,room: &str,target: &str,relation:
     if parent["unsigned"].get("redacted_because").is_some() {
         // Redacting the root does not redact independently sent replies.
         // However, reactions and replacements should no longer be served.
-        chunk.retain(|event|event["content"]["m.relates_to"]["rel_type"]=="m.thread");
+        chunk.retain(|event|relation_type(&event["content"])==Some("m.thread"));
     }
     let mut response = json!({"chunk":chunk});
     if rows.last_evaluated_key().is_some_and(|key|!key.is_empty()) && end!=from && (backwards && end>to || !backwards && end<to) {
@@ -182,7 +192,7 @@ pub(super) async fn authorize_thread(app: &App,session: &Session,partition: &str
                 if relation.get("is_falling_back")!=Some(&Value::Bool(true)) { return Err(invalid()); }
                 let row = app.read(partition,&format!("id#{id}")).await?.ok_or_else(unavailable)?;
                 if text(&row,"thread_root")!=Some(root) { return Err(invalid()); }
-            } else if !(meta["rel_type"]=="m.thread" && meta["event_id"]==root) { return Err(invalid()); }
+            } else if !(relation_type(&target["content"])==Some("m.thread") && meta["event_id"]==root) { return Err(invalid()); }
         }
     }
     let (target,_) = target_check(app,session,partition,root,"m.thread").await?;
@@ -203,7 +213,7 @@ async fn target_check(app: &App,session: &Session,partition: &str,id: &str,relat
         let index = app.read(partition,&format!("id#{id}")).await?.ok_or_else(unavailable)?;
         if index.get("is_thread_root").and_then(|value|value.as_bool().ok())!=Some(&true) { return Err(invalid()); }
     }
-    let existing = event["content"]["m.relates_to"]["rel_type"].as_str();
+    let existing = relation_type(&event["content"]);
     if relation=="m.replace" && event["sender"]!=app.user_id(&session.user) { return Err(forbidden()); }
     if (relation=="m.replace" && existing==Some("m.replace"))
         || (relation=="m.thread" && matches!(existing,Some("m.replace" | "m.thread"))) { return Err(invalid()); }
@@ -217,7 +227,7 @@ async fn target_check(app: &App,session: &Session,partition: &str,id: &str,relat
         .condition_expression("#json = :current").expression_attribute_names("#json","json")
         .expression_attribute_values(":current",string(raw)).build().map_err(|_|unavailable())?;
     let meta = &target["content"]["m.relates_to"];
-    let thread = if meta["rel_type"]=="m.thread" { meta["event_id"].as_str().map(str::to_owned) }
+    let thread = if relation_type(&target["content"])==Some("m.thread") { meta["event_id"].as_str().map(str::to_owned) }
         else if meta["rel_type"]=="m.replace" && relation=="m.annotation" {
             // An annotation of a replacement inherits the edited event's thread.
             app.read(partition,&format!("id#{id}")).await?.as_ref().and_then(|index|text(index,"thread_root")).map(str::to_owned)

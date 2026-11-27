@@ -230,6 +230,26 @@ try {
   await bob.reload({waitUntil:'domcontentloaded'});
   await displays(bob,replacement);
   console.log('PASS: stock Element encrypted an edit and showed the replacement on the recipient before and after reload');
+  const openThread = async page => {
+    await page.bringToFront();
+    const tile = await messageTile(page,replacement);
+    await tile.hover();
+    const button = await tile.waitForSelector('[title="Reply in thread"], [aria-label="Reply in thread"]',{timeout,visible:true});
+    await button.click();
+    return page.waitForSelector('.mx_ThreadView',{timeout,visible:true});
+  };
+  const thread = await openThread(bob);
+  const threadBox = await thread.waitForSelector('[contenteditable="true"]',{timeout,visible:true});
+  const threadText = `Encrypted Element thread reply ${randomUUID()}`;
+  await threadBox.type(threadText);
+  const [threadReply] = await Promise.all([encryptedSend(bob),threadBox.press('Enter')]);
+  assert.equal(threadReply.status(),200);
+  const wireThread = JSON.parse(threadReply.request().postData());
+  assert.ok(['m.thread','io.element.thread'].includes(wireThread['m.relates_to'].rel_type));
+  assert.ok(!JSON.stringify(wireThread).includes(threadText));
+  await openThread(alice);
+  await alice.waitForFunction(text=>document.querySelector('.mx_ThreadView')?.innerText.includes(text),{timeout},threadText);
+  console.log('PASS: stock Element opened a thread and decrypted the other user’s encrypted thread reply');
 } catch (error) {
   for (const ctx of contexts) for (const page of await ctx.pages()) {
     console.error(await page.evaluate(()=>({body:document.body.innerText.slice(-1200),controls:[...document.querySelectorAll('button,[role="button"],input')].slice(-45).map(e=>e.getAttribute('aria-label')||e.getAttribute('placeholder')||e.textContent.trim()).filter(Boolean)})).catch(()=>undefined));

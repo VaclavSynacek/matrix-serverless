@@ -75,7 +75,7 @@ async fn apply(app: &App,session: &Session,room: &str,entries: impl IntoIterator
             let row = app.read(&timeline,&event_key(seq)).await?.ok_or_else(unavailable)?;
             let target = event_response(&row,session)?;
             let relation = &target["content"]["m.relates_to"];
-            let root = text(&index,"thread_root").or_else(||(relation["rel_type"]=="m.thread").then(||relation["event_id"].as_str()).flatten());
+            let root = text(&index,"thread_root").or_else(||(reactions::relation_type(&target["content"])==Some("m.thread")).then(||relation["event_id"].as_str()).flatten());
             let valid = if thread=="main" {root.is_none()}
                 else {root==Some(thread) || (thread==event && target["type"]=="m.room.encrypted" && root.is_none())};
             if !valid { return Err(invalid()); }
