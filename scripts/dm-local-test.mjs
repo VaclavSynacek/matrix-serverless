@@ -955,6 +955,7 @@ try {
       await stop();
       encrypted = true;
       table = 'matrix-encrypted-test';
+      disableFixture = experimentalRooms;
       createTable();
       for (const user of ['alice','bob']) seed(user,hashes[user]);
       await start();
@@ -970,6 +971,7 @@ try {
         targetRoom = (await request('/createRoom',{method:'POST',token:owner,body:{name:'Encrypted group',invite:[`@${clients[1]}:localhost`]}})).room_id;
         await request(`/join/${encodeURIComponent(targetRoom)}`,{method:'POST',token:invited,body:{}});
         const unrelated = (await login('alice',passwords.alice)).access_token;
+        assert.deepEqual((await request('/joined_rooms',{token:unrelated})).joined_rooms,[]);
         assert.deepEqual((await request('/keys/query',{method:'POST',token:unrelated,body:{device_keys:{'@charlie:localhost':[]}}})).device_keys,{});
       }
     }
@@ -1035,6 +1037,7 @@ try {
       assert.ok(!JSON.stringify(timeline).includes('hello from matrix-commander-rs'));
     }
     console.log(`PASS: unmodified matrix-commander-rs logged in, sent, and read a message${encryptedCommander ? ' with encryption' : ''}`);
+    disableFixture = false;
   }
   if (process.argv.includes('--encrypted-room')) {
     await stop();
