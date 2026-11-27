@@ -75,7 +75,7 @@ struct Inbox {
 }
 
 #[derive(Deserialize)]
-pub(super) struct Params { pos: Option<String>, timeout: Option<u64> }
+pub(super) struct Params { pos: Option<String>, timeout: Option<u64>, set_presence: Option<String> }
 
 fn selected(event: &Value,rules: &[(String,String)],own: &str,senders: &std::collections::BTreeSet<&str>) -> bool {
     let kind = event["type"].as_str().unwrap_or_default();
@@ -99,6 +99,7 @@ pub(super) async fn sync(State(app): State<Arc<App>>,headers: HeaderMap,query: s
         axum::extract::rejection::JsonRejection::JsonSyntaxError(_) => Error(StatusCode::BAD_REQUEST,"M_BAD_JSON","Invalid sliding sync JSON"),
         _ => invalid(),
     })?;
+    if query.set_presence.as_deref().is_some_and(|state|!matches!(state,"online" | "offline" | "unavailable")) { return Err(invalid()); }
     let conn_id = body.conn_id.as_deref().unwrap_or_default();
     if conn_id.len()>64 || body.room_subscriptions.len()>24 || body.room_subscriptions.values().any(|r|r.required_state.len()>64)
         || body.lists.len()>16 || body.lists.iter().any(|(name,list)|name.is_empty() || name.len()>64 || list.required_state.len()>64
