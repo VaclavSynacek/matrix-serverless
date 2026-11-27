@@ -758,10 +758,15 @@ try {
       assert.ok((await lookupCharlie()).device_keys['@charlie:localhost'][charlieDevice]);
       const action = (token,verb,user,status=200) => request(`${path}/${verb}`,{method:'POST',token,status,body:user ? {user_id:user,reason:'Test moderation'}:{}});
       await action(bob,'kick','@charlie:localhost',403);
+      const cryptoBeforeKick = await cryptoSlide(current);
+      assert.ok(cryptoBeforeKick.extensions.e2ee.device_lists.changed.includes('@bob:localhost'));
       const beforeKick = (await request('/sync',{token:bob})).next_batch;
       const roster = () => request(`${path}/joined_members`,{token:bob});
       assert.deepEqual(Object.keys((await roster()).joined).sort(),['@alice:localhost','@bob:localhost','@charlie:localhost']);
       await action(alice,'kick','@charlie:localhost');
+      const cryptoAfterKick = await cryptoSlide(current,cryptoBeforeKick.extensions.to_device.next_batch,cryptoBeforeKick.pos);
+      assert.deepEqual(cryptoAfterKick.extensions.e2ee.device_lists.left.sort(),['@alice:localhost','@bob:localhost']);
+      assert.deepEqual(cryptoAfterKick.extensions.e2ee.device_lists.changed,['@charlie:localhost']);
       const listedKick = await slide(current,listedJoin.pos,200,listed);
       assert.equal(listedKick.lists.all.count,0);
       assert.equal(listedKick.rooms[newRoom].membership,'leave');
@@ -794,6 +799,10 @@ try {
       await action(alice,'unban','@charlie:localhost');
       await invite(alice,'@charlie:localhost');
       await join(current);
+      const missedRejoin = await slide(current,listedJoin.pos,200,listed);
+      assert.equal(missedRejoin.rooms[newRoom].initial,true,'a missed leave/rejoin must replace the old projection');
+      assert.equal(missedRejoin.rooms[newRoom].num_live,0);
+      console.log('PASS: Sliding Sync reports lost device peers and resets after a missed rejoin');
       await action(current,'leave');
       await action(current,'leave');
       assert.equal((await request('/sync',{token:current})).rooms.join[newRoom],undefined);
