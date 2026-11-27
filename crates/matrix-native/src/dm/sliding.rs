@@ -1,18 +1,39 @@
-//! First MSC4186 slice: fixed subscriptions to joined local rooms on the
-//! deployed unstable wire format. Do not advertise until lists, membership
-//! transitions, changing subscriptions and E2EE extensions are implemented.
+//! Partial MSC4186 implementation on the deployed unstable wire format.
+//! Do not advertise until changing configurations and extensions are supported.
 use super::*;
 use std::collections::BTreeMap;
 
 #[derive(Deserialize,serde::Serialize)]
 #[serde(deny_unknown_fields)]
+#[derive(Clone,Default)]
 struct Subscription { timeline_limit: u64, required_state: Vec<(String,String)> }
+
+#[derive(Deserialize,serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct List {
+    ranges: Vec<[usize;2]>,
+    timeline_limit: u64,
+    required_state: Vec<(String,String)>,
+    #[serde(default)] filters: ListFilter,
+}
+
+#[derive(Default,Deserialize,serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct ListFilter { is_invite: Option<bool>, is_encrypted: Option<bool> }
+
+#[derive(Default,Deserialize,serde::Serialize,PartialEq)]
+struct Position {
+    joined: rooms::Positions,
+    membership: BTreeMap<String,String>,
+    lists: BTreeMap<String,String>,
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Request {
     #[serde(default)] conn_id: String,
     #[serde(default)] room_subscriptions: BTreeMap<String,Subscription>,
+    #[serde(default)] lists: BTreeMap<String,List>,
 }
 
 #[derive(Deserialize)]
@@ -34,35 +55,76 @@ fn selected(event: &Value,rules: &[(String,String)],own: &str,senders: &std::col
 pub(super) async fn sync(State(app): State<Arc<App>>,headers: HeaderMap,Query(query): Query<Params>,Json(body): Json<Request>) -> Result<Json<Value>> {
     let session = app.auth(&headers).await?;
     if !app.experimental_rooms { return Err(Error(StatusCode::NOT_FOUND,"M_UNRECOGNIZED","Sliding sync is not enabled")); }
-    if body.conn_id.len()>64 || body.room_subscriptions.len()>24 || body.room_subscriptions.values().any(|r|r.required_state.len()>64) {
+    if body.conn_id.len()>64 || body.room_subscriptions.len()>24 || body.room_subscriptions.values().any(|r|r.required_state.len()>64)
+        || body.lists.len()>16 || body.lists.iter().any(|(name,list)|name.is_empty() || name.len()>64 || list.required_state.len()>64
+            || list.ranges.len()>16 || list.ranges.iter().any(|[first,last]|first>last || *last>1000)) {
         return Err(invalid());
     }
     for room in body.room_subscriptions.keys() { ruma_common::RoomId::parse(room.as_str()).map_err(|_|invalid())?; }
-    let config = serde_json::to_string(&(body.conn_id,&body.room_subscriptions)).map_err(|_|unavailable())?;
-    let scope = format!("sliding:{}",digest(&config));
+    let config = serde_json::to_string(&(body.conn_id,&body.room_subscriptions,&body.lists)).map_err(|_|unavailable())?;
+    let scope = format!("sliding-lists:{}",digest(&config));
     let prior = if let Some(pos) = &query.pos {
         let (body,tag) = pos.rsplit_once('~').filter(|_|pos.len()<=12500).ok_or_else(unknown_pos)?;
         session.parse(&format!("{scope}:{body}"),tag).map_err(|_|unknown_pos())?;
-        rooms::decode(&session,Some(body)).map_err(|_|unknown_pos())?
-    } else { rooms::Positions::new() };
+        serde_json::from_slice(&B64.decode(body).map_err(|_|unknown_pos())?).map_err(|_|unknown_pos())?
+    } else { Position::default() };
     let own = app.user_id(&session.user);
     let deadline = tokio::time::Instant::now()+Duration::from_millis(query.timeout.unwrap_or(0).min(5000));
     loop {
-        let mut next = rooms::Positions::new();
+        let mut next = Position::default();
         let mut result = serde_json::Map::new();
-        let joined = rooms::list(&app,&session.user).await?;
-        for (room,sub) in &body.room_subscriptions {
-            if !(member(&session.user) && room.as_str()==app.room_id())
-                && !joined.iter().any(|(id,membership)|id.as_str()==room && membership=="join") { continue; }
+        let mut list_results = serde_json::Map::new();
+        let mut selected_rooms = body.room_subscriptions.clone();
+        let fixture = app.room_id();
+        let mut candidates = Vec::new();
+        let member_rooms = rooms::list(&app,&session.user).await?;
+        for (id,status) in &member_rooms {
+            if status=="join" {
+                if body.lists.is_empty() && !selected_rooms.contains_key(id.as_str()) { continue; }
+                if let Some(activity) = activity(&app,&session,id.as_str()).await? { candidates.push((activity,id.to_string(),false,true)); }
+            } else if status=="invite" {
+                if body.lists.is_empty() && !selected_rooms.contains_key(id.as_str()) { continue; }
+                if let Some((_,ts,_)) = rooms::sliding_membership(&app,id,&session.user,status).await? { candidates.push((ts,id.to_string(),true,true)); }
+            }
+        }
+        if member(&session.user) && (!body.lists.is_empty() || selected_rooms.contains_key(&fixture)) {
+            if let Some(activity) = activity(&app,&session,&fixture).await? { candidates.push((activity,fixture.clone(),false,app.encrypted)); }
+        }
+        candidates.sort_by(|a,b|b.0.cmp(&a.0).then_with(||a.1.cmp(&b.1)));
+        for (name,list) in &body.lists {
+            let matching = candidates.iter().filter(|(_,_,invite,encrypted)|list.filters.is_invite.is_none_or(|wanted|wanted==*invite)
+                && list.filters.is_encrypted.is_none_or(|wanted|wanted==*encrypted)).collect::<Vec<_>>();
+            let mut ops = Vec::new();
+            let mut configured = std::collections::BTreeSet::new();
+            for &[first,last] in &list.ranges {
+                if first>=matching.len() { continue; }
+                let last = last.min(matching.len()-1);
+                let ids = matching[first..=last].iter().map(|(_,id,_,_)|id).collect::<Vec<_>>();
+                for id in &ids {
+                    if !configured.insert(*id) { continue; }
+                    let sub = selected_rooms.entry((*id).clone()).or_default();
+                    sub.timeline_limit = sub.timeline_limit.max(list.timeline_limit);
+                    sub.required_state.extend(list.required_state.iter().cloned());
+                }
+                ops.push(json!({"op":"SYNC","range":[first,last],"room_ids":ids}));
+            }
+            let mut response = json!({"count":matching.len(),"ops":ops});
+            let version = typing::marker(&response.to_string());
+            if prior.lists.get(name)==Some(&version) { response["ops"] = json!([]); }
+            next.lists.insert(name.clone(),version);
+            list_results.insert(name.clone(),response);
+        }
+        for (room,sub) in &selected_rooms {
+            let Some((activity,_,_,_)) = candidates.iter().find(|(_,id,invite,_)|id==room && !invite) else { continue; };
             let (partition,experimental) = match rooms::authorized_partition(&app,&session,room).await {
                 Ok(value) => value,
                 Err(Error(StatusCode::FORBIDDEN,_,_)) => continue,
                 Err(error) => return Err(error),
             };
             let head = app.head(&partition).await?;
-            let since = prior.get(room).copied();
+            let since = prior.joined.get(room).copied();
             if since.is_some_and(|seq|seq>head) { return Err(unknown_pos()); }
-            next.insert(room.clone(),head);
+            next.joined.insert(room.clone(),head);
             if since==Some(head) { continue; }
             let start = since.unwrap_or(0).max(head.saturating_sub(sub.timeline_limit.min(50)));
             let timeline = app.events(&partition,start,head,&session).await?;
@@ -78,23 +140,49 @@ pub(super) async fn sync(State(app): State<Arc<App>>,headers: HeaderMap,Query(qu
             state.retain(|event|selected(event,&sub.required_state,&own,&senders));
             match rooms::authorized_partition(&app,&session,room).await {
                 Ok(_) => {},
-                Err(Error(StatusCode::FORBIDDEN,_,_)) => { next.remove(room); continue; },
+                Err(Error(StatusCode::FORBIDDEN,_,_)) => { next.joined.remove(room); continue; },
                 Err(error) => return Err(error),
             }
             let scope = if experimental {format!("back:{room}")} else {"back".into()};
-            result.insert(room.clone(),json!({"initial":since.is_none(),"name":name,"avatar":avatar,"joined_count":joined_count,
+            result.insert(room.clone(),json!({"membership":"join","bump_stamp":activity,"initial":since.is_none(),"name":name,"avatar":avatar,"joined_count":joined_count,
                 "invited_count":invited_count,"required_state":state,"timeline":timeline,"limited":start>since.unwrap_or(0),
                 "prev_batch":session.cursor(&scope,start),"num_live":if since.is_some() {head-start} else {0}}));
+        }
+        for (id,status) in &member_rooms {
+            let room = id.as_str();
+            if !(status=="invite" && selected_rooms.contains_key(room)
+                || matches!(status.as_str(),"leave" | "ban") && (prior.joined.contains_key(room) || prior.membership.contains_key(room))) { continue; }
+            if let Some((event_id,ts,mut event)) = rooms::sliding_membership(&app,id,&session.user,status).await? {
+                let version = typing::marker(&event_id);
+                if prior.membership.get(room)!=Some(&version) {
+                    event["bump_stamp"] = json!(ts);
+                    result.insert(room.to_owned(),event);
+                }
+                next.membership.insert(room.to_owned(),version);
+            }
         }
         app.auth(&headers).await?;
         let now = tokio::time::Instant::now();
         if query.pos.is_none() || next!=prior || now>=deadline {
-            let body = rooms::encode(&session,&next)?;
+            let body = B64.encode(serde_json::to_vec(&next).map_err(|_|unavailable())?);
             let tag = session.cursor(&format!("{scope}:{body}"),0);
-            return Ok(Json(json!({"pos":format!("{body}~{tag}"),"rooms":result})));
+            return Ok(Json(json!({"pos":format!("{body}~{tag}"),"rooms":result,"lists":list_results})));
         }
         tokio::time::sleep_until((now+Duration::from_millis(750)).min(deadline)).await;
     }
+}
+
+async fn activity(app: &App,session: &Session,room: &str) -> Result<Option<u64>> {
+    let (partition,_) = match rooms::authorized_partition(app,session,room).await {
+        Ok(value) => value,
+        Err(Error(StatusCode::FORBIDDEN,_,_)) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let head = app.head(&partition).await?;
+    if head==0 { return Ok(Some(0)); }
+    let row = app.read(&partition,&event_key(head)).await?.ok_or_else(unavailable)?;
+    let event = event_response(&row,session)?;
+    Ok(event["origin_server_ts"].as_u64())
 }
 
 fn unknown_pos() -> Error { Error(StatusCode::BAD_REQUEST,"M_UNKNOWN_POS","Unknown sliding sync position") }

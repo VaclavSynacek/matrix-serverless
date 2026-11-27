@@ -621,6 +621,27 @@ pub(super) fn changed_memberships(invites: &mut serde_json::Map<String,Value>,le
     left.retain(|room,entry|entry["timeline"]["events"][0]["event_id"].as_str().is_some_and(|id|changed(room,id)));
 }
 
+pub(super) async fn sliding_membership(app: &App,room: &RoomId,user: &str,status: &str) -> Result<Option<(String,u64,Value)>> {
+    // Read only the caller's membership, never target-room history for a nonmember.
+    let Some(row) = app.read(&reverse_partition(room),user).await? else { return Ok(None); };
+    if text(&row,"membership")!=Some(status) { return Ok(None); }
+    let state = read_room(app,room).await?;
+    let event = member_event(app,room,user,state.created_at,&row)?;
+    let id = event["event_id"].as_str().ok_or_else(unavailable)?.to_owned();
+    let ts = event["origin_server_ts"].as_u64().ok_or_else(unavailable)?;
+    if status!="invite" { return Ok(Some((id,ts,json!({"membership":status})))); }
+    let creator = app.user_id(&state.creator);
+    let mut stripped = fixed_state(&creator,state.name.as_deref(),state.topic.as_deref());
+    stripped.push(json!({"type":"m.room.member","state_key":creator,"sender":creator,"content":{"membership":"join"}}));
+    let mut content = event["content"].clone();
+    if state.is_direct { content["is_direct"] = json!(true); }
+    stripped.push(json!({"type":"m.room.member","state_key":event["state_key"],"sender":event["sender"],"content":content}));
+    if let Some(avatar) = state.metadata_events.get("m.room.avatar").filter(|event|event["content"]["url"].is_string()) {
+        stripped.push(json!({"type":"m.room.avatar","state_key":"","sender":avatar["sender"],"content":avatar["content"]}));
+    }
+    Ok(Some((id,ts,json!({"membership":"invite","invite_state":stripped}))))
+}
+
 fn summary(events: &[Value],own_id: &str) -> Value {
     let named = events.iter().any(|event|event["type"]=="m.room.name"
         && event["content"]["name"].as_str().is_some_and(|name|!name.is_empty()));
