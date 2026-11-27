@@ -1060,11 +1060,16 @@ try {
     table = 'matrix-recovery-test';
     createTable();
     seed('alice',hashes.alice);
+    disableFixture = experimentalRooms;
     await start();
     const starter = await login('alice',passwords.alice);
+    const target = experimentalRooms
+      ? (await request('/createRoom',{method:'POST',token:starter.access_token,body:{name:'Managed account recovery'}})).room_id
+      : '!dm-encrypted-fixture:localhost';
     const {checkRecovery} = await import('../tests/recovery/recover.mjs');
-    await checkRecovery({request,base,user:starter.user_id,room:'!dm-encrypted-fixture:localhost',token:starter.access_token,
+    await checkRecovery({request,base,user:starter.user_id,room:target,token:starter.access_token,
       device:starter.device_id,loginReplacement:()=>login('alice',passwords.alice)});
+    disableFixture = false;
   }
   if (process.argv.includes('--element')) {
     if (!interactive) throw Error('--element requires --interactive');
@@ -1094,3 +1099,6 @@ try {
   if (testMedia) { try {execFileSync('docker',['rm','-f',mediaContainer],{stdio:'ignore'});} catch {} }
   try { execFileSync('docker', ['rm', '-f', container], { stdio: 'ignore' }); } catch {}
 }
+// The SDK can leave a background timer after stopClient. This is a one-shot
+// check; exit only after assertions and fixture cleanup have completed.
+if (process.argv.includes('--sdk-recovery')) process.exit(process.exitCode ?? 0);
