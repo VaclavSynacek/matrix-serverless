@@ -511,6 +511,15 @@ try {
       assert.ok(refreshed.rooms[newRoom].timeline.length>1);
       assert.ok(refreshed.rooms[newRoom].required_state.some(e=>e.type==='m.room.name'));
       console.log('PASS: Sliding Sync accepts a changed room projection on the same connection');
+      const accountSlide = {...listed,extensions:{account_data:{enabled:true,lists:['all'],rooms:[]}}};
+      const accountInitial = await slide(bob,undefined,200,accountSlide);
+      assert.ok(accountInitial.extensions.account_data.global.some(e=>e.type==='m.push_rules'));
+      assert.ok(accountInitial.extensions.account_data.rooms[newRoom].some(e=>e.type==='test.preference'));
+      const sameAccount = await slide(bob,accountInitial.pos,200,accountSlide);
+      assert.deepEqual(sameAccount.extensions.account_data,{global:[],rooms:{}});
+      const excludeRooms = {...accountSlide,extensions:{account_data:{enabled:true,lists:[],rooms:[]}}};
+      assert.deepEqual((await slide(bob,undefined,200,excludeRooms)).extensions.account_data.rooms,{});
+      console.log('PASS: Sliding Sync account data respects list selection and incremental positions');
       const bobCursor = (await request('/sync',{token:bob})).next_batch;
       await send(alice,'plaintext','no plaintext',path,400);
       const duplicate = await Promise.all([encryptedSend(alice,'same','first'),encryptedSend(alice,'same','first')]);

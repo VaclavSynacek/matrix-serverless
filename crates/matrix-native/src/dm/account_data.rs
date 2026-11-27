@@ -34,6 +34,10 @@ impl Snapshot {
     fn event_list(entries: &BTreeMap<String,Entry>, since: u64) -> Vec<Value> {
         entries.iter().filter(|(_,entry)|entry.seq>since).map(|(event_type,entry)|json!({"type":event_type,"content":entry.content})).collect()
     }
+    pub fn global_events(&self,since: u64) -> Vec<Value> { Self::event_list(&self.global,since) }
+    pub fn room_events(&self,room: &str,since: u64) -> Vec<Value> {
+        self.rooms.get(room).map_or_else(Vec::new,|entries|Self::event_list(entries,since))
+    }
     pub fn add_to_sync(&self, since: u64, joined: &mut serde_json::Map<String,Value>, authorized: impl Fn(&str)->bool) -> Value {
         for (room,entries) in &self.rooms {
             if !authorized(room) { continue; }

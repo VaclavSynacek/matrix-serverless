@@ -29,6 +29,8 @@ struct Position {
     lists: BTreeMap<String,String>,
     #[serde(default,skip_serializing_if="Option::is_none")]
     directory: Option<u64>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    account_data: Option<(u64,String)>,
 }
 
 #[derive(Deserialize)]
@@ -42,7 +44,21 @@ pub(super) struct Request {
 
 #[derive(Default,Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Extensions { to_device: Option<Inbox>, e2ee: Option<Enabled> }
+struct Extensions { to_device: Option<Inbox>, e2ee: Option<Enabled>, account_data: Option<RoomExtension> }
+
+#[derive(Default,Deserialize,serde::Serialize)]
+struct RoomExtension {
+    #[serde(default)] enabled: bool,
+    lists: Option<Vec<String>>,
+    rooms: Option<Vec<String>>,
+}
+
+impl RoomExtension {
+    fn includes(&self,room: &str,subscriptions: &BTreeMap<String,Subscription>,windows: &BTreeMap<String,std::collections::BTreeSet<String>>) -> bool {
+        self.rooms.as_ref().map_or_else(||subscriptions.contains_key(room),|ids|ids.iter().any(|id|id==room || id=="*" && subscriptions.contains_key(room)))
+            || windows.iter().any(|(name,ids)|ids.contains(room) && self.lists.as_ref().is_none_or(|lists|lists.iter().any(|list|list==name || list=="*")))
+    }
+}
 
 #[derive(Deserialize)]
 struct Enabled { #[serde(default)] enabled: bool }
@@ -94,6 +110,7 @@ pub(super) async fn sync(State(app): State<Arc<App>>,headers: HeaderMap,Query(qu
         let mut next = Position::default();
         let mut result = serde_json::Map::new();
         let mut list_results = serde_json::Map::new();
+        let mut windows = BTreeMap::new();
         let mut selected_rooms = body.room_subscriptions.clone();
         let fixture = app.room_id();
         let mut candidates = Vec::new();
@@ -133,6 +150,7 @@ pub(super) async fn sync(State(app): State<Arc<App>>,headers: HeaderMap,Query(qu
             if prior.lists.get(name)==Some(&version) { response["ops"] = json!([]); }
             next.lists.insert(name.clone(),version);
             list_results.insert(name.clone(),response);
+            windows.insert(name.clone(),configured.into_iter().cloned().collect());
         }
         for (room,sub) in &selected_rooms {
             let Some((activity,_,_,_)) = candidates.iter().find(|(_,id,invite,_)|id==room && !invite) else { continue; };
@@ -207,6 +225,23 @@ pub(super) async fn sync(State(app): State<Arc<App>>,headers: HeaderMap,Query(qu
             }
             next.directory = Some(directory);
             extensions.insert("e2ee".into(),payload);
+        }
+        if let Some(ext) = body.extensions.account_data.as_ref().filter(|ext|ext.enabled) {
+            let data = account_data::snapshot(&app,&session.user).await?;
+            let covered = next.joined.keys().filter(|id|ext.includes(id,&body.room_subscriptions,&windows)).collect::<Vec<_>>();
+            let scope = typing::marker(&serde_json::to_string(&covered).map_err(|_|unavailable())?);
+            let since = prior.account_data.as_ref().map_or(0,|(seq,_)|*seq);
+            let same_scope = prior.account_data.as_ref().is_some_and(|(_,old)|old==&scope);
+            let mut global = json!({"events":data.global_events(since)});
+            if prior.account_data.is_none() { add_default_push_rules(&app,&session,&mut global)?; }
+            let mut per_room = serde_json::Map::new();
+            for room in covered {
+                let from = if same_scope && prior.joined.contains_key(room) {since} else {0};
+                let events = data.room_events(room,from);
+                if !events.is_empty() { per_room.insert(room.clone(),json!(events)); }
+            }
+            next.account_data = Some((data.seq,scope));
+            extensions.insert("account_data".into(),json!({"global":global["events"],"rooms":per_room}));
         }
         app.auth(&headers).await?;
         let now = tokio::time::Instant::now();
