@@ -42,32 +42,29 @@ moved {
   to   = module.storage[0].aws_dynamodb_table.matrix
 }
 
-resource "aws_iam_role" "dm_test" {
+module "runtime_role" {
   count              = var.dm_test_server_name == null ? 0 : 1
-  name_prefix        = "matrix-g0-dm-test-"
-  assume_role_policy = jsonencode({ Version = "2012-10-17", Statement = [{ Effect = "Allow", Principal = { Service = "lambda.amazonaws.com" }, Action = "sts:AssumeRole" }] })
+  source             = "../modules/runtime-role"
+  role_prefix        = "matrix-g0-dm-test-"
+  function_name      = "matrix-g0-native"
+  table_arn          = module.storage[0].table.arn
+  media_arn          = module.media.bucket.arn
+  log_retention_days = 3
 }
 
-resource "aws_cloudwatch_log_group" "dm_test" {
-  count             = var.dm_test_server_name == null ? 0 : 1
-  name              = "/aws/lambda/web/matrix-g0-native"
-  retention_in_days = 3
+moved {
+  from = aws_iam_role.dm_test[0]
+  to   = module.runtime_role[0].aws_iam_role.runtime
 }
 
-resource "aws_iam_role_policy" "dm_test" {
-  count = var.dm_test_server_name == null ? 0 : 1
-  role  = aws_iam_role.dm_test[0].id
-  policy = jsonencode({ Version = "2012-10-17", Statement = [
-    { Effect = "Allow", Action = ["s3:PutObject", "s3:GetObject", "s3:AbortMultipartUpload"], Resource = "${module.media.bucket.arn}/matrix-media/*" },
-    { Effect = "Allow", Action = ["logs:CreateLogStream", "logs:PutLogEvents"], Resource = "${aws_cloudwatch_log_group.dm_test[0].arn}:*" },
-    { Effect = "Allow", Action = ["dynamodb:GetItem", "dynamodb:Query"], Resource = module.storage[0].table.arn },
-    { Effect = "Allow", Action = ["dynamodb:DeleteItem"], Resource = module.storage[0].table.arn, Condition = { "ForAllValues:StringEquals" = { "dynamodb:LeadingKeys" = ["session"] } } },
-    { Effect = "Allow", Action = ["dynamodb:ConditionCheckItem"], Resource = module.storage[0].table.arn, Condition = { "ForAllValues:StringLike" = { "dynamodb:LeadingKeys" = ["roster", "credential", "account", "rooms#*", "private#*"] } } },
-    { Effect = "Allow", Action = ["dynamodb:PutItem"], Resource = module.storage[0].table.arn, Condition = { "ForAllValues:StringEquals" = { "dynamodb:LeadingKeys" = ["session", "room", "room#encrypted", "txn", "cross-signing", "device-keys#alice", "device-keys#bob", "one-time#alice", "one-time#bob"] } } },
-    { Effect = "Allow", Action = ["dynamodb:UpdateItem"], Resource = module.storage[0].table.arn, Condition = { "ForAllValues:StringEquals" = { "dynamodb:LeadingKeys" = ["room", "room#encrypted", "device-directory", "credential", "session"] } } },
-    { Effect = "Allow", Action = ["dynamodb:PutItem", "dynamodb:UpdateItem"], Resource = module.storage[0].table.arn, Condition = { "ForAllValues:StringLike" = { "dynamodb:LeadingKeys" = ["txn", "inbox#*"] } } },
-    { Effect = "Allow", Action = ["dynamodb:PutItem", "dynamodb:UpdateItem"], Resource = module.storage[0].table.arn, Condition = { "ForAllValues:StringLike" = { "dynamodb:LeadingKeys" = ["rooms#*", "private#*", "room-members#*", "device-keys#*", "one-time#*", "account-data#*", "backup#*", "key-signatures#*", "devices#*", "filters#*", "typing#*", "receipts#*"] } } }
-  ] })
+moved {
+  from = aws_cloudwatch_log_group.dm_test[0]
+  to   = module.runtime_role[0].aws_cloudwatch_log_group.runtime
+}
+
+moved {
+  from = aws_iam_role_policy.dm_test[0]
+  to   = module.runtime_role[0].aws_iam_role_policy.runtime
 }
 
 variable "users" {

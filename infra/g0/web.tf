@@ -48,7 +48,7 @@ resource "aws_lambdaweb_function_revision" "probe" {
     runtime_config { runtime = "nodejs26.x" }
   }
   service_config {
-    execution_role_arn = var.dm_test_server_name == null ? aws_iam_role.web.arn : aws_iam_role.dm_test[0].arn
+    execution_role_arn = var.dm_test_server_name == null ? aws_iam_role.web.arn : module.runtime_role[0].role_arn
     environment_variables = var.dm_test_server_name != null ? {
       MATRIX_DM_TABLE           = module.storage[0].table.name
       MATRIX_DM_SERVER          = var.dm_test_server_name
@@ -64,7 +64,7 @@ resource "aws_lambdaweb_function_revision" "probe" {
     timeout_seconds                 = 120
     max_concurrency_per_environment = 64
   }
-  depends_on = [aws_s3_bucket_policy.artifacts, aws_iam_role_policy.dm_test]
+  depends_on = [aws_s3_bucket_policy.artifacts]
 }
 resource "aws_lambdaweb_function_endpoint" "probe" {
   function_name = aws_lambdaweb_function.probe.function_name
