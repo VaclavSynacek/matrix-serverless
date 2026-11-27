@@ -1,0 +1,13 @@
+{
+  "scope": "Authenticated Matrix attachment transport through CloudFront, Lambda Web Functions and private S3",
+  "region": "eu-central-1",
+  "server_source_commit": "8cbd92b",
+  "verified": [
+    "Real AWS multipart uploads and streamed downloads passed at 6 MiB and at the advertised 50 MiB limit.",
+    "Ciphertext hashes matched in both directions, and a separate receiving account decrypted to the original checksum. The client did not send the attachment key to the server.",
+    "Unauthenticated uploads and modern downloads returned 401. The deprecated unauthenticated download path returned 404.",
+    "Downloads returned attachment disposition, application/octet-stream, and private/no-store caching. A request above the advertised upload limit returned 413.",
+    "The upstream encrypted-message and room-moderation staging smoke test still passed, and the post-rollout OpenTofu plan reported no changes."
+  ],
+  "not_verified": ["Element UI attachment sharing", "Federated media", "Thumbnail APIs", "Production quotas"]
+}
