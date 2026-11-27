@@ -260,7 +260,8 @@ async fn send(State(app): State<Arc<App>>, headers: HeaderMap, Path((room, kind,
             .transact_items(TransactWriteItem::builder().update(update.build().map_err(|_| unavailable())?).build())
             .transact_items(TransactWriteItem::builder().put(put(event)?).build())
             .transact_items(TransactWriteItem::builder().put(put(txn_row)?).build())
-            .transact_items(receipts::index_action(&app,&partition,&event_id,seq)?);
+            .transact_items(receipts::index_action_with_thread(&app,&partition,&event_id,seq,
+                (encrypted_relation==Some("m.thread")).then(||content["m.relates_to"]["event_id"].as_str()).flatten())?);
         if experimental {
             let id = ruma_common::RoomId::parse(room.as_str()).map_err(|_|invalid())?;
             let relation = match encrypted_relation {

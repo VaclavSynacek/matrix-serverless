@@ -1,4 +1,4 @@
-//! Local unthreaded Matrix read receipts, private to the account where requested.
+//! Local Matrix read receipts, separated by thread and private where requested.
 use super::*;
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -7,15 +7,24 @@ use std::collections::BTreeMap;
 pub(super) struct Input { thread_id: Option<String> }
 
 #[derive(Debug,Clone,Deserialize,Serialize)]
-struct Receipt { event_id: String, seq: u64, ts: u64 }
+struct Receipt {
+    event_id: String, seq: u64, ts: u64,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    thread_id: Option<String>,
+}
 
 type Receipts = BTreeMap<String,BTreeMap<String,Receipt>>;
 
 fn partition(room: &str) -> String { format!("receipts#{room}") }
 
 pub(super) fn index_action(app: &App, room_partition: &str, event: &str, seq: u64) -> Result<TransactWriteItem> {
+    index_action_with_thread(app,room_partition,event,seq,None)
+}
+
+pub(super) fn index_action_with_thread(app: &App,room_partition: &str,event: &str,seq: u64,thread: Option<&str>) -> Result<TransactWriteItem> {
     let mut row = key(room_partition,&format!("id#{event}"));
     row.insert("seq".into(),number(seq));
+    if let Some(root) = thread { row.insert("thread_root".into(),string(root)); }
     let put = Put::builder().table_name(&app.table).set_item(Some(row)).condition_expression("attribute_not_exists(pk)")
         .build().map_err(|_|unavailable())?;
     Ok(TransactWriteItem::builder().put(put).build())
@@ -33,8 +42,9 @@ async fn read(app: &App,room: &str) -> Result<(Option<String>,Receipts)> {
 
 pub(super) async fn set(State(app): State<Arc<App>>,headers: HeaderMap,Path((room,kind,event)): Path<(String,String,String)>,Json(body): Json<Input>) -> Result<Json<Value>> {
     let session = app.auth(&headers).await?;
-    if !matches!(kind.as_str(),"m.read" | "m.read.private") || body.thread_id.is_some() { return Err(invalid()); }
-    apply(&app,&session,&room,[(kind,event)]).await
+    if !matches!(kind.as_str(),"m.read" | "m.read.private" | "m.fully_read")
+        || kind=="m.fully_read" && body.thread_id.is_some() { return Err(invalid()); }
+    apply(&app,&session,&room,[(kind,event,body.thread_id)]).await
 }
 
 #[derive(Deserialize)]
@@ -47,18 +57,31 @@ pub(super) struct Markers {
 pub(super) async fn set_markers(State(app): State<Arc<App>>,headers: HeaderMap,Path(room): Path<String>,Json(body): Json<Markers>) -> Result<Json<Value>> {
     let session = app.auth(&headers).await?;
     let entries = [("m.fully_read",body.fully_read),("m.read",body.read),("m.read.private",body.private)]
-        .into_iter().filter_map(|(kind,event)|event.map(|event|(kind.to_owned(),event))).collect::<Vec<_>>();
+        .into_iter().filter_map(|(kind,event)|event.map(|event|(kind.to_owned(),event,None))).collect::<Vec<_>>();
     apply(&app,&session,&room,entries).await
 }
 
-async fn apply(app: &App,session: &Session,room: &str,entries: impl IntoIterator<Item=(String,String)>) -> Result<Json<Value>> {
+async fn apply(app: &App,session: &Session,room: &str,entries: impl IntoIterator<Item=(String,String,Option<String>)>) -> Result<Json<Value>> {
     let (timeline,experimental) = rooms::authorized_partition(app,session,room).await?;
     let mut updates = Vec::new();
-    for (kind,event) in entries {
+    for (kind,event,thread_id) in entries {
         ruma_common::EventId::parse(event.as_str()).map_err(|_|invalid())?;
         let index = app.read(&timeline,&format!("id#{event}")).await?
             .ok_or(Error(StatusCode::NOT_FOUND,"M_NOT_FOUND","Unknown room event"))?;
-        updates.push((kind,Receipt {event_id:event,seq:integer(&index,"seq").ok_or_else(unavailable)?,ts:now_ms()}));
+        let seq = integer(&index,"seq").ok_or_else(unavailable)?;
+        if let Some(thread) = thread_id.as_deref() {
+            if thread.len()>255 { return Err(invalid()); }
+            if thread!="main" { ruma_common::EventId::parse(thread).map_err(|_|invalid())?; }
+            let row = app.read(&timeline,&event_key(seq)).await?.ok_or_else(unavailable)?;
+            let target = event_response(&row,session)?;
+            let relation = &target["content"]["m.relates_to"];
+            let root = text(&index,"thread_root").or_else(||(relation["rel_type"]=="m.thread").then(||relation["event_id"].as_str()).flatten());
+            let valid = if thread=="main" {root.is_none()}
+                else {root==Some(thread) || (thread==event && target["type"]=="m.room.encrypted" && root.is_none())};
+            if !valid { return Err(invalid()); }
+        }
+        let slot = thread_id.as_ref().map_or(kind.clone(),|thread|format!("{kind}#{thread}"));
+        updates.push((slot,Receipt {event_id:event,seq,ts:now_ms(),thread_id}));
     }
     for attempt in 0..6 {
         let (old,mut receipts) = read(app,room).await?;
@@ -130,9 +153,13 @@ pub(super) async fn room_events(app: &App,session: &Session,room: &str,prior: &t
     let mut visible = json!({});
     for (user,kinds) in receipts {
         let mxid = app.user_id(&user);
-        for (kind,receipt) in kinds {
+        for (slot,receipt) in kinds {
+            let kind = slot.split_once('#').map_or(slot.as_str(),|(kind,_)|kind);
             if kind=="m.fully_read" || (kind=="m.read.private" && user!=session.user) { continue; }
-            visible[&receipt.event_id][&kind][&mxid] = json!({"ts":receipt.ts});
+            let cell = &mut visible[&receipt.event_id][kind][&mxid];
+            if cell["ts"].as_u64().is_some_and(|ts|ts>receipt.ts) { continue; }
+            *cell = json!({"ts":receipt.ts});
+            if let Some(thread) = receipt.thread_id { cell["thread_id"] = json!(thread); }
         }
     }
     if visible.as_object().is_none_or(|value|value.is_empty()) { return Ok((None,fully_read)); }

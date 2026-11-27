@@ -1100,6 +1100,25 @@ try {
       await redact(bob,threadFirst.event_id,'redact-thread-reply');
       assert.deepEqual((await threadPage()).chunk.map(e=>e.event_id),[threadSecond.event_id]);
       console.log('PASS: encrypted thread replies page in order and cannot attach to another room or thread');
+      const threadedRead = (token,kind,id,thread_id,status=200) => request(`${path}/receipt/${kind}/${encodeURIComponent(id)}`,{
+        method:'POST',token,status,body:{thread_id},
+      });
+      await threadedRead(bob,'m.read',threadSecond.event_id,'main',400);
+      await threadedRead(bob,'m.read',threadSecond.event_id,editTarget.event_id,400);
+      await threadedRead(bob,'m.read',threadRoot.event_id,'main');
+      await threadedRead(bob,'m.read',threadSecond.event_id,threadRoot.event_id);
+      await threadedRead(bob,'m.read',threadFirst.event_id,threadRoot.event_id); // valid redacted reply, cannot rewind
+      await threadedRead(bob,'m.read.private',threadSecond.event_id,threadRoot.event_id);
+      const threadReceipts = async token => (await request('/sync',{token})).rooms.join[newRoom].ephemeral.events.find(e=>e.type==='m.receipt').content;
+      const publicReads = await threadReceipts(alice);
+      assert.equal(publicReads[threadRoot.event_id]['m.read']['@bob:localhost'].thread_id,'main');
+      assert.equal(publicReads[threadSecond.event_id]['m.read']['@bob:localhost'].thread_id,threadRoot.event_id);
+      assert.equal(publicReads[threadSecond.event_id]['m.read.private'],undefined);
+      const ownReads = await threadReceipts(bob);
+      assert.equal(ownReads[threadSecond.event_id]['m.read.private']['@bob:localhost'].thread_id,threadRoot.event_id);
+      await threadedRead(bob,'m.fully_read',threadSecond.event_id,threadRoot.event_id,400);
+      await threadedRead(bob,'m.fully_read',threadSecond.event_id,undefined);
+      console.log('PASS: main timeline and thread receipts advance independently and private thread receipts stay private');
       console.log('PASS: authorized message redaction is transactional, idempotent and visible in sync and history');
       await stop(); disableFixture = true; await start();
       assert.ok(!(await request('/joined_rooms',{token:bob})).joined_rooms.includes(room));
