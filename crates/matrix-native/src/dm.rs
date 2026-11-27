@@ -13,6 +13,7 @@ mod receipts;
 mod timestamp;
 mod sliding;
 mod verification;
+mod redaction;
 
 use argon2::{Argon2, PasswordHash, PasswordVerifier};
 use aws_sdk_dynamodb::{Client, types::{AttributeValue as Av, Put, TransactWriteItem, Update}};
@@ -115,7 +116,7 @@ impl App {
 fn event_response(row: &Item,session: &Session) -> Result<Value> {
     let mut value: Value = serde_json::from_str(text(row,"json").ok_or_else(unavailable)?).map_err(|_|unavailable())?;
     if text(row,"txn_scope")==Some(&session.id) {
-        value["unsigned"] = json!({"transaction_id":text(row,"txn_id").ok_or_else(unavailable)?});
+        value["unsigned"]["transaction_id"] = json!(text(row,"txn_id").ok_or_else(unavailable)?);
     }
     Ok(value)
 }
@@ -657,6 +658,7 @@ pub(crate) fn router(table: String, server: String) -> Router {
             .route("/rooms/{room}/join",post(rooms::join))
             .route("/rooms/{room}/leave",post(rooms::leave))
             .route("/rooms/{room}/forget",post(rooms::forget))
+            .route("/rooms/{room}/redact/{event}/{txn}",put(redaction::redact))
             .route("/rooms/{room}/kick",post(rooms::kick))
             .route("/rooms/{room}/ban",post(rooms::ban))
             .route("/rooms/{room}/unban",post(rooms::unban))

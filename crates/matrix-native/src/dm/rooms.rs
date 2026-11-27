@@ -127,7 +127,7 @@ fn index_state(app: &App,pk: &str,seq: u64,event: &Value) -> Result<TransactWrit
     insert(app,row)
 }
 
-async fn append_events(app: &App,room: &RoomId,entries: Vec<Value>,actions: &mut Vec<TransactWriteItem>) -> Result<()> {
+pub(super) async fn append_events(app: &App,room: &RoomId,entries: Vec<Value>,actions: &mut Vec<TransactWriteItem>) -> Result<()> {
     let pk = room_partition(room);
     let old = app.head(&pk).await?;
     let next = old.checked_add(entries.len() as u64).ok_or_else(unavailable)?;
@@ -248,6 +248,17 @@ fn unchanged_state(app: &App,pk: &str,original: &str) -> Result<TransactWriteIte
         .condition_expression("#data = :expected").expression_attribute_names("#data","json")
         .expression_attribute_values(":expected",string(original)).build().map_err(|_|unavailable())?;
     Ok(TransactWriteItem::builder().condition_check(check).build())
+}
+
+pub(super) async fn can_redact(app: &App,pk: &str,user: &str,own_event: bool) -> Result<TransactWriteItem> {
+    let row = app.read(pk,"state").await?.ok_or_else(not_found)?;
+    let original = text(&row,"json").ok_or_else(unavailable)?;
+    let state: Room = serde_json::from_str(original).map_err(|_|unavailable())?;
+    let level = power(app,&state,user);
+    let minimum = state.metadata_events.get("m.room.power_levels")
+        .and_then(|event|event["content"]["events_default"].as_i64()).unwrap_or(0);
+    if level<minimum || (!own_event && level<50) { return Err(forbidden()); }
+    unchanged_state(app,pk,original)
 }
 
 pub(super) async fn can_send(app: &App,pk: &str,user: &str) -> Result<TransactWriteItem> {
