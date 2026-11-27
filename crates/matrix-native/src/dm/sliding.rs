@@ -3,22 +3,21 @@
 use super::*;
 use std::collections::BTreeMap;
 
-#[derive(Deserialize,serde::Serialize)]
+#[derive(Deserialize,Clone,Default)]
 #[serde(deny_unknown_fields)]
-#[derive(Clone,Default)]
 struct Subscription { timeline_limit: u64, required_state: Vec<(String,String)> }
 
-#[derive(Deserialize,serde::Serialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct List {
     ranges: Option<Vec<[usize;2]>>,
     slow_get_all_rooms: Option<bool>,
     timeline_limit: u64,
     required_state: Vec<(String,String)>,
-    #[serde(default)] filters: ListFilter,
+    filters: Option<ListFilter>,
 }
 
-#[derive(Default,Deserialize,serde::Serialize)]
+#[derive(Default,Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ListFilter {
     is_invite: Option<bool>,
@@ -114,7 +113,7 @@ pub(super) struct Request {
 #[serde(deny_unknown_fields)]
 struct Extensions { to_device: Option<Inbox>, e2ee: Option<Enabled>, account_data: Option<RoomExtension>, typing: Option<RoomExtension>, receipts: Option<RoomExtension> }
 
-#[derive(Default,Deserialize,serde::Serialize)]
+#[derive(Default,Deserialize)]
 struct RoomExtension {
     #[serde(default)] enabled: bool,
     lists: Option<Vec<String>>,
@@ -188,6 +187,7 @@ pub(super) async fn sync(State(app): State<Arc<App>>,headers: HeaderMap,query: s
         position.expand(&app.server);
         position
     } else { Position::default() };
+    let default_filter = ListFilter::default();
     let inbox = body.extensions.to_device.as_ref().filter(|ext|ext.enabled);
     let inbox_since = inbox.and_then(|ext|ext.since.as_deref()).map(|token|session.parse("inbox",token)).transpose()?.unwrap_or(0);
     let e2ee = body.extensions.e2ee.as_ref().is_some_and(|ext|ext.enabled);
@@ -225,7 +225,7 @@ pub(super) async fn sync(State(app): State<Arc<App>>,headers: HeaderMap,query: s
         }
         candidates.sort_by(|a,b|b.0.cmp(&a.0).then_with(||a.1.cmp(&b.1)));
         let mut names = BTreeMap::new();
-        if body.lists.values().any(|list|list.filters.room_name_like.is_some()) {
+        if body.lists.values().any(|list|list.filters.as_ref().is_some_and(|filter|filter.room_name_like.is_some())) {
             for (_,id,invited,_) in &candidates {
                 let name = if *invited {
                     invite_previews.get(id.as_str()).and_then(|(_,_,preview)|preview["invite_state"].as_array())
@@ -237,14 +237,15 @@ pub(super) async fn sync(State(app): State<Arc<App>>,headers: HeaderMap,query: s
             }
         }
         for (name,list) in &body.lists {
-            let search = list.filters.room_name_like.as_ref().map(|name|name.to_lowercase());
-            let matching = candidates.iter().filter(|(_,id,invite,encrypted)|list.filters.is_invite.is_none_or(|wanted|wanted==*invite)
-                && list.filters.is_encrypted.is_none_or(|wanted|wanted==*encrypted)
+            let filter = list.filters.as_ref().unwrap_or(&default_filter);
+            let search = filter.room_name_like.as_ref().map(|name|name.to_lowercase());
+            let matching = candidates.iter().filter(|(_,id,invite,encrypted)|filter.is_invite.is_none_or(|wanted|wanted==*invite)
+                && filter.is_encrypted.is_none_or(|wanted|wanted==*encrypted)
                 // Every room in the current local engine is an untyped chat room.
-                && list.filters.matches_room_type(None)
-                && list.filters.matches_tags(data.tags(id))
+                && filter.matches_room_type(None)
+                && filter.matches_tags(data.tags(id))
                 && search.as_ref().is_none_or(|needle|names.get(id.as_str()).is_some_and(|name|name.contains(needle)))
-                && list.filters.is_dm.is_none_or(|wanted|wanted==direct.contains(id.as_str()))).collect::<Vec<_>>();
+                && filter.is_dm.is_none_or(|wanted|wanted==direct.contains(id.as_str()))).collect::<Vec<_>>();
             // The room-engine roster cap also bounds requests for all rooms.
             let all = [[0,rooms::ROOM_LIMIT]];
             let ranges = if list.slow_get_all_rooms==Some(true) { &all[..] } else {list.ranges.as_deref().unwrap_or(&all)};
