@@ -31,32 +31,62 @@ pub(super) async fn batch(app: &App, session: &Session, since: u64, head: u64) -
     Ok((last,events))
 }
 
+fn allowed_kind(kind: &str) -> bool {
+    matches!(kind,"m.room.encrypted" | "m.room_key_request" | "m.room_key.withheld"
+        | "m.key.verification.request" | "m.key.verification.ready" | "m.key.verification.start"
+        | "m.key.verification.accept" | "m.key.verification.key" | "m.key.verification.mac"
+        | "m.key.verification.done" | "m.key.verification.cancel")
+}
+
+async fn recipients(app: &App,user: &str, explicit: HashMap<String,Value>) -> Result<Vec<(String,Value)>> {
+    let pk = format!("device-keys#{user}");
+    for (device,content) in &explicit {
+        if !content.is_object() || (device!="*" && (device.is_empty() || device.len()>64
+            || !device.bytes().all(|b|b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))) { return Err(invalid()); }
+    }
+    if let Some(wildcard) = explicit.get("*") {
+        let page = app.db().await.query().table_name(&app.table).consistent_read(true)
+            .key_condition_expression("pk = :pk").expression_attribute_values(":pk",string(pk))
+            .limit(9).send().await.map_err(|_|unavailable())?;
+        if page.items().len()>8 || page.last_evaluated_key().is_some_and(|key|!key.is_empty()) {
+            return Err(Error(StatusCode::BAD_REQUEST,"M_LIMIT_EXCEEDED","Too many test recipients"));
+        }
+        return page.items().iter().map(|row|{
+            let device = text(row,"sk").ok_or_else(unavailable)?;
+            Ok((device.to_owned(),explicit.get(device).unwrap_or(wildcard).clone()))
+        }).collect();
+    }
+    let mut result = Vec::new();
+    for (device,content) in explicit {
+        if app.read(&pk,&device).await?.is_some() { result.push((device,content)); }
+    }
+    Ok(result)
+}
+
 #[derive(Deserialize)]
 pub(super) struct SendToDevice { messages: HashMap<String,HashMap<String,Value>> }
 
 pub(super) async fn send(State(app): State<Arc<App>>, headers: HeaderMap, Path((kind,txn)): Path<(String,String)>, Json(body): Json<SendToDevice>) -> Result<Json<Value>> {
     let session = app.auth(&headers).await?;
     rooms::key_features(&app,&session.user)?;
-    if !matches!(kind.as_str(),"m.room.encrypted" | "m.room_key_request" | "m.room_key.withheld") || txn.is_empty() || txn.len()>128 { return Err(invalid()); }
+    if !allowed_kind(&kind) || txn.is_empty() || txn.len()>128 { return Err(invalid()); }
     if body.messages.len() > 8 || body.messages.values().map(HashMap::len).sum::<usize>() > 16 { return Err(invalid()); }
+    let txn_key = format!("{}#device#{}#{}",session.id,digest(&kind),digest(&txn));
+    // Read the previous scope too so a deployment does not replay old requests.
+    let legacy_key = format!("{}#device#{}",session.id,digest(&txn));
+    if app.read("txn",&txn_key).await?.is_some() || app.read("txn",&legacy_key).await?.is_some() { return Ok(Json(json!({}))); }
     let peers = rooms::key_peers(&app,&session.user).await?;
     let mut deliveries = Vec::new();
     for (user_id,devices) in body.messages {
         let id = ruma_common::UserId::parse(user_id.as_str()).map_err(|_|invalid())?;
         let user = rooms::account_localpart(&app,&id)?;
         if !peers.contains(user) { return Err(forbidden()); }
-        for (device,content) in devices {
-            if device.is_empty() || device.len()>64 || !device.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') || !content.is_object() {
-                return Err(invalid());
-            }
-            // This fixture supports explicit recipients with registered keys only.
-            if app.read(&format!("device-keys#{user}"),&device).await?.is_none() { continue; }
+        for (device,content) in recipients(&app,user,devices).await? {
             let event = json!({"sender":app.user_id(&session.user),"type":kind,"content":content});
             deliveries.push((partition(user,&device),event.to_string()));
             if deliveries.len() > 8 { return Err(invalid()); }
         }
     }
-    let txn_key = format!("{}#device#{}",session.id,digest(&txn));
     for attempt in 0..6 {
         if app.read("txn",&txn_key).await?.is_some() { return Ok(Json(json!({}))); }
         let put = |row| -> Result<TransactWriteItem> {
