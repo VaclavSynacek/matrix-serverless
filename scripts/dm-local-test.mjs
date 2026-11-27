@@ -1155,6 +1155,11 @@ try {
       assert.deepEqual((await request(`${rootRelations}/m.annotation`,{prefix:'/_matrix/client/v1',token:bob})).chunk,[]);
       assert.deepEqual((await request(`${rootRelations}/m.replace`,{prefix:'/_matrix/client/v1',token:bob})).chunk,[]);
       console.log('PASS: redacting a thread root preserves existing replies but hides its edits and reactions');
+      const continued = await replyInThread(bob,threadRoot.event_id,afterThreadRedaction.event_id,'reply-after-root-redaction');
+      assert.deepEqual((await threadPage()).chunk.map(e=>e.event_id),[...survivingReplies,continued.event_id]);
+      await replyInThread(alice,target.event_id,target.event_id,'start-thread-on-redacted-message',400);
+      await replyInThread(alice,threadFirst.event_id,threadFirst.event_id,'start-thread-on-redacted-reply',400);
+      console.log('PASS: a redacted root permits replies only if the thread already existed');
       console.log('PASS: authorized message redaction is transactional, idempotent and visible in sync and history');
       await stop(); disableFixture = true; await start();
       assert.ok(!(await request('/joined_rooms',{token:bob})).joined_rooms.includes(room));

@@ -130,7 +130,7 @@ pub(super) async fn authorize_edit(app: &App,session: &Session,partition: &str,c
     target_check(app,session,partition,id,"m.replace").await
 }
 
-pub(super) async fn authorize_thread(app: &App,session: &Session,partition: &str,content: &Value) -> Result<TransactWriteItem> {
+pub(super) async fn authorize_thread(app: &App,session: &Session,partition: &str,content: &Value) -> Result<[TransactWriteItem;2]> {
     let relation = content["m.relates_to"].as_object().ok_or_else(invalid)?;
     if relation.keys().any(|key|!matches!(key.as_str(),"rel_type" | "event_id" | "is_falling_back" | "m.in_reply_to"))
         || relation.get("is_falling_back").is_some_and(|value|!value.is_boolean()) { return Err(invalid()); }
@@ -152,12 +152,24 @@ pub(super) async fn authorize_thread(app: &App,session: &Session,partition: &str
             } else if !(meta["rel_type"]=="m.thread" && meta["event_id"]==root) { return Err(invalid()); }
         }
     }
-    target_check(app,session,partition,root,"m.thread").await
+    let target = target_check(app,session,partition,root,"m.thread").await?;
+    // Record that this is an established thread in the same transaction as
+    // the reply, so deleting the root cannot accidentally open a new thread.
+    let root_marker = Update::builder().table_name(&app.table).set_key(Some(key(partition,&format!("id#{root}"))))
+        .condition_expression("attribute_exists(pk)").update_expression("SET is_thread_root = :yes")
+        .expression_attribute_values(":yes",Av::Bool(true)).build().map_err(|_|unavailable())?;
+    Ok([target,TransactWriteItem::builder().update(root_marker).build()])
 }
 
 async fn target_check(app: &App,session: &Session,partition: &str,id: &str,relation: &str) -> Result<TransactWriteItem> {
     let (seq,event) = indexed_event(app,session,partition,id).await?;
-    if event["type"]!="m.room.encrypted" || event["unsigned"].get("redacted_because").is_some() { return Err(invalid()); }
+    if event["type"]!="m.room.encrypted" { return Err(invalid()); }
+    let redacted = event["unsigned"].get("redacted_because").is_some();
+    if redacted {
+        if relation!="m.thread" { return Err(invalid()); }
+        let index = app.read(partition,&format!("id#{id}")).await?.ok_or_else(unavailable)?;
+        if index.get("is_thread_root").and_then(|value|value.as_bool().ok())!=Some(&true) { return Err(invalid()); }
+    }
     let existing = event["content"]["m.relates_to"]["rel_type"].as_str();
     if relation=="m.replace" && event["sender"]!=app.user_id(&session.user) { return Err(forbidden()); }
     if (relation=="m.replace" && existing==Some("m.replace"))
@@ -166,8 +178,8 @@ async fn target_check(app: &App,session: &Session,partition: &str,id: &str,relat
     let row = app.read(partition,&sk).await?.ok_or_else(unavailable)?;
     let raw = text(&row,"json").ok_or_else(unavailable)?;
     let target: Value = serde_json::from_str(raw).map_err(|_|unavailable())?;
-    if target["unsigned"].get("redacted_because").is_some() { return Err(invalid()); }
-    // A relation cannot commit after its target has been redacted.
+    if target["unsigned"].get("redacted_because").is_some()!=redacted { return Err(invalid()); }
+    // Preserve the target state observed during authorization through commit.
     let check = ConditionCheck::builder().table_name(&app.table).set_key(Some(key(partition,&sk)))
         .condition_expression("#json = :current").expression_attribute_names("#json","json")
         .expression_attribute_values(":current",string(raw)).build().map_err(|_|unavailable())?;

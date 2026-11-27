@@ -264,13 +264,18 @@ async fn send(State(app): State<Arc<App>>, headers: HeaderMap, Path((room, kind,
                 (encrypted_relation==Some("m.thread")).then(||content["m.relates_to"]["event_id"].as_str()).flatten())?);
         if experimental {
             let id = ruma_common::RoomId::parse(room.as_str()).map_err(|_|invalid())?;
-            let relation = match encrypted_relation {
-                Some("m.replace") => Some(reactions::authorize_edit(&app,&session,&partition,&content).await?),
-                Some("m.thread") => Some(reactions::authorize_thread(&app,&session,&partition,&content).await?),
-                _ => None,
-            };
-            if let Some(relation) = relation {
-                request = request.transact_items(relation).transact_items(reactions::index(&app,&partition,&content,seq)?);
+            match encrypted_relation {
+                Some("m.replace") => {
+                    request = request.transact_items(reactions::authorize_edit(&app,&session,&partition,&content).await?)
+                        .transact_items(reactions::index(&app,&partition,&content,seq)?);
+                },
+                Some("m.thread") => {
+                    for action in reactions::authorize_thread(&app,&session,&partition,&content).await? {
+                        request = request.transact_items(action);
+                    }
+                    request = request.transact_items(reactions::index(&app,&partition,&content,seq)?);
+                },
+                _ => {},
             }
             if reaction {
                 let target = reactions::authorize(&app,&session,&partition,&content).await?;
