@@ -264,7 +264,9 @@ async fn transition(app: &App, actor: &Session, room: &RoomId, user: &str, old: 
     let timestamp = now_ms();
     let update = |pk: &str, sk: &str| Update::builder().table_name(&app.table).set_key(Some(key(pk,sk)))
         .condition_expression("membership = :old")
-        .update_expression("SET membership = :next, event_id = :id, event_ts = :ts, sender = :sender, reason = :reason")
+        .update_expression(if next=="invite" || next=="join" {
+            "SET membership = :next, event_id = :id, event_ts = :ts, sender = :sender, reason = :reason REMOVE forgotten"
+        } else { "SET membership = :next, event_id = :id, event_ts = :ts, sender = :sender, reason = :reason" })
         .expression_attribute_values(":old",string(old)).expression_attribute_values(":next",string(next))
         .expression_attribute_values(":id",string(&change_id)).expression_attribute_values(":ts",number(timestamp))
         .expression_attribute_values(":sender",string(&actor.user)).expression_attribute_values(":reason",string(reason.unwrap_or_default()))
@@ -309,6 +311,28 @@ pub(super) async fn leave(State(app): State<Arc<App>>, headers: HeaderMap, Path(
         _ => return Err(forbidden()),
     }
     Ok(Json(json!({})))
+}
+
+pub(super) async fn forget(State(app): State<Arc<App>>,headers: HeaderMap,Path(id): Path<String>) -> Result<Json<Value>> {
+    let session = app.auth(&headers).await?;
+    let room = RoomId::parse(id).map_err(|_|invalid())?;
+    if room.as_str()==app.room_id() && member(&session.user) { return Err(invalid()); }
+    let pk = user_partition(&session.user);
+    for _ in 0..4 {
+        let Some(row) = app.read(&pk,room.as_str()).await? else { return Ok(Json(json!({}))); };
+        if !matches!(text(&row,"membership"),Some("leave" | "ban")) { return Err(invalid()); }
+        if row.get("forgotten").and_then(|value|value.as_bool().ok())==Some(&true) { return Ok(Json(json!({}))); }
+        let write = app.db().await.update_item().table_name(&app.table).set_key(Some(key(&pk,room.as_str())))
+            .condition_expression("membership IN (:leave, :ban)").update_expression("SET forgotten = :yes")
+            .expression_attribute_values(":leave",string("leave")).expression_attribute_values(":ban",string("ban"))
+            .expression_attribute_values(":yes",Av::Bool(true));
+        match write.send().await {
+            Ok(_) => return Ok(Json(json!({}))),
+            Err(error) if error.as_service_error().is_some_and(|err|err.is_conditional_check_failed_exception()) => continue,
+            Err(_) => return Err(unavailable()),
+        }
+    }
+    Err(unavailable())
 }
 
 #[derive(Deserialize)]
@@ -357,6 +381,7 @@ pub(super) async fn membership_positions(app: &App, user: &str) -> Result<Vec<(O
             .key_condition_expression("pk = :pk AND begins_with(sk,:room)").expression_attribute_values(":pk",string(user_partition(user)))
             .expression_attribute_values(":room",string("!")).send().await.map_err(|_| unavailable())?;
         for row in page.items() {
+            if row.get("forgotten").and_then(|value|value.as_bool().ok())==Some(&true) { continue; }
             rooms.push((RoomId::parse(text(row,"sk").ok_or_else(unavailable)?).map_err(|_|unavailable())?,
                 text(row,"membership").ok_or_else(unavailable)?.to_owned(),text(row,"event_id").map(str::to_owned)));
         }

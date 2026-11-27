@@ -632,6 +632,7 @@ pub(crate) fn router(table: String, server: String) -> Router {
             .route("/rooms/{room}/invite",post(rooms::invite))
             .route("/rooms/{room}/join",post(rooms::join))
             .route("/rooms/{room}/leave",post(rooms::leave))
+            .route("/rooms/{room}/forget",post(rooms::forget))
             .route("/rooms/{room}/kick",post(rooms::kick))
             .route("/rooms/{room}/ban",post(rooms::ban))
             .route("/rooms/{room}/unban",post(rooms::unban))
