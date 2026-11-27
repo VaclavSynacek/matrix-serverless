@@ -1073,6 +1073,19 @@ try {
       assert.deepEqual((await context(bob,memberMessage.event_id,0)).event.content,{});
       assert.deepEqual((await relations()).chunk,[]);
       console.log('PASS: reaction pagination skips redactions and does not expose children of a redacted parent');
+      const editTarget = await encryptedSend(alice,'edit-target','original opaque ciphertext');
+      const edit = (token,id,txn,status=200) => request(`${path}/send/m.room.encrypted/${txn}`,{method:'PUT',token,status,
+        body:{algorithm:'m.megolm.v1.aes-sha2',session_id:'test',ciphertext:'edited opaque ciphertext','m.relates_to':{rel_type:'m.replace',event_id:id}}});
+      await edit(bob,editTarget.event_id,'edit-other-user',403);
+      await edit(alice,target.event_id,'edit-redacted',400);
+      const edited = await edit(alice,editTarget.event_id,'edit-own-event');
+      await edit(alice,edited.event_id,'edit-an-edit',400);
+      const edits = await request(`${path}/relations/${encodeURIComponent(editTarget.event_id)}/m.replace/m.room.encrypted`,{prefix:'/_matrix/client/v1',token:bob});
+      assert.deepEqual(edits.chunk.map(e=>[e.event_id,e.content.ciphertext]),[[edited.event_id,'edited opaque ciphertext']]);
+      assert.equal((await getEvent(bob,editTarget.event_id)).content.ciphertext,'original opaque ciphertext');
+      await redact(alice,edited.event_id,'redact-edit');
+      assert.deepEqual((await request(`${path}/relations/${encodeURIComponent(editTarget.event_id)}/m.replace`,{prefix:'/_matrix/client/v1',token:bob})).chunk,[]);
+      console.log('PASS: encrypted edits retain opaque bodies, are scoped to the original sender and disappear from relations when redacted');
       console.log('PASS: authorized message redaction is transactional, idempotent and visible in sync and history');
       await stop(); disableFixture = true; await start();
       assert.ok(!(await request('/joined_rooms',{token:bob})).joined_rooms.includes(room));

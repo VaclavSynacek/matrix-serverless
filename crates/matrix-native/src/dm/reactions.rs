@@ -1,7 +1,8 @@
-//! Plaintext annotation metadata for local encrypted messages.
+//! Clear Matrix relation metadata for local encrypted messages.
 use super::*;
 use aws_sdk_dynamodb::types::ConditionCheck;
 
+// Retain the original key prefix so existing indexed annotations remain visible.
 fn relation_key(target: &str,seq: u64) -> String { format!("annotation#{}#{seq:020}",digest(target)) }
 
 pub(super) fn index(app: &App,partition: &str,content: &Value,seq: u64) -> Result<TransactWriteItem> {
@@ -62,8 +63,7 @@ async fn related(app: &App,headers: &HeaderMap,room: &str,target: &str,relation:
     let (partition,experimental) = rooms::authorized_partition(app,&session,room).await?;
     let (_,parent) = indexed_event(app,&session,&partition,target).await?;
     let backwards = match page.dir.as_deref().unwrap_or("b") {"b"=>true,"f"=>false,_=>return Err(invalid())};
-    if !experimental || parent["unsigned"].get("redacted_because").is_some() || relation.is_some_and(|value|value!="m.annotation")
-        || kind.is_some_and(|value|value!="m.reaction") { return Ok(Json(json!({"chunk":[]}))); }
+    if !experimental || parent["unsigned"].get("redacted_because").is_some() { return Ok(Json(json!({"chunk":[]}))); }
     let scope = format!("relations:{}:{}:{}",digest(room),digest(target),if backwards {"b"} else {"f"});
     let position = |token: &str|session.parse(&scope,token).or_else(|_|history_boundary(app,&session,room,experimental,token));
     let head = app.head(&partition).await?;
@@ -87,7 +87,11 @@ async fn related(app: &App,headers: &HeaderMap,room: &str,target: &str,relation:
         end = if backwards {seq-1} else {seq};
         let event = app.read(&partition,&event_key(seq)).await?.ok_or_else(unavailable)?;
         let mut event = event_response(&event,&session)?;
-        if event["type"]=="m.reaction" && event["content"]["m.relates_to"]["event_id"]==target && data.allows_timeline_event(&event) {
+        let meta = &event["content"]["m.relates_to"];
+        let supported = matches!((event["type"].as_str(),meta["rel_type"].as_str()),
+            (Some("m.reaction"),Some("m.annotation")) | (Some("m.room.encrypted"),Some("m.replace")));
+        if supported && meta["event_id"]==target && relation.is_none_or(|value|meta["rel_type"]==value)
+            && kind.is_none_or(|value|event["type"]==value) && data.allows_timeline_event(&event) {
             event["room_id"] = json!(room);
             chunk.push(event);
         }
@@ -110,14 +114,28 @@ pub(super) async fn authorize(app: &App,session: &Session,partition: &str,conten
     let annotation = relation.get("key").and_then(Value::as_str).ok_or_else(invalid)?;
     if annotation.is_empty() || annotation.len()>128 || annotation.chars().any(char::is_control) { return Err(invalid()); }
     let id = relation.get("event_id").and_then(Value::as_str).ok_or_else(invalid)?;
+    target_check(app,session,partition,id,false).await
+}
+
+pub(super) async fn authorize_edit(app: &App,session: &Session,partition: &str,content: &Value) -> Result<TransactWriteItem> {
+    let relation = content["m.relates_to"].as_object().filter(|relation|relation.len()==2).ok_or_else(invalid)?;
+    let id = relation.get("event_id").and_then(Value::as_str).ok_or_else(invalid)?;
+    target_check(app,session,partition,id,true).await
+}
+
+async fn target_check(app: &App,session: &Session,partition: &str,id: &str,edit: bool) -> Result<TransactWriteItem> {
     let (seq,event) = indexed_event(app,session,partition,id).await?;
     if event["type"]!="m.room.encrypted" || event["unsigned"].get("redacted_because").is_some() { return Err(invalid()); }
+    if edit {
+        if event["sender"]!=app.user_id(&session.user) { return Err(forbidden()); }
+        if event["content"]["m.relates_to"]["rel_type"]=="m.replace" { return Err(invalid()); }
+    }
     let sk = event_key(seq);
     let row = app.read(partition,&sk).await?.ok_or_else(unavailable)?;
     let raw = text(&row,"json").ok_or_else(unavailable)?;
     let target: Value = serde_json::from_str(raw).map_err(|_|unavailable())?;
     if target["unsigned"].get("redacted_because").is_some() { return Err(invalid()); }
-    // A reaction cannot commit after its target has been redacted.
+    // A relation cannot commit after its target has been redacted.
     let check = ConditionCheck::builder().table_name(&app.table).set_key(Some(key(partition,&sk)))
         .condition_expression("#json = :current").expression_attribute_names("#json","json")
         .expression_attribute_values(":current",string(raw)).build().map_err(|_|unavailable())?;
