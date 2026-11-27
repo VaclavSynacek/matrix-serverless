@@ -279,6 +279,22 @@ pub(super) async fn sync(State(app): State<Arc<App>>,headers: HeaderMap,query: s
                 next.membership.insert(room.to_owned(),version);
             }
         }
+        // Revalidate even rooms whose timeline did not change before reading
+        // their scoped extensions (notably typing and other users' receipts).
+        let mut revoked = Vec::new();
+        for room in next.joined.keys() {
+            match rooms::authorized_partition(&app,&session,room).await {
+                Ok(_) => {},
+                Err(Error(StatusCode::FORBIDDEN,_,_)) => revoked.push(room.clone()),
+                Err(error) => return Err(error),
+            }
+        }
+        for room in revoked {
+            next.joined.remove(&room);
+            next.room_configs.remove(&room);
+            next.direct.remove(&room);
+            result.remove(&room);
+        }
         let mut extensions = serde_json::Map::new();
         let mut inbox_ready = false;
         if let Some(inbox) = inbox {
