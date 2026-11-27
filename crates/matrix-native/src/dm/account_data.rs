@@ -76,12 +76,22 @@ async fn get(app: &App,headers: &HeaderMap,user: &str,room: Option<&str>,kind: &
 }
 
 async fn put(app: &App,headers: &HeaderMap,user: &str,room: Option<&str>,kind: &str,content: Value) -> Result<Json<Value>> {
-    let session = authorize(app,headers,user,room,kind).await?;
     if !content.is_object() || kind == "m.fully_read" || kind == "m.push_rules" || kind == "m.tag" { return Err(invalid()); }
+    change(app,headers,user,room,kind,|_|Ok(content.clone())).await
+}
+
+async fn change(app: &App,headers: &HeaderMap,user: &str,room: Option<&str>,kind: &str,edit: impl Fn(Option<&Value>)->Result<Value>) -> Result<Json<Value>> {
+    let session = authorize(app,headers,user,room,kind).await?;
     for attempt in 0..6 {
         let (old,mut data) = read(app,&session.user).await?.map_or((None,Snapshot::default()),|(raw,data)|(Some(raw),data));
+        let previous = match room {
+            Some(room) => data.rooms.get(room).and_then(|entries|entries.get(kind)),
+            None => data.global.get(kind),
+        }.map(|entry|&entry.content);
+        let content = edit(previous)?;
+        if previous==Some(&content) { return Ok(Json(json!({}))); }
         data.seq = data.seq.checked_add(1).ok_or_else(unavailable)?;
-        let entry = Entry {seq:data.seq,content:content.clone()};
+        let entry = Entry {seq:data.seq,content};
         match room {
             None => {data.global.insert(kind.to_owned(),entry);},
             Some(room) => {data.rooms.entry(room.to_owned()).or_default().insert(kind.to_owned(),entry);},
