@@ -13,7 +13,7 @@ resource "aws_lambdaweb_function_revision" "rollback" {
   build_config {
     code_config {
       s3_object {
-        bucket     = aws_s3_bucket.artifacts.id
+        bucket     = module.artifact.release.bucket
         key        = var.rollback_artifact.key
         version_id = var.rollback_artifact.version_id
       }

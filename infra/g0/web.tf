@@ -1,33 +1,30 @@
 data "aws_caller_identity" "current" {}
-resource "aws_s3_bucket" "artifacts" {
-  bucket        = "matrix-g0-runtime-${data.aws_caller_identity.current.account_id}"
-  force_destroy = true
+module "artifact" {
+  source      = "../modules/artifact"
+  bucket_name = "matrix-g0-runtime-${data.aws_caller_identity.current.account_id}"
+  archive     = "../../artifacts/matrix-native.zip"
+  disposable  = true
 }
-resource "aws_s3_bucket_versioning" "artifacts" {
-  bucket = aws_s3_bucket.artifacts.id
-  versioning_configuration { status = "Enabled" }
+
+moved {
+  from = aws_s3_bucket.artifacts
+  to   = module.artifact.aws_s3_bucket.runtime
 }
-resource "aws_s3_bucket_public_access_block" "artifacts" {
-  bucket                  = aws_s3_bucket.artifacts.id
-  block_public_acls       = true
-  block_public_policy     = true
-  ignore_public_acls      = true
-  restrict_public_buckets = true
+moved {
+  from = aws_s3_bucket_versioning.artifacts
+  to   = module.artifact.aws_s3_bucket_versioning.runtime
 }
-resource "aws_s3_object" "addon" {
-  bucket      = aws_s3_bucket.artifacts.id
-  key         = "native/${filesha256("../../artifacts/matrix-native.zip")}.zip"
-  source      = "../../artifacts/matrix-native.zip"
-  source_hash = filesha256("../../artifacts/matrix-native.zip")
-  depends_on  = [aws_s3_bucket_versioning.artifacts]
+moved {
+  from = aws_s3_bucket_public_access_block.artifacts
+  to   = module.artifact.aws_s3_bucket_public_access_block.runtime
 }
-resource "aws_s3_bucket_policy" "artifacts" {
-  bucket = aws_s3_bucket.artifacts.id
-  policy = jsonencode({ Version = "2012-10-17", Statement = [{
-    Effect    = "Allow", Principal = { Service = "lambda.amazonaws.com" },
-    Action    = ["s3:GetObject", "s3:GetObjectVersion"], Resource = "${aws_s3_bucket.artifacts.arn}/native/*",
-    Condition = { StringEquals = { "aws:SourceAccount" = data.aws_caller_identity.current.account_id } }
-  }] })
+moved {
+  from = aws_s3_object.addon
+  to   = module.artifact.aws_s3_object.release
+}
+moved {
+  from = aws_s3_bucket_policy.artifacts
+  to   = module.artifact.aws_s3_bucket_policy.runtime
 }
 resource "aws_iam_role" "web" {
   name_prefix        = "matrix-g0-web-"
@@ -40,9 +37,9 @@ resource "aws_lambdaweb_function_revision" "probe" {
   build_config {
     code_config {
       s3_object {
-        bucket     = aws_s3_bucket.artifacts.id
-        key        = aws_s3_object.addon.key
-        version_id = aws_s3_object.addon.version_id
+        bucket     = module.artifact.release.bucket
+        key        = module.artifact.release.key
+        version_id = module.artifact.release.version_id
       }
     }
     runtime_config { runtime = "nodejs26.x" }
@@ -64,7 +61,6 @@ resource "aws_lambdaweb_function_revision" "probe" {
     timeout_seconds                 = 120
     max_concurrency_per_environment = 64
   }
-  depends_on = [aws_s3_bucket_policy.artifacts]
 }
 resource "aws_lambdaweb_function_endpoint" "probe" {
   function_name = aws_lambdaweb_function.probe.function_name
