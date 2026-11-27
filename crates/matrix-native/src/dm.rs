@@ -12,6 +12,7 @@ mod typing;
 mod receipts;
 mod timestamp;
 mod sliding;
+mod verification;
 
 use argon2::{Argon2, PasswordHash, PasswordVerifier};
 use aws_sdk_dynamodb::{Client, types::{AttributeValue as Av, Put, TransactWriteItem, Update}};
@@ -204,7 +205,8 @@ async fn send(State(app): State<Arc<App>>, headers: HeaderMap, Path((room, kind,
     let session = app.auth(&headers).await?;
     let (partition, experimental) = rooms::authorized_partition(&app,&session,&room).await?;
     let bounded_string = |field: &str, limit| content[field].as_str().is_some_and(|value| !value.is_empty() && value.len() <= limit);
-    let valid_content = if app.encrypted || experimental {
+    let control = experimental && verification::is_control(&kind,&content);
+    let valid_content = if control { true } else if app.encrypted || experimental {
         kind == "m.room.encrypted" && content["algorithm"] == "m.megolm.v1.aes-sha2"
             && bounded_string("ciphertext", 7800) && bounded_string("session_id", 128)
             && content.get("body").is_none()
@@ -245,6 +247,7 @@ async fn send(State(app): State<Arc<App>>, headers: HeaderMap, Path((room, kind,
             .transact_items(receipts::index_action(&app,&partition,&event_id,seq)?);
         if experimental {
             let id = ruma_common::RoomId::parse(room.as_str()).map_err(|_|invalid())?;
+            if control { request = request.transact_items(verification::authorize(&app,&session,&id,&partition,&kind,&content).await?); }
             request = request.transact_items(rooms::membership_check(&app,&id,&session.user)?)
                 .transact_items(rooms::can_send(&app,&partition,&session.user).await?)
                 .transact_items(timestamp::index(&app,&partition,seq,&payload)?);

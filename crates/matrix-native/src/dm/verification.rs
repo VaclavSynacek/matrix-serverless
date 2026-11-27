@@ -1,0 +1,54 @@
+//! In-room Matrix key verification control events, distinct from plaintext chat.
+use super::*;
+use ruma_common::{OwnedUserId,RoomId,UserId};
+
+fn methods(value: &Value) -> bool {
+    value.as_array().is_some_and(|values|!values.is_empty() && values.len()<=8
+        && values.iter().all(|entry|entry.as_str().is_some_and(|method|!method.is_empty() && method.len()<=64)))
+}
+
+fn kind_fields(kind: &str) -> Option<&'static [&'static str]> {
+    match kind {
+        "m.key.verification.ready" => Some(&["from_device","methods"]),
+        "m.key.verification.start" => Some(&["from_device","method","key_agreement_protocols","hashes","message_authentication_codes","short_authentication_string"]),
+        "m.key.verification.accept" => Some(&["method","key_agreement_protocol","hash","message_authentication_code","short_authentication_string","commitment"]),
+        "m.key.verification.key" => Some(&["key"]),
+        "m.key.verification.mac" => Some(&["keys","mac"]),
+        "m.key.verification.done" => Some(&[]),
+        "m.key.verification.cancel" => Some(&["code","reason"]),
+        _ => None,
+    }
+}
+
+pub(super) fn is_control(kind: &str,content: &Value) -> bool {
+    (kind=="m.room.message" && content["msgtype"]=="m.key.verification.request") || kind_fields(kind).is_some()
+}
+
+pub(super) async fn authorize(app: &App,session: &Session,room: &RoomId,partition: &str,kind: &str,content: &Value) -> Result<TransactWriteItem> {
+    let fields = content.as_object().ok_or_else(invalid)?;
+    let own = app.user_id(&session.user);
+    let peer: OwnedUserId = if kind=="m.room.message" {
+        if !fields.keys().all(|key|matches!(key.as_str(),"msgtype" | "body" | "from_device" | "methods" | "to"))
+            || content["from_device"]!=session.device || !methods(&content["methods"])
+            || fields.get("body").is_some_and(|value|!value.as_str().is_some_and(|body|body.len()<=512)) { return Err(invalid()); }
+        UserId::parse(content["to"].as_str().ok_or_else(invalid)?).map_err(|_|invalid())?
+    } else {
+        let allowed = kind_fields(kind).ok_or_else(invalid)?;
+        if !fields.keys().all(|key|key=="m.relates_to" || allowed.contains(&key.as_str()))
+            || fields.get("from_device").is_some_and(|device|device!=&session.device)
+            || kind=="m.key.verification.ready" && (content["from_device"]!=session.device || !methods(&content["methods"]))
+            || kind=="m.key.verification.start" && (content["from_device"]!=session.device || content["method"]!="m.sas.v1") { return Err(invalid()); }
+        let relation = content["m.relates_to"].as_object().filter(|rel|rel.len()==2).ok_or_else(invalid)?;
+        if relation.get("rel_type").and_then(Value::as_str)!=Some("m.reference") { return Err(invalid()); }
+        let id = relation.get("event_id").and_then(Value::as_str).ok_or_else(invalid)?;
+        let (_,request) = indexed_event(app,session,partition,id).await?;
+        if request["type"]!="m.room.message" || request["content"]["msgtype"]!="m.key.verification.request" { return Err(invalid()); }
+        let sender = request["sender"].as_str().ok_or_else(unavailable)?;
+        let recipient = request["content"]["to"].as_str().ok_or_else(unavailable)?;
+        UserId::parse(if sender==own { recipient } else if recipient==own { sender } else { return Err(forbidden()); }).map_err(|_|unavailable())?
+    };
+    if peer.as_str()==own { return Err(invalid()); }
+    let user = rooms::account_localpart(app,&peer)?;
+    if !rooms::joined_users(app,room).await?.iter().any(|joined|joined==user) { return Err(forbidden()); }
+    rooms::membership_check(app,room,user)
+}
