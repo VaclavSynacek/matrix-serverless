@@ -12,6 +12,7 @@
   "results": {
     "sytest": {"suite":"tests/10apidoc/04version.pl","environment":"AWS CloudFront staging via Manual adapter","passed":1,"failed":0},
     "complement": {"suite":"tests/csapi TestLogin","environment":"local Linux Docker fixture with DynamoDB Local","passed":7,"failed":0,"initial_failure":"Immediate hash semaphore rejection returned 429 for some parallel login cases; bounded queue and username normalization fixed it."},
+    "complement_sync_filters": {"suite":"tests/csapi TestSyncFilter","environment":"local Linux Docker fixture with DynamoDB Local","passed":2,"failed":0,"scope":"Saved timeline-limit filters; broader filter selectors are not implemented."},
     "complement_key_backup": {"suite":"tests/csapi TestE2EKeyBackupReplaceRoomKeyRules","environment":"local Linux Docker fixture with DynamoDB Local","passed":2,"failed":0,"scope":"Replacement preference only; real-client recovery is not verified."},
     "complement_account_data": {"suite":"tests/csapi TestAddAccountData","environment":"local Linux Docker fixture with DynamoDB Local","passed":2,"failed":0},
     "complement_invite": {"suite":"tests/csapi TestRoomsInvite (all subtests executed)","environment":"local Linux Docker fixture with DynamoDB Local","passed":8,"failed":0,"initial_failure":"Creator re-invite timed out because sync omitted the earlier invitation after the invitee joined. Atomic membership-event history and bounded local power delegation resolved the scenario."}

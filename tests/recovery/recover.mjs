@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { createClient, MatrixEvent } from 'matrix-js-sdk';
+import { ClientEvent, createClient, MatrixEvent, SyncState } from 'matrix-js-sdk';
 import { initAsync, OlmMachine, UserId, DeviceId, RoomId, EncryptionSettings, BackupDecryptionKey } from '@matrix-org/matrix-sdk-crypto-wasm';
 
 // Real Megolm and backup encryption from the Matrix Rust crypto SDK. The HTTP
@@ -48,6 +48,23 @@ export async function checkRecovery({request,base,user,room,token,device,loginRe
     const result = await cryptoApi.decryptEvent(new MatrixEvent(event));
     assert.equal(result.clearEvent.content.body,message);
     console.log('PASS: fresh Matrix SDK device restored an encrypted backup and decrypted the old Megolm message');
+    // Exercise the SDK's normal classic-sync startup, not just direct API reads.
+    const ready = new Promise((resolve,reject)=>{
+      const timer = setTimeout(()=>reject(Error(`Matrix SDK did not prepare sync (${replacement.getSyncState()})`)),12000);
+      const handler = state => {
+        if (state !== SyncState.Prepared) return;
+        clearTimeout(timer);
+        replacement.off(ClientEvent.Sync,handler);
+        resolve();
+      };
+      replacement.on(ClientEvent.Sync,handler);
+    });
+    await Promise.all([replacement.startClient({lazyLoadMembers:false,initialSyncLimit:10}),ready]);
+    const historical = replacement.getRoom(room)?.getLiveTimeline().getEvents().find(event=>event.getId()===sent.event_id);
+    assert.ok(historical,'SDK sync populated its real room timeline');
+    await replacement.decryptEventIfNeeded(historical);
+    assert.equal(historical.getContent().body,message);
+    console.log('PASS: replacement Matrix SDK client synced and decrypted history in its normal timeline');
   } finally {
     replacement?.stopClient();
     // initRustCrypto can run without startClient, so stop its crypto backend explicitly.
