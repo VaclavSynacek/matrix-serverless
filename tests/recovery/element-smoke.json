@@ -1,11 +1,12 @@
 {
   "client": "Unmodified Element Web v1.12.0 Docker image",
   "goal": "Log in from Chromium to the local encrypted homeserver and share a file",
-  "result": "FAIL_BROWSER_HARNESS",
+  "result": "LOGIN_FORM_ACCESSIBLE_AUTOMATED_LOGIN_NOT_VERIFIED",
   "observations": [
     "The Element Docker container was healthy and served its config and client assets.",
     "The first chrome_start attempt failed: the default PATH selected a Chromium wrapper which does not forward command-line flags. Selecting the installed Chromium directly via PATH let the same smoke script start a browser.",
-    "The smoke scripts returned empty DOM and console output; screenshot capture also failed. No login form was confirmed and no credentials were entered."
+    "Chromium prints the temporary profile notice before the CDP port. Using only the numeric port allowed the smoke scripts to read the login DOM and console.",
+    "The smoke scripts submitted Element's login form, but Element reported a 403. The same disposable credentials returned 200 when tested directly against the Matrix login API. The discrepancy is unresolved; manual login and attachment sharing were not verified."
   ],
   "verified_elsewhere": "Local API smoke verified the Matrix media round trip and decryption. This is not an Element test result."
 }
