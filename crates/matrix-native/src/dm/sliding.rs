@@ -33,6 +33,8 @@ struct Position {
     account_data: Option<(u64,String)>,
     #[serde(default,skip_serializing_if="BTreeMap::is_empty")]
     typing: typing::Snapshot,
+    #[serde(default,skip_serializing_if="BTreeMap::is_empty")]
+    receipts: typing::Snapshot,
 }
 
 #[derive(Deserialize)]
@@ -46,7 +48,7 @@ pub(super) struct Request {
 
 #[derive(Default,Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Extensions { to_device: Option<Inbox>, e2ee: Option<Enabled>, account_data: Option<RoomExtension>, typing: Option<RoomExtension> }
+struct Extensions { to_device: Option<Inbox>, e2ee: Option<Enabled>, account_data: Option<RoomExtension>, typing: Option<RoomExtension>, receipts: Option<RoomExtension> }
 
 #[derive(Default,Deserialize,serde::Serialize)]
 struct RoomExtension {
@@ -254,6 +256,23 @@ pub(super) async fn sync(State(app): State<Arc<App>>,headers: HeaderMap,Query(qu
             }
             extensions.insert("typing".into(),json!({"rooms":per_room}));
         }
+        let receipt_ext = body.extensions.receipts.as_ref().filter(|ext|ext.enabled);
+        let account_ext = body.extensions.account_data.as_ref().filter(|ext|ext.enabled);
+        let mut room_receipts = serde_json::Map::new();
+        for room in next.joined.keys() {
+            let included = |ext: &RoomExtension| ext.includes(room,&body.room_subscriptions,&windows);
+            let deliver_receipt = receipt_ext.is_some_and(included);
+            let deliver_marker = account_ext.is_some_and(included);
+            if !deliver_receipt && !deliver_marker { continue; }
+            let (receipt,marker) = receipts::room_events(&app,&session,room,&prior.receipts,&mut next.receipts,deliver_receipt,deliver_marker).await?;
+            if let Some(event) = receipt { room_receipts.insert(room.clone(),event); }
+            if let Some(event) = marker {
+                let events = &mut extensions.get_mut("account_data").ok_or_else(unavailable)?["rooms"][room];
+                if events.is_null() { *events = json!([]); }
+                events.as_array_mut().ok_or_else(unavailable)?.push(event);
+            }
+        }
+        if receipt_ext.is_some() { extensions.insert("receipts".into(),json!({"rooms":room_receipts})); }
         app.auth(&headers).await?;
         let now = tokio::time::Instant::now();
         if query.pos.is_none() || next!=prior || inbox_ready || now>=deadline {

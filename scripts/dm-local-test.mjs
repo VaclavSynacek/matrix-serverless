@@ -596,6 +596,16 @@ try {
       assert.equal(typeof own.content[newest]['m.read.private']['@alice:localhost'].ts,'number');
       assert.equal((await request(`/sync?since=${encodeURIComponent(recipientReceipt.next_batch)}`,{token:bob})).rooms.join[newRoom],undefined);
       console.log('PASS: monotonic room receipts, atomic read markers, private isolation and incremental sync');
+      const readSlide = {...slidingBody,extensions:{receipts:{enabled:true},account_data:{enabled:true}}};
+      const bobRead = await slide(bob,undefined,200,readSlide);
+      assert.ok(bobRead.extensions.receipts.rooms[newRoom].content[newest]['m.read']);
+      assert.equal(bobRead.extensions.receipts.rooms[newRoom].content[newest]['m.read.private'],undefined);
+      assert.ok(!bobRead.extensions.account_data.rooms[newRoom].some(e=>e.type==='m.fully_read'));
+      const aliceRead = await slide(alice,undefined,200,readSlide);
+      assert.ok(aliceRead.extensions.receipts.rooms[newRoom].content[newest]['m.read.private']);
+      assert.deepEqual(aliceRead.extensions.account_data.rooms[newRoom],[{type:'m.fully_read',content:{event_id:newest}}]);
+      assert.deepEqual((await slide(alice,aliceRead.pos,200,readSlide)).extensions.receipts.rooms,{});
+      console.log('PASS: Sliding Sync receipts and fully-read markers preserve account privacy');
       await invite(alice,'@charlie:localhost');
       const listedInvite = await slide(current,outsiderList.pos,200,listed);
       assert.equal(listedInvite.lists.invites.count,1);

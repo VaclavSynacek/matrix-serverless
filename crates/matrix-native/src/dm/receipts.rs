@@ -101,16 +101,32 @@ pub(super) async fn fully_read(app: &App,session: &Session,room: &str) -> Result
 }
 
 pub(super) async fn sync(app: &App,session: &Session,room: &str,prior: &typing::Snapshot,next: &mut typing::Snapshot,joined: &mut serde_json::Map<String,Value>) -> Result<()> {
+    let (receipt,marker) = room_events(app,session,room,prior,next,true,true).await?;
+    if let Some(marker) = marker {
+        let entry = joined.entry(room.to_owned()).or_insert_with(||json!({}));
+        entry["account_data"] = json!({"events":[marker]});
+    }
+    if let Some(receipt) = receipt {
+        let entry = joined.entry(room.to_owned()).or_insert_with(||json!({}));
+        let events = &mut entry["ephemeral"]["events"];
+        if events.is_null() { *events = json!([]); }
+        events.as_array_mut().ok_or_else(unavailable)?.push(receipt);
+    }
+    Ok(())
+}
+
+pub(super) async fn room_events(app: &App,session: &Session,room: &str,prior: &typing::Snapshot,next: &mut typing::Snapshot,include_receipts: bool,include_marker: bool) -> Result<(Option<Value>,Option<Value>)> {
     let (_,receipts) = read(app,room).await?;
-    if let Some(content) = marker(&receipts,&session.user) {
+    let mut fully_read = None;
+    if let Some(content) = marker(&receipts,&session.user).filter(|_|include_marker) {
         let id = typing::marker(&format!("fully-read:{room}"));
         let state = typing::marker(&content.to_string());
         next.insert(id.clone(),state.clone());
         if prior.get(&id)!=Some(&state) {
-            let entry = joined.entry(room.to_owned()).or_insert_with(||json!({}));
-            entry["account_data"] = json!({"events":[{"type":"m.fully_read","content":content}]});
+            fully_read = Some(json!({"type":"m.fully_read","content":content}));
         }
     }
+    if !include_receipts { return Ok((None,fully_read)); }
     let mut visible = json!({});
     for (user,kinds) in receipts {
         let mxid = app.user_id(&user);
@@ -119,14 +135,9 @@ pub(super) async fn sync(app: &App,session: &Session,room: &str,prior: &typing::
             visible[&receipt.event_id][&kind][&mxid] = json!({"ts":receipt.ts});
         }
     }
-    if visible.as_object().is_none_or(|value|value.is_empty()) { return Ok(()); }
+    if visible.as_object().is_none_or(|value|value.is_empty()) { return Ok((None,fully_read)); }
     let id = typing::marker(&format!("receipts:{room}"));
     let state = typing::marker(&visible.to_string());
     next.insert(id.clone(),state.clone());
-    if prior.get(&id)==Some(&state) { return Ok(()); }
-    let entry = joined.entry(room.to_owned()).or_insert_with(||json!({}));
-    let events = &mut entry["ephemeral"]["events"];
-    if events.is_null() { *events = json!([]); }
-    events.as_array_mut().ok_or_else(unavailable)?.push(json!({"type":"m.receipt","content":visible}));
-    Ok(())
+    Ok(((prior.get(&id)!=Some(&state)).then(||json!({"type":"m.receipt","content":visible})),fully_read))
 }
