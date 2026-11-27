@@ -174,6 +174,13 @@ pub(super) async fn sync(State(app): State<Arc<App>>,headers: HeaderMap,query: s
             let mut response = json!({"count":matching.len(),"ops":ops});
             let version = typing::marker(&response.to_string());
             if prior.lists.get(name)==Some(&version) { response["ops"] = json!([]); }
+            else if prior.lists.contains_key(name) {
+                let ops = response["ops"].as_array_mut().ok_or_else(unavailable)?;
+                for &[first,last] in &list.ranges {
+                    let tail = matching.len().max(first);
+                    if tail<=last { ops.push(json!({"op":"INVALIDATE","range":[tail,last]})); }
+                }
+            }
             next.lists.insert(name.clone(),version);
             list_results.insert(name.clone(),response);
             windows.insert(name.clone(),configured.into_iter().cloned().collect());
