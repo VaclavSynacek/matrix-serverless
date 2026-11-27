@@ -70,6 +70,9 @@ resource "aws_instance" "builder" {
   iam_instance_profile                 = aws_iam_instance_profile.builder.name
   instance_initiated_shutdown_behavior = "stop"
   user_data_replace_on_change          = true
+  # A stopped session builder has no current public IP; provider refresh can
+  # represent that as false. Preserve the instance and its warm Cargo cache.
+  lifecycle { ignore_changes = [ami, associate_public_ip_address] }
   metadata_options { http_tokens = "required" }
   root_block_device {
     volume_size = var.session_builder ? 40 : 24
