@@ -486,6 +486,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn compact_position_round_trips_full_room_roster() {
+        let server = format!("{}.example.org","a".repeat(60));
+        let mut pos = Position::default();
+        for seq in 0..=rooms::ROOM_LIMIT {
+            let room = format!("!{}-{seq}:{server}","a".repeat(43));
+            pos.joined.insert(room.clone(),seq as u64);
+            pos.direct.insert(room.clone(),true);
+            pos.room_configs.insert(room.clone(),"c".repeat(22));
+            pos.timeline_limits.insert(room.clone(),50);
+            pos.join_generations.insert(room.clone(),"g".repeat(22));
+            pos.typing.insert(typing::marker(&room),"t".repeat(22));
+            for kind in ["receipt","marker"] { pos.receipts.insert(typing::marker(&format!("{kind}:{room}")),"r".repeat(22)); }
+        }
+        for n in 0..16 { pos.lists.insert(format!("{n:02}{}","l".repeat(62)),"s".repeat(22)); }
+        let expected = serde_json::to_vec(&pos).unwrap();
+        pos.compact(&server);
+        let wire = B64.encode(serde_json::to_vec(&pos).unwrap());
+        assert!(wire.len()+50<=12500);
+        let mut decoded: Position = serde_json::from_slice(&B64.decode(wire).unwrap()).unwrap();
+        decoded.expand(&server);
+        assert_eq!(serde_json::to_vec(&decoded).unwrap(),expected);
+    }
+
+    #[test]
     fn wildcard_state_keeps_only_requested_members() {
         let rules = [("*".into(),"*".into()),("m.room.member".into(),"$LAZY".into()),("m.room.member".into(),"$ME".into())];
         let own = "@me:local";
