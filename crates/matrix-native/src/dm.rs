@@ -282,25 +282,48 @@ async fn state_all(State(app): State<Arc<App>>, headers: HeaderMap, Path(room): 
 }
 
 #[derive(Deserialize)]
-struct MemberQuery { membership: Option<String>, not_membership: Option<String> }
+struct MemberQuery { at: Option<String>, membership: Option<String>, not_membership: Option<String> }
 
 async fn members(State(app): State<Arc<App>>, headers: HeaderMap, Path(room): Path<String>, Query(query): Query<MemberQuery>) -> Result<Json<Value>> {
     let session = app.auth(&headers).await?;
-    let (_,experimental) = rooms::authorized_partition(&app,&session,&room).await?;
+    let (partition,experimental) = rooms::authorized_partition(&app,&session,&room).await?;
+    let at = query.at.as_deref().map(|token|history_boundary(&app,&session,&room,experimental,token)).transpose()?;
+    if let Some(at) = at { if at>app.head(&partition).await? { return Err(invalid()); } }
+    let events = if !experimental { fixture_members(&app) }
+        else if let Some(at) = at { rooms::membership_snapshot(&app,&room,&partition,at).await? }
+        else { rooms::members(&app,&session,&room).await? };
+    // When both are supplied, Matrix combines the inclusion and exclusion with OR.
     let mut chunk = Vec::new();
-    {
-        let events = if experimental { rooms::members(&app,&session,&room).await? } else {
-            room_state(&app).into_iter().filter(|event| event["type"] == "m.room.member").collect()
-        };
-        for mut event in events {
-            let status = event["content"]["membership"].as_str();
-            if query.membership.as_deref().is_some_and(|required|status!=Some(required))
-                || query.not_membership.as_deref().is_some_and(|excluded|status==Some(excluded)) { continue; }
-            event["room_id"] = json!(&room);
-            chunk.push(event);
-        }
+    for mut event in events {
+        let status = event["content"]["membership"].as_str();
+        if (query.membership.is_some() || query.not_membership.is_some())
+            && !query.membership.as_deref().is_some_and(|required|status==Some(required))
+            && !query.not_membership.as_deref().is_some_and(|excluded|status!=Some(excluded)) { continue; }
+        event["room_id"] = json!(&room);
+        chunk.push(event);
     }
+    app.auth(&headers).await?;
+    if experimental { rooms::authorized_partition(&app,&session,&room).await?; }
     Ok(Json(json!({"chunk":chunk})))
+}
+
+fn fixture_members(app: &App) -> Vec<Value> {
+    room_state(app).into_iter().filter(|event|event["type"]=="m.room.member").collect()
+}
+
+async fn joined_members(State(app): State<Arc<App>>,headers: HeaderMap,Path(room): Path<String>) -> Result<Json<Value>> {
+    let session = app.auth(&headers).await?;
+    let (_,experimental) = rooms::authorized_partition(&app,&session,&room).await?;
+    let events = if experimental { rooms::members(&app,&session,&room).await? } else { fixture_members(&app) };
+    let mut joined = serde_json::Map::new();
+    for event in events {
+        if event["content"]["membership"]!="join" { continue; }
+        let id = event["state_key"].as_str().ok_or_else(unavailable)?;
+        joined.insert(id.to_owned(),json!({"display_name":event["content"]["displayname"],"avatar_url":event["content"]["avatar_url"]}));
+    }
+    app.auth(&headers).await?;
+    if experimental { rooms::authorized_partition(&app,&session,&room).await?; }
+    Ok(Json(json!({"joined":joined})))
 }
 
 async fn state_content(app: &App, session: &Session,room: &str,kind: &str, key: &str) -> Result<Json<Value>> {
@@ -429,6 +452,12 @@ fn history_position(app: &App,session: &Session,room: &str,experimental: bool,to
     if experimental { positions.get(room).copied().ok_or_else(invalid) } else { Ok(seq) }
 }
 
+fn history_boundary(app: &App,session: &Session,room: &str,experimental: bool,token: &str) -> Result<u64> {
+    let backward = if experimental {format!("back:{room}")} else {"back".into()};
+    session.parse(&backward,token).or_else(|_|session.parse(&format!("forward:{room}"),token))
+        .or_else(|_|history_position(app,session,room,experimental,token))
+}
+
 #[derive(Deserialize)]
 struct Messages { from: Option<String>, to: Option<String>, dir: String, limit: Option<u64>, filter: Option<String> }
 async fn messages(State(app): State<Arc<App>>, headers: HeaderMap, Path(room): Path<String>, Query(query): Query<Messages>) -> Result<Json<Value>> {
@@ -440,9 +469,7 @@ async fn messages(State(app): State<Arc<App>>, headers: HeaderMap, Path(room): P
     } else { "back".into() };
     let head = app.head(&partition).await?;
     // Both directions describe the same gap between events.
-    let other_scope = if backwards { format!("forward:{room}") } else if experimental {format!("back:{room}")} else {"back".into()};
-    let position = |token: &str| session.parse(&scope,token).or_else(|_|session.parse(&other_scope,token))
-        .or_else(|_|history_position(&app,&session,&room,experimental,token));
+    let position = |token: &str| history_boundary(&app,&session,&room,experimental,token);
     let from = query.from.as_deref().map(position).transpose()?.unwrap_or(if backwards {head} else {0});
     let to = query.to.as_deref().map(position).transpose()?.unwrap_or(if backwards {0} else {head});
     if from>head || to>head { return Err(invalid()); }
@@ -577,6 +604,7 @@ pub(crate) fn router(table: String, server: String) -> Router {
         .route("/rooms/{room}/receipt/{kind}/{event}",axum::routing::post(receipts::set))
         .route("/rooms/{room}/read_markers",axum::routing::post(receipts::set_markers))
         .route("/rooms/{room}/members", get(members))
+        .route("/rooms/{room}/joined_members",get(joined_members))
         .route("/rooms/{room}/state", get(state_all))
         .route("/rooms/{room}/state/{kind}", state_route.clone())
         .route("/rooms/{room}/state/{kind}/", state_route)

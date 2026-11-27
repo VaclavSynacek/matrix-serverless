@@ -517,17 +517,28 @@ pub(super) async fn state_at(app: &App,room: &RoomId,seq: u64) -> Result<Vec<Val
     if !has_state_history(app,&pk).await? {
         return Err(Error(StatusCode::NOT_IMPLEMENTED,"M_UNRECOGNIZED","Room predates the historical state index"));
     }
-    let mut state_keys = ["m.room.create","m.room.join_rules","m.room.power_levels","m.room.encryption","m.room.name","m.room.topic"]
-        .into_iter().map(|kind|(kind,String::new())).collect::<Vec<_>>();
-    for row in &membership_rows(app,room).await? {
-        let user = text(row,"sk").ok_or_else(unavailable)?;
-        state_keys.push(("m.room.member",app.user_id(user)));
-    }
-    let mut result = Vec::new();
-    for (kind,state_key) in state_keys {
-        if let Some(event) = state_event_at(app,&pk,kind,&state_key,seq).await? { result.push(event); }
+    let mut result = membership_at(app,room,&pk,seq).await?;
+    for kind in ["m.room.create","m.room.join_rules","m.room.power_levels","m.room.encryption","m.room.name","m.room.topic"] {
+        if let Some(event) = state_event_at(app,&pk,kind,"",seq).await? { result.push(event); }
     }
     Ok(result)
+}
+
+async fn membership_at(app: &App,room: &RoomId,pk: &str,seq: u64) -> Result<Vec<Value>> {
+    let mut result = Vec::new();
+    for row in &membership_rows(app,room).await? {
+        let id = app.user_id(text(row,"sk").ok_or_else(unavailable)?);
+        if let Some(event) = state_event_at(app,pk,"m.room.member",&id,seq).await? { result.push(event); }
+    }
+    Ok(result)
+}
+
+pub(super) async fn membership_snapshot(app: &App,room: &str,pk: &str,seq: u64) -> Result<Vec<Value>> {
+    if !has_state_history(app,pk).await? {
+        return Err(Error(StatusCode::NOT_IMPLEMENTED,"M_UNRECOGNIZED","Room predates the historical state index"));
+    }
+    let id = RoomId::parse(room).map_err(|_|invalid())?;
+    membership_at(app,&id,pk,seq).await
 }
 
 pub(super) async fn state(app: &App, session: &Session, room: &str) -> Result<Vec<Value>> {
