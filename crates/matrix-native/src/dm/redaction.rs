@@ -1,4 +1,4 @@
-//! Local redaction of encrypted message events in version-6 private rooms.
+//! Local redaction of encrypted messages and reactions in version-6 private rooms.
 use super::*;
 use ruma_common::{EventId,RoomId};
 
@@ -21,7 +21,7 @@ pub(super) async fn redact(State(app): State<Arc<App>>,headers: HeaderMap,Path((
             return Ok(Json(json!({"event_id":text(&row,"event_id").ok_or_else(unavailable)?})));
         }
         let (seq,original) = indexed_event(&app,&session,&partition,&target).await?;
-        if original["type"]!="m.room.encrypted" || original.get("state_key").is_some() { return Err(invalid()); }
+        if !matches!(original["type"].as_str(),Some("m.room.encrypted" | "m.reaction")) || original.get("state_key").is_some() { return Err(invalid()); }
         let permission = rooms::can_redact(&app,&partition,&session.user,original["sender"]==sender).await?;
         let event = json!({"type":"m.room.redaction","event_id":id,"sender":sender,"redacts":target,
             "content":body.reason.as_ref().map_or_else(||json!({}),|reason|json!({"reason":reason})),"origin_server_ts":now_ms()});

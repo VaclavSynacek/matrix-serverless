@@ -1028,6 +1028,22 @@ try {
       const redactionDelta = (await request(`/sync?since=${encodeURIComponent(preRedaction)}`,{token:bob})).rooms.join[newRoom].timeline.events;
       assert.deepEqual(redactionDelta.map(e=>[e.type,e.redacts]),[['m.room.redaction',target.event_id]]);
       const memberMessage = await encryptedSend(bob,'moderation-target','moderator may remove');
+      const react = (token,id,txn,status=200,extra={}) => request(`${path}/send/m.reaction/${txn}`,{method:'PUT',token,status,
+        body:{'m.relates_to':{rel_type:'m.annotation',event_id:id,key:'👍'},...extra}});
+      await react(bob,target.event_id,'react-to-redacted',400);
+      await react(bob,results[0].event_id,'react-to-other-room',404);
+      await react(bob,memberMessage.event_id,'react-with-body',400,{body:'plaintext is not a reaction'});
+      await request(`${trustedPath}/send/m.reaction/react-as-outsider`,{method:'PUT',token:current,status:403,
+        body:{'m.relates_to':{rel_type:'m.annotation',event_id:memberMessage.event_id,key:'👍'}}});
+      const reactionCursor = (await request('/sync',{token:alice})).next_batch;
+      const [reaction,replayReaction] = await Promise.all([react(bob,memberMessage.event_id,'reaction'),react(bob,memberMessage.event_id,'reaction')]);
+      assert.deepEqual(reaction,replayReaction);
+      const reactionDelta = (await request(`/sync?since=${encodeURIComponent(reactionCursor)}`,{token:alice})).rooms.join[newRoom].timeline.events;
+      assert.deepEqual(reactionDelta.map(e=>[e.event_id,e.type,e.content['m.relates_to']]),[[reaction.event_id,'m.reaction',
+        {rel_type:'m.annotation',event_id:memberMessage.event_id,key:'👍'}]]);
+      await redact(bob,reaction.event_id,'remove-reaction');
+      assert.deepEqual((await getEvent(alice,reaction.event_id)).content,{});
+      console.log('PASS: encrypted rooms deliver scoped reactions and let senders remove them');
       await redact(alice,memberMessage.event_id,'moderate');
       assert.deepEqual((await context(bob,memberMessage.event_id,0)).event.content,{});
       console.log('PASS: authorized message redaction is transactional, idempotent and visible in sync and history');

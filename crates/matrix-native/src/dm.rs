@@ -14,6 +14,7 @@ mod timestamp;
 mod sliding;
 mod verification;
 mod redaction;
+mod reactions;
 
 use argon2::{Argon2, PasswordHash, PasswordVerifier};
 use aws_sdk_dynamodb::{Client, types::{AttributeValue as Av, Put, TransactWriteItem, Update}};
@@ -218,7 +219,8 @@ async fn send(State(app): State<Arc<App>>, headers: HeaderMap, Path((room, kind,
     // strings without declaring application/json. Limit the exception to them.
     if !is_json && !control { return Err(unsupported()); }
     let bounded_string = |field: &str, limit| content[field].as_str().is_some_and(|value| !value.is_empty() && value.len() <= limit);
-    let valid_content = if control { true } else if app.encrypted || experimental {
+    let reaction = experimental && kind=="m.reaction";
+    let valid_content = if control || reaction { true } else if app.encrypted || experimental {
         kind == "m.room.encrypted" && content["algorithm"] == "m.megolm.v1.aes-sha2"
             && bounded_string("ciphertext", 7800) && bounded_string("session_id", 128)
             && content.get("body").is_none()
@@ -237,11 +239,12 @@ async fn send(State(app): State<Arc<App>>, headers: HeaderMap, Path((room, kind,
         let head = app.head(&partition).await?;
         let seq = head.checked_add(1).ok_or_else(unavailable)?;
         let timestamp = now_ms();
+        let metadata = control || reaction;
         let update = Update::builder().table_name(&app.table).set_key(Some(key(&partition,"head")))
-            .update_expression(if control {"SET seq = :next"} else {"SET seq = :next, bump_stamp = :bump"})
+            .update_expression(if metadata {"SET seq = :next"} else {"SET seq = :next, bump_stamp = :bump"})
             .condition_expression(if head == 0 { "attribute_not_exists(pk)" } else { "seq = :old" })
             .expression_attribute_values(":next", number(seq));
-        let update = if control { update } else { update.expression_attribute_values(":bump",number(timestamp)) };
+        let update = if metadata { update } else { update.expression_attribute_values(":bump",number(timestamp)) };
         let update = if head == 0 { update } else { update.expression_attribute_values(":old",number(head)) };
         let mut event = key(&partition, &event_key(seq));
         let payload = json!({"type":kind,"content":content,"event_id":event_id,"sender":app.user_id(&session.user),"origin_server_ts":timestamp});
@@ -259,6 +262,7 @@ async fn send(State(app): State<Arc<App>>, headers: HeaderMap, Path((room, kind,
             .transact_items(receipts::index_action(&app,&partition,&event_id,seq)?);
         if experimental {
             let id = ruma_common::RoomId::parse(room.as_str()).map_err(|_|invalid())?;
+            if reaction { request = request.transact_items(reactions::authorize(&app,&session,&partition,&content).await?); }
             if control {
                 for action in verification::authorize(&app,&session,&id,&partition,&kind,&content).await? {
                     request = request.transact_items(action);
