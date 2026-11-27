@@ -24,7 +24,19 @@
         "After waking the display, the Android lock-screen UI contained the rehearsal room notification."
       ],
       "not_verified": [
-        "Tap-through to the room: the emulator exited with code 139 during the attempt.",
+        "Tap-through to the room on this run: the visible emulator exited with code 139 during the attempt."
+      ]
+    },
+    "tap_through": {
+      "staged_source": "edb7226",
+      "verified": [
+        "Element X was backgrounded on a headless Android 14 Google Play emulator with the screen asleep and swipe keyguard showing before one fresh encrypted CLI message was sent.",
+        "Android posted an Element X notification with the exact decrypted message while the device remained asleep. After waking the screen, the rehearsal room notification was visible in Android System UI.",
+        "A tap on the lock-screen notification brought Element X to the foreground and opened the correct room, displaying the same freshly sent decrypted text.",
+        "The deployed client API allowed setting, reading and removing a room mute without sending a notification during the mute check."
+      ],
+      "not_verified": [
+        "Mute toggling through the Element X UI or suppression with a live muted send.",
         "PIN-protected lock screen, physical Android devices, and iOS."
       ]
     }
