@@ -202,6 +202,9 @@ try {
   assert.equal((await request(`${roomPath}/state/m.room.member/${encodeURIComponent('@alice:localhost')}`, { token: bob })).membership, 'join');
   await request(`/rooms/${encodeURIComponent('!other:localhost')}/state`, { token: bob, status: 403 });
   const initial = await request('/sync', { token: bob });
+  const rules = await request('/pushrules/',{token:bob});
+  assert.ok(rules.global.override.some(rule=>rule.rule_id==='.m.rule.master'));
+  assert.deepEqual(initial.account_data.events.find(event=>event.type==='m.push_rules').content,rules);
   assert.equal(initial.rooms.join[room].state.events.filter(e => e.type === 'm.room.member').length, 2);
   await request(`/sync?since=${initial.next_batch}`, { token: alice, status: 400 });
   const send = (token, txn, body, path = roomPath, status = 200) => request(`${path}/send/m.room.message/${txn}`, { method: 'PUT', token, body: { msgtype: 'm.text', body }, status });
@@ -274,6 +277,18 @@ try {
   const history = await request(`${roomPath}/messages?dir=b`, { token: alice });
   assert.deepEqual(history.chunk.map(e => e.content.body), ['hello Alice', 'hello Bob']);
   assert.equal(history.chunk[1].unsigned.transaction_id, 'a');
+  const filterPath = '/user/%40alice%3Alocalhost/filter';
+  const filterBody = {room:{timeline:{limit:1}}};
+  const filter = (await request(filterPath,{method:'POST',token:alice,body:filterBody})).filter_id;
+  assert.deepEqual(await request(`${filterPath}/${filter}`,{token:alice}),filterBody);
+  await request(`${filterPath}/${filter}`,{token:bob,status:403});
+  await request(`/sync?filter=${filter}`,{token:bob,status:404});
+  const filtered = (await request(`/sync?filter=${filter}`,{token:alice})).rooms.join[room].timeline;
+  assert.equal(filtered.limited,true);
+  assert.deepEqual(filtered.events.map(event=>event.content.body),['hello Alice']);
+  const older = await request(`${roomPath}/messages?dir=b&from=${encodeURIComponent(filtered.prev_batch)}`,{token:alice});
+  assert.deepEqual(older.chunk.map(event=>event.content.body),['hello Bob']);
+  console.log('PASS: private saved timeline filter, sync truncation and back-pagination');
   assert.ok(history.chunk.every(event => event.room_id === room));
   console.log('PASS: password login, private membership, concurrent send retry, durable sync across restart, two-way messages and history');
   if (managed) {

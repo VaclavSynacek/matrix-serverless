@@ -24,6 +24,17 @@ pub(super) async fn display_name(State(app): State<Arc<App>>, headers: HeaderMap
     profile(State(app),headers,Path(user)).await
 }
 
+pub(super) fn default_push_rules(app: &App,session: &Session) -> Result<Value> {
+    let id = UserId::parse(app.user_id(&session.user)).map_err(|_|unavailable())?;
+    let rules = ruma_common::push::Ruleset::server_default(&id);
+    Ok(json!({"global":rules}))
+}
+
+pub(super) async fn push_rules(State(app): State<Arc<App>>,headers: HeaderMap) -> Result<Json<Value>> {
+    let session = app.auth(&headers).await?;
+    Ok(Json(default_push_rules(&app,&session)?))
+}
+
 pub(super) async fn joined_rooms(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Json<Value>> {
     let session = app.auth(&headers).await?;
     let mut rooms = if member(&session.user) {

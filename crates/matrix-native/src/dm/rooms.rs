@@ -449,7 +449,7 @@ pub(super) async fn put_state(State(app): State<Arc<App>>, headers: HeaderMap, P
 
 pub(super) async fn state(app: &App, session: &Session, room: &str) -> Result<Vec<Value>> {
     authorized_partition(app,session,room).await?;
-    let (joined,_,_,_) = sync_snapshot(app,session,&Positions::new(),true).await?;
+    let (joined,_,_,_) = sync_snapshot(app,session,&Positions::new(),true,Some(0)).await?;
     joined.get(room).and_then(|entry| entry["state"]["events"].as_array()).cloned().ok_or_else(not_found)
 }
 
@@ -467,7 +467,7 @@ pub(super) fn decode(session: &Session, value: Option<&str>) -> Result<Positions
     Ok(positions)
 }
 
-pub(super) async fn sync_snapshot(app: &App, session: &Session, prior: &Positions, full: bool) -> Result<(serde_json::Map<String,Value>, serde_json::Map<String,Value>,serde_json::Map<String,Value>,Positions)> {
+pub(super) async fn sync_snapshot(app: &App, session: &Session, prior: &Positions, full: bool, timeline_limit: Option<u64>) -> Result<(serde_json::Map<String,Value>, serde_json::Map<String,Value>,serde_json::Map<String,Value>,Positions)> {
     let user = session.user.as_str();
     let mut positions = Positions::new();
     let mut joined = serde_json::Map::new();
@@ -481,7 +481,7 @@ pub(super) async fn sync_snapshot(app: &App, session: &Session, prior: &Position
             if since > head { return Err(invalid()); }
             positions.insert(room.to_string(),head);
             if !full && prior.contains_key(room.as_str()) && since == head { continue; }
-            let after = since.max(head.saturating_sub(8));
+            let after = since.max(head.saturating_sub(timeline_limit.unwrap_or(8).min(8)));
             Some((partition,head,since,after))
         } else { None };
         let state = read_room(app,&room).await?;
