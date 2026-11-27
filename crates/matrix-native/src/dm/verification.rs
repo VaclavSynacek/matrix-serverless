@@ -63,37 +63,35 @@ pub(super) async fn authorize(app: &App,session: &Session,room: &RoomId,partitio
         if now_ms()>=expires { return Err(forbidden()); }
         let sender = request["sender"].as_str().ok_or_else(unavailable)?;
         let recipient = request["content"]["to"].as_str().ok_or_else(unavailable)?;
+        if sender!=own && recipient!=own { return Err(forbidden()); }
+        let sk = format!("verification#{id}");
+        let claim = app.read(partition,&sk).await?;
+        if claim.as_ref().is_some_and(|row|row.get("declined").and_then(|value|value.as_bool().ok())==Some(&true)) {
+            return Err(forbidden());
+        }
+        let responder = claim.as_ref().and_then(|row|text(row,"device"));
+        let cancel = kind=="m.key.verification.cancel";
         let peer = if sender==own {
             // Other devices may observe an in-room request in sync, but they
             // cannot take over the initiating device's verification exchange.
             if request["content"]["from_device"]!=session.device { return Err(forbidden()); }
             recipient
-        } else if recipient==own {
-            let sk = format!("verification#{id}");
-            let claim = app.read(partition,&sk).await?;
-            let responder = claim.as_ref().and_then(|row|text(row,"device"));
+        } else {
             if responder.is_some_and(|device|device!=session.device) { return Err(forbidden()); }
-            if kind=="m.key.verification.ready" && responder.is_none() {
-                let put = Put::builder().table_name(&app.table)
-                    .set_item(Some({
-                        let mut row = key(partition,&sk);
-                        row.insert("device".into(),string(&session.device));
-                        row.insert("expires".into(),number(expires.div_ceil(1000)+CLAIM_TTL_BUFFER_SECS));
-                        row
-                    }))
-                    .condition_expression("attribute_not_exists(pk)").build().map_err(|_|unavailable())?;
-                actions.push(TransactWriteItem::builder().put(put).build());
-            } else if responder.is_none() && kind!="m.key.verification.cancel" {
-                return Err(forbidden());
-            } else if responder.is_none() {
-                // A decline may be sent before ready, but must not race a
-                // different device accepting the same request.
-                let check = aws_sdk_dynamodb::types::ConditionCheck::builder().table_name(&app.table)
-                    .set_key(Some(key(partition,&sk))).condition_expression("attribute_not_exists(pk)").build().map_err(|_|unavailable())?;
-                actions.push(TransactWriteItem::builder().condition_check(check).build());
-            }
             sender
-        } else { return Err(forbidden()); };
+        };
+        if responder.is_none() {
+            if !cancel && !(recipient==own && kind=="m.key.verification.ready") { return Err(forbidden()); }
+            // A pre-acceptance decline and a ready compete for the same row.
+            // Whichever commits first determines how later events are handled.
+            let mut row = key(partition,&sk);
+            if cancel { row.insert("declined".into(),Av::Bool(true)); }
+            else { row.insert("device".into(),string(&session.device)); }
+            row.insert("expires".into(),number(expires.div_ceil(1000)+CLAIM_TTL_BUFFER_SECS));
+            let put = Put::builder().table_name(&app.table).set_item(Some(row))
+                .condition_expression("attribute_not_exists(pk)").build().map_err(|_|unavailable())?;
+            actions.push(TransactWriteItem::builder().put(put).build());
+        }
         UserId::parse(peer).map_err(|_|unavailable())?
     };
     if peer.as_str()==own { return Err(invalid()); }
