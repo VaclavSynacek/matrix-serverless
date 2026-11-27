@@ -201,11 +201,22 @@ async fn whoami(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Json<
     Ok(Json(json!({"user_id":app.user_id(&session.user),"device_id":session.device,"is_guest":false})))
 }
 
-async fn send(State(app): State<Arc<App>>, headers: HeaderMap, Path((room, kind, txn)): Path<(String,String,String)>, Json(content): Json<Value>) -> Result<Json<Value>> {
+async fn send(State(app): State<Arc<App>>, headers: HeaderMap, Path((room, kind, txn)): Path<(String,String,String)>, body: axum::body::Bytes) -> Result<Json<Value>> {
     let session = app.auth(&headers).await?;
     let (partition, experimental) = rooms::authorized_partition(&app,&session,&room).await?;
-    let bounded_string = |field: &str, limit| content[field].as_str().is_some_and(|value| !value.is_empty() && value.len() <= limit);
+    let content_type = headers.get(axum::http::header::CONTENT_TYPE).and_then(|value|value.to_str().ok())
+        .and_then(|value|value.split(';').next()).unwrap_or_default().trim();
+    let is_json = content_type.eq_ignore_ascii_case("application/json")
+        || content_type.to_ascii_lowercase().strip_prefix("application/").is_some_and(|subtype|subtype.ends_with("+json"));
+    let sdk_control = experimental && (content_type.is_empty() || content_type.eq_ignore_ascii_case("text/plain"));
+    let unsupported = || Error(StatusCode::UNSUPPORTED_MEDIA_TYPE,"M_BAD_JSON","Expected a JSON event body");
+    if !is_json && !sdk_control { return Err(unsupported()); }
+    let content: Value = serde_json::from_slice(&body).map_err(|_|Error(StatusCode::BAD_REQUEST,"M_BAD_JSON","Invalid JSON event body"))?;
     let control = experimental && verification::is_control(&kind,&content);
+    // Some Matrix SDK releases serialize room verification messages to JSON
+    // strings without declaring application/json. Limit the exception to them.
+    if !is_json && !control { return Err(unsupported()); }
+    let bounded_string = |field: &str, limit| content[field].as_str().is_some_and(|value| !value.is_empty() && value.len() <= limit);
     let valid_content = if control { true } else if app.encrypted || experimental {
         kind == "m.room.encrypted" && content["algorithm"] == "m.megolm.v1.aes-sha2"
             && bounded_string("ciphertext", 7800) && bounded_string("session_id", 128)

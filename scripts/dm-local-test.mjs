@@ -931,6 +931,11 @@ try {
       await verify(alice,'m.room.message','verification-spoof',{...verification,from_device:bobInfo.device_id},400);
       await verify(alice,'m.room.message','verification-outsider',{...verification,to:'@charlie:localhost'},403);
       const savedRequest = await verify(alice,'m.room.message','verification-request',verification);
+      const mislabeled = await fetch(`${base}${api}${trustedPath}/send/m.room.encrypted/non-json`,{method:'PUT',
+        headers:{authorization:`Bearer ${alice}`,'content-type':'text/plain'},
+        body:JSON.stringify({algorithm:'m.megolm.v1.aes-sha2',session_id:'test',ciphertext:'opaque'}),signal:AbortSignal.timeout(10000)});
+      assert.equal(mislabeled.status,415);
+      await mislabeled.body?.cancel();
       const ready = {from_device:bobInfo.device_id,methods:['m.sas.v1'],'m.relates_to':{rel_type:'m.reference',event_id:savedRequest.event_id}};
       await verify(bob,'m.key.verification.ready','verification-wrong-room',ready,404,path);
       await verify(bob,'m.key.verification.ready','verification-invalid-relation',{...ready,'m.relates_to':{...ready['m.relates_to'],rel_type:'m.annotation'}},400);
@@ -1104,6 +1109,22 @@ try {
     assert.deepEqual(next.rooms.join[encryptedRoom].timeline.events.map(e => [e.type,e.content]),[['m.room.encrypted',ciphertext]]);
     console.log('PASS: encrypted fixture exposes separate room state, rejects plaintext and persists opaque ciphertext');
   }
+  if (process.argv.includes('--sdk-sas')) {
+    if (!experimentalRooms) throw Error('--sdk-sas requires --experimental-rooms');
+    await stop();
+    disableFixture = true;
+    table = 'matrix-sas-test';
+    createTable();
+    for (const user of ['alice','bob']) seed(user,hashes[user]);
+    await start();
+    const alice = {...await login('alice',passwords.alice),password:passwords.alice};
+    const bob = {...await login('bob',passwords.bob),password:passwords.bob};
+    const {room_id:room} = await request('/createRoom',{method:'POST',token:alice.access_token,body:{preset:'trusted_private_chat',invite:[bob.user_id]}});
+    await request(`/join/${encodeURIComponent(room)}`,{method:'POST',token:bob.access_token,body:{}});
+    const {verifySas} = await import('../tests/recovery/verify-sas.mjs');
+    await verifySas({base,room,alice,bob});
+    disableFixture = false;
+  }
   if (process.argv.includes('--sdk-recovery')) {
     await stop();
     encrypted = true;
@@ -1175,4 +1196,4 @@ try {
 }
 // The SDK can leave a background timer after stopClient. This is a one-shot
 // check; exit only after assertions and fixture cleanup have completed.
-if (process.argv.includes('--sdk-recovery')) process.exit(process.exitCode ?? 0);
+if (process.argv.includes('--sdk-recovery') || process.argv.includes('--sdk-sas')) process.exit(process.exitCode ?? 0);
