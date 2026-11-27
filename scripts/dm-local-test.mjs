@@ -967,6 +967,15 @@ try {
       await verify(alice,'m.key.verification.done','verification-done-after-cancel',{'m.relates_to':ready['m.relates_to']},403);
       await verify(bob,'m.key.verification.key','verification-key-after-cancel',{key:'ignored','m.relates_to':ready['m.relates_to']},403);
       console.log('PASS: a cancelled verification cannot continue, and transaction retries are idempotent');
+      const completed = await verify(alice,'m.room.message','verification-complete-request',verification);
+      const done = {'m.relates_to':{rel_type:'m.reference',event_id:completed.event_id}};
+      await verify(bob,'m.key.verification.ready','verification-complete-ready',{...ready,...done});
+      const aliceDone = await verify(alice,'m.key.verification.done','verification-done-alice',done);
+      await verify(alice,'m.key.verification.done','verification-done-alice-again',done,403);
+      await verify(bob,'m.key.verification.done','verification-done-bob',done);
+      assert.deepEqual(await verify(alice,'m.key.verification.done','verification-done-alice',done),aliceDone);
+      await verify(bob,'m.key.verification.cancel','verification-cancel-completed',{...cancel,...done},403);
+      console.log('PASS: both devices must finish verification before the exchange is closed');
       const privatePk = `private#${trusted}`;
       const readRow = sk => JSON.parse(aws('get-item','--table-name',table,'--consistent-read','--key',JSON.stringify({pk:{S:privatePk},sk:{S:sk}}))).Item;
       const claim = readRow(`verification#${race.event_id}`);
@@ -985,7 +994,7 @@ try {
         await verify(bob,'m.key.verification.start','invalid-qr-secret',{...qrStart,secret},400);
       }
       await verify(bob,'m.key.verification.start','invalid-qr-device',{...qrStart,from_device:aliceInfo.device_id,secret:'AQIDBAUGBwg'},400);
-      const wire = (await request(`${trustedPath}/messages?dir=b`,{token:alice})).chunk;
+      const wire = (await request(`${trustedPath}/messages?dir=b&limit=50`,{token:alice})).chunk;
       assert.deepEqual(wire.find(e=>e.event_id===savedReady.event_id).content,ready);
       console.log('PASS: in-room key verification controls are delivered and bound to local parties, device and room');
       await stop(); disableFixture = true; await start();

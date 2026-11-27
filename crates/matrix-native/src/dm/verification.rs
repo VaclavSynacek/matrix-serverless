@@ -66,8 +66,8 @@ pub(super) async fn authorize(app: &App,session: &Session,room: &RoomId,partitio
         if sender!=own && recipient!=own { return Err(forbidden()); }
         let sk = format!("verification#{id}");
         let claim = app.read(partition,&sk).await?;
-        if claim.as_ref().is_some_and(|row|["declined","cancelled"].iter().any(|field|
-            row.get(*field).and_then(|value|value.as_bool().ok())==Some(&true))) {
+        if claim.as_ref().is_some_and(|row|["declined","cancelled"].iter().any(|field|row.contains_key(*field))
+            || (row.contains_key("initiator_done") && row.contains_key("responder_done"))) {
             return Err(forbidden());
         }
         let responder = claim.as_ref().and_then(|row|text(row,"device"));
@@ -93,12 +93,17 @@ pub(super) async fn authorize(app: &App,session: &Session,room: &RoomId,partitio
                 .condition_expression("attribute_not_exists(pk)").build().map_err(|_|unavailable())?;
             actions.push(TransactWriteItem::builder().put(put).build());
         } else if let Some(device) = responder {
-            // Once accepted, order every event against cancellation using the
-            // same row. A failed conditional write is retried and reauthorized.
-            let condition = "device = :device AND attribute_not_exists(cancelled)";
-            if cancel {
+            // Order every accepted event against cancellation and completion
+            // using the same row. Neither side alone can close a completed exchange.
+            let condition = "device = :device AND attribute_not_exists(cancelled) AND (attribute_not_exists(initiator_done) OR attribute_not_exists(responder_done))";
+            let done_field = if sender==own {"initiator_done"} else {"responder_done"};
+            let done = kind=="m.key.verification.done";
+            if cancel || done {
+                if done && claim.as_ref().is_some_and(|row|row.contains_key(done_field)) { return Err(forbidden()); }
+                let field = if cancel {"cancelled"} else {done_field};
+                let condition = format!("{condition} AND attribute_not_exists(#terminal)");
                 let update = Update::builder().table_name(&app.table).set_key(Some(key(partition,&sk)))
-                    .condition_expression(condition).update_expression("SET cancelled = :yes")
+                    .condition_expression(condition).update_expression("SET #terminal = :yes").expression_attribute_names("#terminal",field)
                     .expression_attribute_values(":device",string(device)).expression_attribute_values(":yes",Av::Bool(true))
                     .build().map_err(|_|unavailable())?;
                 actions.push(TransactWriteItem::builder().update(update).build());
