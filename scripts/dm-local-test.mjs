@@ -640,7 +640,13 @@ try {
       assert.equal((await request('/sync',{token:current})).rooms.join[newRoom],undefined);
       console.log('PASS: kick, ban, unban, re-invite and leave; removed members lose send, history and peer-key access');
       await request(`${path}/state/m.room.name`,{method:'PUT',token:alice,body:{name:''}});
+      const avatar = {url:'mxc://localhost/test-avatar',info:{w:48,h:48,mimetype:'image/png'}};
+      await updateState(alice,'m.room.avatar',{url:'https://example.org/test-avatar'},400);
+      await updateState(bob,'m.room.avatar',avatar,403);
+      const avatarSet = await updateState(alice,'m.room.avatar',avatar);
       await invite(alice,'@charlie:localhost');
+      const avatarPreview = (await request('/sync',{token:current})).rooms.invite[newRoom].invite_state.events.find(e=>e.type==='m.room.avatar');
+      assert.deepEqual(avatarPreview,{type:'m.room.avatar',state_key:'',sender:'@alice:localhost',content:avatar});
       const summaryFilter = encodeURIComponent(JSON.stringify({room:{timeline:{limit:0},state:{lazy_load_members:true}}}));
       const namedSync = await request(`/sync?filter=${summaryFilter}`,{token:bob});
       const untitled = namedSync.rooms.join[newRoom];
@@ -652,6 +658,11 @@ try {
       assert.equal(updated.summary['m.joined_member_count'],3);
       assert.equal(updated.summary['m.invited_member_count'],0);
       console.log('PASS: unnamed-room naming members survive lazy sync and membership counts update');
+      await updateState(alice,'m.room.avatar',{});
+      assert.deepEqual(await request(`${path}/state/m.room.avatar`,{token:bob}),{});
+      const pastAvatar = (await context(bob,avatarSet.event_id,0)).state.find(e=>e.type==='m.room.avatar');
+      assert.deepEqual(pastAvatar.content,avatar);
+      console.log('PASS: room avatar authorization, invite preview, removal and historical state');
     }
     const other = (await login('charlie',reset)).access_token;
     const newPassword = randomBytes(24).toString('base64url');

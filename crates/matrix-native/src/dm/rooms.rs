@@ -422,6 +422,16 @@ pub(super) async fn members(app: &App, session: &Session, room: &str) -> Result<
     membership_rows(app,&id).await?.iter().map(|row| member_event(app,&id,text(row,"sk").ok_or_else(unavailable)?,origin,row)).collect()
 }
 
+fn room_avatar_valid(content: &Value) -> bool {
+    let Some(fields) = content.as_object() else { return false; };
+    let valid_uri = |value: &Value| value.as_str().is_some_and(|uri| uri.len()<=512 && <&ruma_common::MxcUri>::from(uri).validate().is_ok());
+    content.to_string().len()<=2048
+        && fields.keys().all(|key|matches!(key.as_str(),"url" | "info"))
+        && fields.get("url").is_none_or(valid_uri)
+        && fields.get("info").is_none_or(|value|value.as_object().is_some_and(|info|
+            info.get("thumbnail_url").is_none_or(valid_uri)))
+}
+
 pub(super) async fn put_state(State(app): State<Arc<App>>, headers: HeaderMap, Path((room,kind)): Path<(String,String)>, Json(content): Json<Value>) -> Result<Json<Value>> {
     let session = app.auth(&headers).await?;
     let (_,experimental) = authorized_partition(&app,&session,&room).await?;
@@ -432,6 +442,10 @@ pub(super) async fn put_state(State(app): State<Arc<App>>, headers: HeaderMap, P
             let (field,limit) = if kind=="m.room.name" { ("name",255) } else { ("topic",1024) };
             if !content.get(field).and_then(Value::as_str).is_some_and(|s|s.len()<=limit) { return Err(invalid()); }
             Some(field)
+        },
+        "m.room.avatar" => {
+            if !room_avatar_valid(&content) { return Err(invalid()); }
+            None
         },
         "m.room.power_levels" => {
             let users = content.get("users").and_then(Value::as_object).ok_or_else(invalid)?;
@@ -444,7 +458,7 @@ pub(super) async fn put_state(State(app): State<Arc<App>>, headers: HeaderMap, P
         },
         _ => return Err(forbidden()),
     };
-    if content.as_object().is_none_or(|data|data.len()!=1) { return Err(invalid()); }
+    if kind!="m.room.avatar" && content.as_object().is_none_or(|data|data.len()!=1) { return Err(invalid()); }
     let pk = room_partition(&room);
     let event_id = format!("${}",random()?);
     for _ in 0..5 {
@@ -520,7 +534,7 @@ pub(super) async fn state_at(app: &App,room: &RoomId,seq: u64) -> Result<Vec<Val
         return Err(Error(StatusCode::NOT_IMPLEMENTED,"M_UNRECOGNIZED","Room predates the historical state index"));
     }
     let mut result = membership_at(app,room,&pk,seq).await?;
-    for kind in ["m.room.create","m.room.join_rules","m.room.power_levels","m.room.encryption","m.room.name","m.room.topic"] {
+    for kind in ["m.room.create","m.room.join_rules","m.room.power_levels","m.room.encryption","m.room.name","m.room.topic","m.room.avatar"] {
         if let Some(event) = state_event_at(app,&pk,kind,"",seq).await? { result.push(event); }
     }
     Ok(result)
@@ -644,6 +658,9 @@ pub(super) async fn sync_snapshot(app: &App, session: &Session, prior: &Position
             let mut content = invite["content"].clone();
             if state.is_direct { content["is_direct"] = json!(true); }
             events.push(json!({"type":"m.room.member","state_key":mxid,"sender":invite["sender"],"content":content}));
+            if let Some(avatar) = state.metadata_events.get("m.room.avatar").filter(|event|event["content"]["url"].is_string()) {
+                events.push(json!({"type":"m.room.avatar","state_key":"","sender":avatar["sender"],"content":avatar["content"]}));
+            }
             // Keep the persisted invite ID for sync deduplication, not in the stripped state.
             invited.insert(room.to_string(),json!({"invite_state":{"events":events},"invite_id":invite["event_id"]}));
         } else if let Some((partition,head,since,after)) = cursor {
