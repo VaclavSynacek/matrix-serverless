@@ -181,6 +181,7 @@ pub(super) async fn sync(State(app): State<Arc<App>>,headers: HeaderMap,query: s
     let e2ee = body.extensions.e2ee.as_ref().is_some_and(|ext|ext.enabled);
     let own = app.user_id(&session.user);
     let deadline = tokio::time::Instant::now()+Duration::from_millis(query.timeout.unwrap_or(0).min(5000));
+    let mut membership_retries = 0;
     loop {
         let mut next = Position::default();
         let mut result = serde_json::Map::new();
@@ -426,6 +427,14 @@ pub(super) async fn sync(State(app): State<Arc<App>>,headers: HeaderMap,query: s
             }
         }
         if receipt_ext.is_some() { extensions.insert("receipts".into(),json!({"rooms":room_receipts})); }
+        // Lists and scoped extensions must agree with the same membership
+        // snapshot. Discard the whole projection if a join, kick or invitation
+        // raced with the reads rather than signing a partially visible result.
+        if member_rooms!=rooms::list(&app,&session.user).await? {
+            membership_retries += 1;
+            if membership_retries>=3 { return Err(unavailable()); }
+            continue;
+        }
         app.auth(&headers).await?;
         let now = tokio::time::Instant::now();
         if query.pos.is_none() || next!=prior || inbox_ready || now>=deadline {
