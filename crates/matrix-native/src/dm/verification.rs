@@ -55,7 +55,13 @@ pub(super) async fn authorize(app: &App,session: &Session,room: &RoomId,partitio
         if request["type"]!="m.room.message" || request["content"]["msgtype"]!="m.key.verification.request" { return Err(invalid()); }
         let sender = request["sender"].as_str().ok_or_else(unavailable)?;
         let recipient = request["content"]["to"].as_str().ok_or_else(unavailable)?;
-        UserId::parse(if sender==own { recipient } else if recipient==own { sender } else { return Err(forbidden()); }).map_err(|_|unavailable())?
+        let peer = if sender==own {
+            // Other devices may observe an in-room request in sync, but they
+            // cannot take over the initiating device's verification exchange.
+            if request["content"]["from_device"]!=session.device { return Err(forbidden()); }
+            recipient
+        } else if recipient==own { sender } else { return Err(forbidden()); };
+        UserId::parse(peer).map_err(|_|unavailable())?
     };
     if peer.as_str()==own { return Err(invalid()); }
     let user = rooms::account_localpart(app,&peer)?;

@@ -940,6 +940,10 @@ try {
       await verify(bob,'m.key.verification.ready','verification-wrong-room',ready,404,path);
       await verify(bob,'m.key.verification.ready','verification-invalid-relation',{...ready,'m.relates_to':{...ready['m.relates_to'],rel_type:'m.annotation'}},400);
       const savedReady = await verify(bob,'m.key.verification.ready','verification-ready',ready);
+      const secondAlice = await login('alice',passwords.alice);
+      assert.notEqual(secondAlice.device_id,aliceInfo.device_id);
+      const cancel = {code:'m.user',reason:'Cancelled','m.relates_to':ready['m.relates_to']};
+      await verify(secondAlice.access_token,'m.key.verification.cancel','verification-other-initiator-device',cancel,403);
       const qrStart = {from_device:bobInfo.device_id,method:'m.reciprocate.v1','m.relates_to':ready['m.relates_to']};
       for (const secret of ['not a base64 secret','YQ']) {
         await verify(bob,'m.key.verification.start','invalid-qr-secret',{...qrStart,secret},400);

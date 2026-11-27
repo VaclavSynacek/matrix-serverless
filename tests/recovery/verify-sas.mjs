@@ -50,6 +50,11 @@ export async function verifySas({base,room,alice,bob,qr=false}) {
       await until('QR verification ready',()=>outgoing.phase===VerificationPhase.Ready);
       const bytes = await outgoing.generateQRCode();
       assert.ok(bytes instanceof Uint8ClampedArray && bytes.length>0);
+      const invalid = bytes.slice();
+      invalid[0] ^= 1; // Corrupt the QR magic header, not a valid exchanged secret.
+      await assert.rejects(()=>accepted.scanQRCode(invalid));
+      assert.equal(accepted.phase,VerificationPhase.Ready);
+      assert.equal((await right.crypto.getUserVerificationStatus(alice.user_id)).isVerified(),false);
       const scanner = await accepted.scanQRCode(bytes);
       const scanned = scanner.verify(); scanned.catch(()=>{});
       const display = await until('display receives QR reciprocation',()=>outgoing.verifier);
