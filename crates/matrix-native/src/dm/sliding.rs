@@ -303,9 +303,15 @@ pub(super) async fn sync(State(app): State<Arc<App>>,headers: HeaderMap,query: s
             let start = since.unwrap_or(0).max(head.saturating_sub(sub.timeline_limit.min(50)));
             let timeline = app.events(&partition,start,head,&session).await?;
             let room_id = ruma_common::RoomId::parse(room.as_str()).map_err(|_|invalid())?;
-            let (versions,state): (Vec<_>,Vec<_>) = if experimental {
+            let indexed = experimental && rooms::has_state_history(&app,&partition).await?;
+            let (versions,state): (Vec<_>,Vec<_>) = if indexed {
                 rooms::versioned_state_at(&app,&room_id,head).await?.into_iter().unzip()
-            } else { let state = room_state(&app); (vec![0;state.len()],state) };
+            } else {
+                // Older local rooms have current state but no complete historical
+                // index. Repeat their selected state rather than invent a delta.
+                let state = if experimental { rooms::legacy_state(&app,&room_id).await? } else { room_state(&app) };
+                (vec![if experimental {head} else {0};state.len()],state)
+            };
             let summary = rooms::summary(&state,&own);
             let heroes = summary["m.heroes"].as_array().map(|ids|ids.iter().filter_map(|id| {
                 let member = state.iter().find(|event|event["type"]=="m.room.member" && &event["state_key"]==id)?;

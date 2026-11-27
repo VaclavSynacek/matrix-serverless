@@ -538,7 +538,7 @@ fn decorate_state(room: &RoomId,created_at: u64,event: &mut Value) {
     event["origin_server_ts"] = json!(created_at);
 }
 
-async fn has_state_history(app: &App,pk: &str) -> Result<bool> {
+pub(super) async fn has_state_history(app: &App,pk: &str) -> Result<bool> {
     let row = app.read(pk,"state").await?.ok_or_else(not_found)?;
     Ok(row.get("history_indexed").and_then(|value|value.as_bool().ok()).copied().unwrap_or(false))
 }
@@ -623,6 +623,10 @@ pub(super) async fn state(app: &App, session: &Session, room: &str) -> Result<Ve
     };
     authorized_partition(app,session,room).await?;
     Ok(events)
+}
+
+pub(super) async fn legacy_state(app: &App,room: &RoomId) -> Result<Vec<Value>> {
+    current_state(app,room,read_room(app,room).await?).await
 }
 
 async fn current_state(app: &App,room: &RoomId,state: Room) -> Result<Vec<Value>> {
