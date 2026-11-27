@@ -127,7 +127,7 @@ impl Session {
 }
 
 #[derive(Deserialize)]
-struct Login { #[serde(rename="type")] kind: String, identifier: Option<Identifier>, user: Option<String>, password: String, device_id: Option<String> }
+struct Login { #[serde(rename="type")] kind: String, identifier: Option<Identifier>, user: Option<String>, password: String, device_id: Option<String>, initial_device_display_name: Option<String> }
 #[derive(Deserialize)]
 struct Identifier { #[serde(rename="type")] kind: String, user: String }
 async fn login(State(app): State<Arc<App>>, Json(body): Json<Login>) -> Result<Json<Value>> {
@@ -155,6 +155,7 @@ async fn login(State(app): State<Arc<App>>, Json(body): Json<Login>) -> Result<J
         Some(id) if !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') => id,
         Some(_) => return Err(invalid()), None => random()?,
     };
+    if body.initial_device_display_name.as_ref().is_some_and(|name|name.len()>255) { return Err(invalid()); }
     let token = random()?;
     let epoch = text(&row,"epoch").map(str::to_owned);
     let mut row = key("session",&digest(&token));
@@ -163,8 +164,23 @@ async fn login(State(app): State<Arc<App>>, Json(body): Json<Login>) -> Result<J
     }
     row.extend([("user".into(), string(&user)), ("device".into(),string(&device)),
         ("cursor_secret".into(),string(random()?)), ("expires".into(), number(now_ms()/1000 + 86_400))]);
-    app.db().await.put_item().table_name(&app.table).set_item(Some(row)).condition_expression("attribute_not_exists(pk)")
-        .send().await.map_err(|_| unavailable())?;
+    let put = Put::builder().table_name(&app.table).set_item(Some(row)).condition_expression("attribute_not_exists(pk)")
+        .build().map_err(|_|unavailable())?;
+    let update = Update::builder().table_name(&app.table).set_key(Some(key(&format!("devices#{user}"),&device)))
+        .update_expression("SET last_seen_ts = :seen, display_name = if_not_exists(display_name, :display)")
+        .expression_attribute_values(":seen",number(now_ms())).expression_attribute_values(":display",body.initial_device_display_name.map_or(Av::Null(true),string))
+        .build().map_err(|_|unavailable())?;
+    // Concurrent logins can reuse a device ID. Keep the existing display name.
+    let write_token = random()?.chars().take(32).collect::<String>();
+    let mut committed = false;
+    for attempt in 0..6 {
+        let result = app.db().await.transact_write_items().client_request_token(&write_token)
+            .transact_items(TransactWriteItem::builder().put(put.clone()).build())
+            .transact_items(TransactWriteItem::builder().update(update.clone()).build()).send().await;
+        if result.is_ok() { committed = true; break; }
+        tokio::time::sleep(Duration::from_millis(20*(attempt+1))).await;
+    }
+    if !committed { return Err(unavailable()); }
     Ok(Json(json!({"user_id":app.user_id(&user),"device_id":device,"access_token":token})))
 }
 
@@ -411,6 +427,8 @@ pub(crate) fn router(table: String, server: String) -> Router {
         .route("/profile/{user}", get(accounts::profile))
         .route("/profile/{user}/displayname", get(accounts::display_name))
         .route("/joined_rooms", get(accounts::joined_rooms))
+        .route("/devices",get(accounts::devices))
+        .route("/devices/{device}",get(accounts::device))
         .route("/user/{user}/account_data/{kind}",get(account_data::get_global).put(account_data::set_global))
         .route("/user/{user}/rooms/{room}/account_data/{kind}",get(account_data::get_room).put(account_data::set_room))
         .route("/sync", get(sync))

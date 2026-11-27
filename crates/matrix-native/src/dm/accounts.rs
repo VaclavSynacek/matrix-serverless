@@ -33,6 +33,30 @@ pub(super) async fn joined_rooms(State(app): State<Arc<App>>, headers: HeaderMap
     Ok(Json(json!({"joined_rooms":rooms})))
 }
 
+fn device_response(row: &Item) -> Result<Value> {
+    let id = text(row,"sk").ok_or_else(unavailable)?;
+    Ok(json!({"device_id":id,"display_name":text(row,"display_name"),"last_seen_ts":integer(row,"last_seen_ts")}))
+}
+
+pub(super) async fn devices(State(app): State<Arc<App>>,headers: HeaderMap) -> Result<Json<Value>> {
+    let session = app.auth(&headers).await?;
+    let page = app.db().await.query().table_name(&app.table).consistent_read(true)
+        .key_condition_expression("pk = :pk").expression_attribute_values(":pk",string(format!("devices#{}",session.user)))
+        .limit(65).send().await.map_err(|_|unavailable())?;
+    if page.items().len()>64 || page.last_evaluated_key().is_some_and(|key|!key.is_empty()) {
+        return Err(Error(StatusCode::BAD_REQUEST,"M_LIMIT_EXCEEDED","Too many test devices"));
+    }
+    let devices = page.items().iter().map(device_response).collect::<Result<Vec<_>>>()?;
+    Ok(Json(json!({"devices":devices})))
+}
+
+pub(super) async fn device(State(app): State<Arc<App>>,headers: HeaderMap,Path(id): Path<String>) -> Result<Json<Value>> {
+    let session = app.auth(&headers).await?;
+    if id.is_empty() || id.len()>64 { return Err(invalid()); }
+    let row = app.read(&format!("devices#{}",session.user),&id).await?.ok_or(Error(StatusCode::NOT_FOUND,"M_NOT_FOUND","Device not found"))?;
+    Ok(Json(device_response(&row)?))
+}
+
 pub(super) async fn logout(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Json<Value>> {
     let session = app.auth(&headers).await?;
     app.db().await.delete_item().table_name(&app.table).set_key(Some(key("session",&session.id)))

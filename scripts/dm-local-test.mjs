@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn, execFileSync } from 'node:child_process';
 import { generateKeyPairSync, randomBytes, sign } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 
@@ -17,6 +17,8 @@ let server;
 let profiles;
 const interactive = process.argv.includes('--interactive');
 const encryptedCommander = process.argv.includes('--encrypted-commander');
+const verifyCommander = process.argv.includes('--verify-commander');
+if (verifyCommander && !encryptedCommander) throw Error('--verify-commander requires --encrypted-commander');
 const commander = encryptedCommander || process.argv.includes('--commander');
 let encrypted = false;
 const managed = process.argv.includes('--managed-users');
@@ -73,6 +75,11 @@ try {
   await request('/sync', { status: 401 });
   const { access_token: alice, device_id: aliceDevice } = await login('alice', passwords.alice);
   const { access_token: bob, device_id: bobDevice } = await login('bob', passwords.bob);
+  const device = await request(`/devices/${bobDevice}`,{token:bob});
+  assert.equal(device.device_id,bobDevice);
+  assert.equal(typeof device.last_seen_ts,'number');
+  assert.deepEqual((await request('/devices',{token:bob})).devices,[device]);
+  await request(`/devices/${bobDevice}`,{token:alice,status:404});
   const publicKeys = (user = '@alice:localhost', device = aliceDevice) => {
     const ed = generateKeyPairSync('ed25519');
     const curve = generateKeyPairSync('x25519');
@@ -468,6 +475,32 @@ try {
       // Ephemeral local passwords only: the client accepts passwords as arguments.
       run(user, '--login', 'password', '--homeserver', base, '--user-login', `@${user}:${serverName}`,
         `--password=${passwords[user]}`, '--room-default', targetRoom);
+    }
+    if (verifyCommander) {
+      for (const user of clients) {
+        run(user,'--listen','once');
+        run(user,'--bootstrap',`--password=${passwords[user]}`);
+      }
+      const checks = [];
+      for (const [signer,target] of [clients,[...clients].reverse()]) {
+        const session = JSON.parse(readFileSync(`${profiles}/${signer}.json`,'utf8'));
+        const user = `@${signer}:${serverName}`;
+        const peer = `@${target}:${serverName}`;
+        const query = () => request('/keys/query',{method:'POST',token:session.access_token,body:{device_keys:{[user]:[],[peer]:[]}}});
+        const first = await query();
+        const signingId = Object.keys(first.user_signing_keys[user].keys)[0];
+        assert.equal(first.master_keys[peer].signatures?.[user]?.[signingId],undefined);
+        run(signer,'--verify','manual-user','--user',peer);
+        const second = await query();
+        assert.equal(typeof second.master_keys[peer].signatures[user][signingId],'string');
+        checks.push({session,user,peer,signingId});
+      }
+      for (const {user,peer,signingId} of checks) {
+        const requester = checks.find(check=>check.user===peer).session;
+        const result = await request('/keys/query',{method:'POST',token:requester.access_token,body:{device_keys:{[peer]:[]}}});
+        assert.equal(result.master_keys[peer].signatures?.[user]?.[signingId],undefined);
+      }
+      console.log('PASS: upstream Matrix client bootstrapped cross-signing and recorded mutual manual user verification');
     }
     if (encryptedCommander) console.log('BEGIN upstream encrypted client exchange');
     if (encryptedCommander) run(clients[1], '--listen', 'once'); // Drive key replenishment before Alice claims a key.
