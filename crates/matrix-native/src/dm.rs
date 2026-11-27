@@ -275,7 +275,8 @@ async fn send(State(app): State<Arc<App>>, headers: HeaderMap, Path((room, kind,
                     for action in reactions::authorize_thread(&app,&session,&partition,&content).await? {
                         request = request.transact_items(action);
                     }
-                    request = request.transact_items(reactions::index(&app,&partition,&content,seq)?);
+                    request = request.transact_items(reactions::index(&app,&partition,&content,seq)?)
+                        .transact_items(reactions::thread_activity(&app,&partition,&content,seq,&event_id)?);
                 },
                 _ => {},
             }
@@ -739,6 +740,7 @@ pub(crate) fn router(table: String, server: String) -> Router {
         .route("/.well-known/matrix/client",get(accounts::discovery))
         .route("/_matrix/client/versions", get(|| async { Json(json!({"versions":["v1.1"]})) }))
         .route("/_matrix/client/v1/rooms/{room}/timestamp_to_event",get(timestamp::lookup))
+        .route("/_matrix/client/v1/rooms/{room}/threads",get(reactions::threads))
         .route("/_matrix/client/v1/rooms/{room}/relations/{event}",get(reactions::list))
         .route("/_matrix/client/v1/rooms/{room}/relations/{event}/{relation}",get(reactions::list_relation))
         .route("/_matrix/client/v1/rooms/{room}/relations/{event}/{relation}/{kind}",get(reactions::list_type))

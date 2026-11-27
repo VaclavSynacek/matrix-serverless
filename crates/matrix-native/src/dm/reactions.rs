@@ -87,6 +87,73 @@ async fn thread_bundle(app: &App,session: &Session,partition: &str,event: &Value
     Ok(latest.map(|latest|json!({"count":count,"latest_event":latest,"current_user_participated":participated})))
 }
 
+fn thread_activity_key(seq: u64) -> String { format!("thread-activity#{seq:020}") }
+
+pub(super) fn thread_activity(app: &App,partition: &str,content: &Value,seq: u64,id: &str) -> Result<TransactWriteItem> {
+    let root = content["m.relates_to"]["event_id"].as_str().ok_or_else(invalid)?;
+    let mut row = key(partition,&thread_activity_key(seq));
+    row.insert("root".into(),string(root));
+    row.insert("event_id".into(),string(id));
+    row.insert("seq".into(),number(seq));
+    let put = Put::builder().table_name(&app.table).set_item(Some(row)).condition_expression("attribute_not_exists(pk)")
+        .build().map_err(|_|unavailable())?;
+    Ok(TransactWriteItem::builder().put(put).build())
+}
+
+#[derive(Deserialize)]
+pub(super) struct ThreadPage { from: Option<String>, limit: Option<usize>, include: Option<String> }
+
+pub(super) async fn threads(State(app): State<Arc<App>>,headers: HeaderMap,Path(room): Path<String>,Query(query): Query<ThreadPage>) -> Result<Json<Value>> {
+    let session = app.auth(&headers).await?;
+    let (partition,experimental) = rooms::authorized_partition(&app,&session,&room).await?;
+    let include = query.include.as_deref().unwrap_or("all");
+    if !matches!(include,"all" | "participated") || query.limit==Some(0) { return Err(invalid()); }
+    if !experimental { return Ok(Json(json!({"chunk":[]}))); }
+    let scope = format!("threads:{}:{include}",digest(&room));
+    let head = app.head(&partition).await?;
+    let (snapshot,from) = if let Some(token) = query.from.as_deref() {
+        let (snapshot,position) = token.split_once('~').ok_or_else(invalid)?;
+        let snapshot: u64 = snapshot.parse().map_err(|_|invalid())?;
+        (snapshot,session.parse(&format!("{scope}:{snapshot}"),position)?)
+    } else {(head,head)};
+    if from>snapshot || snapshot>head { return Err(invalid()); }
+    if from==0 { return Ok(Json(json!({"chunk":[]}))); }
+    let limit = query.limit.unwrap_or(10).min(20);
+    let rows = app.db().await.query().table_name(&app.table).consistent_read(true).scan_index_forward(false).limit(32)
+        .key_condition_expression("pk = :pk AND sk BETWEEN :first AND :last")
+        .expression_attribute_values(":pk",string(&partition))
+        .expression_attribute_values(":first",string(thread_activity_key(1)))
+        .expression_attribute_values(":last",string(thread_activity_key(from))).send().await.map_err(|_|unavailable())?;
+    let mut roots = std::collections::BTreeMap::<String,Value>::new();
+    let mut chunk = Vec::new();
+    let mut end = from;
+    let mut more = rows.last_evaluated_key().is_some_and(|key|!key.is_empty());
+    for row in rows.items() {
+        if chunk.len()==limit { more = true; break; }
+        end = integer(row,"seq").and_then(|seq|seq.checked_sub(1)).ok_or_else(unavailable)?;
+        let root = text(row,"root").ok_or_else(unavailable)?;
+        if !roots.contains_key(root) {
+            let (_,mut event) = indexed_event(&app,&session,&partition,root).await?;
+            add_relation_bundles(&app,&session,&partition,Some(&room),snapshot,&mut event).await?;
+            event["room_id"] = json!(&room);
+            roots.insert(root.into(),event);
+        }
+        let event = roots.get(root).ok_or_else(unavailable)?;
+        let thread = &event["unsigned"]["m.relations"]["m.thread"];
+        let activity = text(row,"event_id").ok_or_else(unavailable)?;
+        // Older activity rows for the same root are skipped. Only the latest
+        // visible reply represents the thread, even after a reply is redacted.
+        if thread["latest_event"]["event_id"]==activity && (include=="all" || thread["current_user_participated"]==true) {
+            chunk.push(event.clone());
+        }
+    }
+    app.auth(&headers).await?;
+    rooms::authorized_partition(&app,&session,&room).await?;
+    let mut response = json!({"chunk":chunk});
+    if more && end>0 && end<from { response["next_batch"] = json!(format!("{snapshot}~{}",session.cursor(&format!("{scope}:{snapshot}"),end))); }
+    Ok(Json(response))
+}
+
 fn slot_key(event: &Value) -> Result<String> {
     let relation = &event["content"]["m.relates_to"];
     let identity = [event["sender"].as_str().ok_or_else(unavailable)?, relation["event_id"].as_str().ok_or_else(unavailable)?,
