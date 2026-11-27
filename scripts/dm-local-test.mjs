@@ -195,6 +195,16 @@ try {
   assert.deepEqual((await readKeys()).device_keys['@alice:localhost'][aliceDevice], signed);
   const bobKeys = publicKeys('@bob:localhost',bobDevice);
   await upload(bobKeys.deviceKeys,200,bob);
+  const deviceLabelCursor = (await request('/sync',{token:alice})).next_batch;
+  await renameDevice(bob,{display_name:'Bob’s second label'});
+  const invalidation = await request(`/sync?since=${encodeURIComponent(deviceLabelCursor)}`,{token:alice});
+  assert.ok(invalidation.device_lists.changed.includes('@bob:localhost'));
+  const labeled = (await request('/keys/query',{method:'POST',token:alice,body:{device_keys:{'@bob:localhost':[bobDevice]}}})).device_keys['@bob:localhost'][bobDevice];
+  assert.deepEqual(labeled.unsigned,{device_display_name:'Bob’s second label'});
+  delete labeled.unsigned;
+  assert.deepEqual(labeled,bobKeys.deviceKeys);
+  await renameDevice(bob,{display_name:'Bob’s family browser'});
+  console.log('PASS: device renames invalidate peer caches and expose the label outside signed device keys');
   const bobFallback = bobKeys.fallbackKey();
   const countWithFallback = await request('/keys/upload',{method:'POST',token:bob,body:{one_time_keys:bobKeys.oneTimeKeys,fallback_keys:{'signed_curve25519:test':bobFallback}}});
   assert.equal(countWithFallback.one_time_key_counts.signed_curve25519,1);

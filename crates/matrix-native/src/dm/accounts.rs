@@ -137,14 +137,23 @@ pub(super) async fn update_device(State(app): State<Arc<App>>,headers: HeaderMap
         app.read(&partition,&id).await?.ok_or_else(missing)?;
         return Ok(Json(json!({})));
     };
-    let result = app.db().await.update_item().table_name(&app.table).set_key(Some(key(&partition,&id)))
+    let update = Update::builder().table_name(&app.table).set_key(Some(key(&partition,&id)))
         .condition_expression("attribute_exists(pk)").update_expression("SET display_name = :name")
-        .expression_attribute_values(":name",string(name)).send().await;
-    match result {
-        Ok(_) => Ok(Json(json!({}))),
-        Err(err) if err.as_service_error().is_some_and(|e|e.is_conditional_check_failed_exception()) => Err(missing()),
-        Err(_) => Err(unavailable()),
+        .expression_attribute_values(":name",string(&name)).build().map_err(|_|unavailable())?;
+    let wake = Update::builder().table_name(&app.table).set_key(Some(key("device-directory","head")))
+        .update_expression("ADD seq :one").expression_attribute_values(":one",number(1)).build().map_err(|_|unavailable())?;
+    for attempt in 0..6 {
+        let row = app.read(&partition,&id).await?.ok_or_else(missing)?;
+        if text(&row,"display_name")==Some(&name) { return Ok(Json(json!({}))); }
+        if app.db().await.transact_write_items()
+            .transact_items(TransactWriteItem::builder().update(update.clone()).build())
+            .transact_items(TransactWriteItem::builder().update(wake.clone()).build()).send().await.is_ok() {
+            return Ok(Json(json!({})));
+        }
+        app.auth(&headers).await?;
+        tokio::time::sleep(Duration::from_millis(20*(attempt+1))).await;
     }
+    Err(unavailable())
 }
 
 pub(super) async fn logout(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Json<Value>> {

@@ -142,10 +142,16 @@ async fn query(State(app): State<Arc<App>>, headers: HeaderMap, Json(body): Json
                 if let Some(row) = app.read(&pk,&id).await? { rows.push(row); }
             }
         }
+        let device_profiles = format!("devices#{user}");
         for row in &rows {
             let id = text(row,"sk").ok_or_else(unavailable)?;
             let mut value = serde_json::from_str(text(row,"json").ok_or_else(unavailable)?).map_err(|_| unavailable())?;
             signatures::add_device(&app,user,id,&mut value,&identity).await?;
+            if let Some(device) = app.read(&device_profiles,id).await? {
+                if let Some(name) = text(&device,"display_name") {
+                    value["unsigned"]["device_display_name"] = json!(name);
+                }
+            }
             devices.insert(id.to_owned(), value);
         }
         if let Some(mut master) = identity.master_key {
