@@ -961,6 +961,12 @@ try {
         ...ready,from_device:otherBob.device_id,'m.relates_to':declinedRelation,
       },403);
       console.log('PASS: declining an unaccepted verification request blocks later acceptance from another device');
+      await verify(alice,'m.key.verification.ready','verification-initiator-ready',{...ready,from_device:aliceInfo.device_id},403);
+      const canceled = await verify(bob,'m.key.verification.cancel','verification-end-accepted',cancel);
+      assert.deepEqual(await verify(bob,'m.key.verification.cancel','verification-end-accepted',cancel),canceled);
+      await verify(alice,'m.key.verification.done','verification-done-after-cancel',{'m.relates_to':ready['m.relates_to']},403);
+      await verify(bob,'m.key.verification.key','verification-key-after-cancel',{key:'ignored','m.relates_to':ready['m.relates_to']},403);
+      console.log('PASS: a cancelled verification cannot continue, and transaction retries are idempotent');
       const privatePk = `private#${trusted}`;
       const readRow = sk => JSON.parse(aws('get-item','--table-name',table,'--consistent-read','--key',JSON.stringify({pk:{S:privatePk},sk:{S:sk}}))).Item;
       const claim = readRow(`verification#${race.event_id}`);

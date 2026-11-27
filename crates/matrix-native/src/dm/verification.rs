@@ -66,7 +66,8 @@ pub(super) async fn authorize(app: &App,session: &Session,room: &RoomId,partitio
         if sender!=own && recipient!=own { return Err(forbidden()); }
         let sk = format!("verification#{id}");
         let claim = app.read(partition,&sk).await?;
-        if claim.as_ref().is_some_and(|row|row.get("declined").and_then(|value|value.as_bool().ok())==Some(&true)) {
+        if claim.as_ref().is_some_and(|row|["declined","cancelled"].iter().any(|field|
+            row.get(*field).and_then(|value|value.as_bool().ok())==Some(&true))) {
             return Err(forbidden());
         }
         let responder = claim.as_ref().and_then(|row|text(row,"device"));
@@ -74,7 +75,7 @@ pub(super) async fn authorize(app: &App,session: &Session,room: &RoomId,partitio
         let peer = if sender==own {
             // Other devices may observe an in-room request in sync, but they
             // cannot take over the initiating device's verification exchange.
-            if request["content"]["from_device"]!=session.device { return Err(forbidden()); }
+            if request["content"]["from_device"]!=session.device || kind=="m.key.verification.ready" { return Err(forbidden()); }
             recipient
         } else {
             if responder.is_some_and(|device|device!=session.device) { return Err(forbidden()); }
@@ -91,6 +92,22 @@ pub(super) async fn authorize(app: &App,session: &Session,room: &RoomId,partitio
             let put = Put::builder().table_name(&app.table).set_item(Some(row))
                 .condition_expression("attribute_not_exists(pk)").build().map_err(|_|unavailable())?;
             actions.push(TransactWriteItem::builder().put(put).build());
+        } else if let Some(device) = responder {
+            // Once accepted, order every event against cancellation using the
+            // same row. A failed conditional write is retried and reauthorized.
+            let condition = "device = :device AND attribute_not_exists(cancelled)";
+            if cancel {
+                let update = Update::builder().table_name(&app.table).set_key(Some(key(partition,&sk)))
+                    .condition_expression(condition).update_expression("SET cancelled = :yes")
+                    .expression_attribute_values(":device",string(device)).expression_attribute_values(":yes",Av::Bool(true))
+                    .build().map_err(|_|unavailable())?;
+                actions.push(TransactWriteItem::builder().update(update).build());
+            } else {
+                let check = aws_sdk_dynamodb::types::ConditionCheck::builder().table_name(&app.table).set_key(Some(key(partition,&sk)))
+                    .condition_expression(condition).expression_attribute_values(":device",string(device))
+                    .build().map_err(|_|unavailable())?;
+                actions.push(TransactWriteItem::builder().condition_check(check).build());
+            }
         }
         UserId::parse(peer).map_err(|_|unavailable())?
     };
