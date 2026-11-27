@@ -4,7 +4,7 @@ import { initAsync, OlmMachine, UserId, DeviceId, RoomId, EncryptionSettings, Ba
 
 // Real Megolm and backup encryption from the Matrix Rust crypto SDK. The HTTP
 // fixture stores only ciphertext. The recovery device starts with empty memory.
-export async function checkRecovery({request,base,user,room,token,device,loginReplacement}) {
+export async function checkRecovery({request,base,user,room,token,device,loginReplacement,sliding=false}) {
   await initAsync();
   const machine = await OlmMachine.initialize(new UserId(user),new DeviceId(device));
   const recovery = BackupDecryptionKey.createRandomKey();
@@ -65,6 +65,29 @@ export async function checkRecovery({request,base,user,room,token,device,loginRe
     await replacement.decryptEventIfNeeded(historical);
     assert.equal(historical.getContent().body,message);
     console.log('PASS: replacement Matrix SDK client synced and decrypted history in its normal timeline');
+    if (sliding) {
+      const body = {conn_id:'recovery-check',room_subscriptions:{[room]:{timeline_limit:10,required_state:[['m.room.encryption','']]}},extensions:{e2ee:{enabled:true}}};
+      const slide = pos => request(`/org.matrix.simplified_msc3575/sync${pos?`?pos=${encodeURIComponent(pos)}`:''}`,{
+        prefix:'/_matrix/client/unstable',method:'POST',token:login.access_token,body,
+      });
+      const initial = await slide();
+      const roomResult = initial.rooms[room];
+      assert.equal(roomResult.initial,true);
+      assert.ok(roomResult.required_state.some(event=>event.type==='m.room.encryption'));
+      const original = roomResult.timeline.find(event=>event.event_id===sent.event_id);
+      assert.ok(original,'Sliding Sync must include the backed-up event');
+      const decrypt = async event => (await cryptoApi.decryptEvent(new MatrixEvent({...event,room_id:room}))).clearEvent.content.body;
+      assert.equal(await decrypt(original),message);
+      const nextMessage = `incremental Sliding Sync after recovery ${crypto.randomUUID()}`;
+      const nextCiphertext = JSON.parse(await machine.encryptRoomEvent(new RoomId(room),'m.room.message',JSON.stringify({msgtype:'m.text',body:nextMessage})));
+      const nextEvent = await request(`${roomPath}/send/m.room.encrypted/recovery-sdk-incremental`,{method:'PUT',token,body:nextCiphertext});
+      const delta = await slide(initial.pos);
+      assert.equal(delta.rooms[room].num_live,1);
+      assert.deepEqual(delta.rooms[room].timeline.map(event=>event.event_id),[nextEvent.event_id]);
+      assert.equal(await decrypt(delta.rooms[room].timeline[0]),nextMessage);
+      assert.deepEqual((await slide(delta.pos)).rooms,{});
+      console.log('PASS: recovered Matrix SDK crypto decrypted real Megolm from initial and incremental Sliding Sync responses');
+    }
   } finally {
     replacement?.stopClient();
     // initRustCrypto can run without startClient, so stop its crypto backend explicitly.

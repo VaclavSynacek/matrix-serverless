@@ -1068,7 +1068,7 @@ try {
       : '!dm-encrypted-fixture:localhost';
     const {checkRecovery} = await import('../tests/recovery/recover.mjs');
     await checkRecovery({request,base,user:starter.user_id,room:target,token:starter.access_token,
-      device:starter.device_id,loginReplacement:()=>login('alice',passwords.alice)});
+      device:starter.device_id,sliding:experimentalRooms,loginReplacement:()=>login('alice',passwords.alice)});
     disableFixture = false;
   }
   if (process.argv.includes('--element')) {
