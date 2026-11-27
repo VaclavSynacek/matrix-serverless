@@ -1144,6 +1144,17 @@ try {
       assert.deepEqual(new Set(frameScopes),new Set(['unthreaded','main',threadRoot.event_id]));
       assert.deepEqual((await poll(lastFrame.pos)).extensions.receipts.rooms,{});
       console.log('PASS: Sliding Sync delivers colliding receipt scopes across retry-safe cursor frames');
+      await react(bob,threadRoot.event_id,'reaction-on-thread-root');
+      await edit(alice,threadRoot.event_id,'edit-thread-root');
+      await redact(alice,threadRoot.event_id,'redact-thread-root');
+      assert.deepEqual((await getEvent(bob,threadRoot.event_id)).content,{});
+      const survivingReplies = [threadSecond.event_id,afterThreadRedaction.event_id];
+      assert.deepEqual((await threadPage()).chunk.map(e=>e.event_id),survivingReplies);
+      const rootRelations = `${path}/relations/${encodeURIComponent(threadRoot.event_id)}`;
+      assert.deepEqual((await request(`${rootRelations}?dir=f`,{prefix:'/_matrix/client/v1',token:bob})).chunk.map(e=>e.event_id),survivingReplies);
+      assert.deepEqual((await request(`${rootRelations}/m.annotation`,{prefix:'/_matrix/client/v1',token:bob})).chunk,[]);
+      assert.deepEqual((await request(`${rootRelations}/m.replace`,{prefix:'/_matrix/client/v1',token:bob})).chunk,[]);
+      console.log('PASS: redacting a thread root preserves existing replies but hides its edits and reactions');
       console.log('PASS: authorized message redaction is transactional, idempotent and visible in sync and history');
       await stop(); disableFixture = true; await start();
       assert.ok(!(await request('/joined_rooms',{token:bob})).joined_rooms.includes(room));

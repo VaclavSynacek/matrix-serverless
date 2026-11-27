@@ -63,7 +63,9 @@ async fn related(app: &App,headers: &HeaderMap,room: &str,target: &str,relation:
     let (partition,experimental) = rooms::authorized_partition(app,&session,room).await?;
     let (_,parent) = indexed_event(app,&session,&partition,target).await?;
     let backwards = match page.dir.as_deref().unwrap_or("b") {"b"=>true,"f"=>false,_=>return Err(invalid())};
-    if !experimental || parent["unsigned"].get("redacted_because").is_some() { return Ok(Json(json!({"chunk":[]}))); }
+    if !experimental { return Ok(Json(json!({"chunk":[]}))); }
+    let redacted_at_start = parent["unsigned"].get("redacted_because").is_some();
+    if redacted_at_start && relation.is_some_and(|kind|kind!="m.thread") { return Ok(Json(json!({"chunk":[]}))); }
     let scope = format!("relations:{}:{}:{}",digest(room),digest(target),if backwards {"b"} else {"f"});
     let position = |token: &str|session.parse(&scope,token).or_else(|_|history_boundary(app,&session,room,experimental,token));
     let head = app.head(&partition).await?;
@@ -90,7 +92,8 @@ async fn related(app: &App,headers: &HeaderMap,room: &str,target: &str,relation:
         let meta = &event["content"]["m.relates_to"];
         let supported = matches!((event["type"].as_str(),meta["rel_type"].as_str()),
             (Some("m.reaction"),Some("m.annotation")) | (Some("m.room.encrypted"),Some("m.replace" | "m.thread")));
-        if supported && meta["event_id"]==target && relation.is_none_or(|value|meta["rel_type"]==value)
+        if supported && (!redacted_at_start || meta["rel_type"]=="m.thread")
+            && meta["event_id"]==target && relation.is_none_or(|value|meta["rel_type"]==value)
             && kind.is_none_or(|value|event["type"]==value) && data.allows_timeline_event(&event) {
             event["room_id"] = json!(room);
             chunk.push(event);
@@ -99,7 +102,11 @@ async fn related(app: &App,headers: &HeaderMap,room: &str,target: &str,relation:
     app.auth(headers).await?;
     rooms::authorized_partition(app,&session,room).await?;
     let (_,parent) = indexed_event(app,&session,&partition,target).await?;
-    if parent["unsigned"].get("redacted_because").is_some() { return Ok(Json(json!({"chunk":[]}))); }
+    if parent["unsigned"].get("redacted_because").is_some() {
+        // Redacting the root does not redact independently sent replies.
+        // However, reactions and replacements should no longer be served.
+        chunk.retain(|event|event["content"]["m.relates_to"]["rel_type"]=="m.thread");
+    }
     let mut response = json!({"chunk":chunk});
     if rows.last_evaluated_key().is_some_and(|key|!key.is_empty()) && end!=from && (backwards && end>to || !backwards && end<to) {
         response["next_batch"] = json!(session.cursor(&scope,end));
