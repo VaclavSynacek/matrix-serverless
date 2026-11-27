@@ -122,6 +122,31 @@ pub(super) async fn device(State(app): State<Arc<App>>,headers: HeaderMap,Path(i
     Ok(Json(device_response(&row)?))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct DeviceUpdate { display_name: Option<String> }
+
+pub(super) async fn update_device(State(app): State<Arc<App>>,headers: HeaderMap,Path(id): Path<String>,Json(body): Json<DeviceUpdate>) -> Result<Json<Value>> {
+    let session = app.auth(&headers).await?;
+    if id.is_empty() || id.len()>64 || body.display_name.as_ref().is_some_and(|name|name.len()>255 || name.chars().any(char::is_control)) {
+        return Err(invalid());
+    }
+    let partition = format!("devices#{}",session.user);
+    let missing = || Error(StatusCode::NOT_FOUND,"M_NOT_FOUND","Device not found");
+    let Some(name) = body.display_name else {
+        app.read(&partition,&id).await?.ok_or_else(missing)?;
+        return Ok(Json(json!({})));
+    };
+    let result = app.db().await.update_item().table_name(&app.table).set_key(Some(key(&partition,&id)))
+        .condition_expression("attribute_exists(pk)").update_expression("SET display_name = :name")
+        .expression_attribute_values(":name",string(name)).send().await;
+    match result {
+        Ok(_) => Ok(Json(json!({}))),
+        Err(err) if err.as_service_error().is_some_and(|e|e.is_conditional_check_failed_exception()) => Err(missing()),
+        Err(_) => Err(unavailable()),
+    }
+}
+
 pub(super) async fn logout(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Json<Value>> {
     let session = app.auth(&headers).await?;
     app.db().await.delete_item().table_name(&app.table).set_key(Some(key("session",&session.id)))

@@ -149,6 +149,13 @@ try {
   assert.equal(typeof device.last_seen_ts,'number');
   assert.deepEqual((await request('/devices',{token:bob})).devices,[device]);
   await request(`/devices/${bobDevice}`,{token:alice,status:404});
+  const renameDevice = (token,body,status=200) => request(`/devices/${bobDevice}`,{method:'PUT',token,body,status});
+  await renameDevice(alice,{display_name:'Not my device'},404);
+  await renameDevice(bob,{display_name:'x'.repeat(256)},400);
+  await renameDevice(bob,{display_name:'Bob’s family browser'});
+  await renameDevice(bob,{});
+  assert.deepEqual((await request('/devices',{token:bob})).devices,[{...device,display_name:'Bob’s family browser'}]);
+  console.log('PASS: users can rename their own devices without creating or modifying another account’s devices');
   const publicKeys = (user = '@alice:localhost', device = aliceDevice) => {
     const ed = generateKeyPairSync('ed25519');
     const curve = generateKeyPairSync('x25519');
@@ -309,6 +316,7 @@ try {
     assert.deepEqual((await cryptoSlide(alice)).extensions.to_device.events,[]);
   }
   await stop(); await start();
+  assert.equal((await request(`/devices/${bobDevice}`,{token:bob})).display_name,'Bob’s family browser');
   const replacement = (await login('alice',passwords.alice)).access_token;
   assert.deepEqual(await request(keyPath,{token:replacement}),preferred);
   assert.deepEqual((await request(`${roomKeys}?version=${backupVersion}`,{token:alice})).sessions,{'session-a':preferred});
