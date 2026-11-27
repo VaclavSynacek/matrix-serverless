@@ -556,11 +556,16 @@ try {
       assert.equal(clearedDm.lists.direct.count,0);
       console.log('PASS: Sliding Sync room type, name and private DM filters, including clearing a DM flag');
       const accountSlide = {...listed,extensions:{account_data:{enabled:true,lists:['all'],rooms:[]}}};
+      await request(`/user/%40bob%3Alocalhost${roomPath}/account_data/test.scope`,{method:'PUT',token:bob,body:{scope:'fixture'}});
       const accountInitial = await slide(bob,undefined,200,accountSlide);
       assert.ok(accountInitial.extensions.account_data.global.some(e=>e.type==='m.push_rules'));
       assert.ok(accountInitial.extensions.account_data.rooms[newRoom].some(e=>e.type==='test.preference'));
       const sameAccount = await slide(bob,accountInitial.pos,200,accountSlide);
       assert.deepEqual(sameAccount.extensions.account_data,{global:[],rooms:{}});
+      const expandAccount = {...accountSlide,room_subscriptions:{[room]:{timeline_limit:0,required_state:[]}},
+        extensions:{account_data:{enabled:true,lists:['all'],rooms:[room]}}};
+      const expandedAccount = await slide(bob,sameAccount.pos,200,expandAccount);
+      assert.deepEqual(expandedAccount.extensions.account_data.rooms,{[room]:[{type:'test.scope',content:{scope:'fixture'}}]});
       const excludeRooms = {...accountSlide,extensions:{account_data:{enabled:true,lists:[],rooms:[]}}};
       assert.deepEqual((await slide(bob,undefined,200,excludeRooms)).extensions.account_data.rooms,{});
       console.log('PASS: Sliding Sync account data respects list selection and incremental positions');

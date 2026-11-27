@@ -62,6 +62,8 @@ struct Position {
     key_peers: Option<std::collections::BTreeSet<String>>,
     #[serde(default,skip_serializing_if="Option::is_none")]
     account_data: Option<(u64,String)>,
+    #[serde(default,skip_serializing_if="std::collections::BTreeSet::is_empty")]
+    account_rooms: std::collections::BTreeSet<String>,
     #[serde(default,skip_serializing_if="BTreeMap::is_empty")]
     typing: typing::Snapshot,
     #[serde(default,skip_serializing_if="BTreeMap::is_empty")]
@@ -81,6 +83,7 @@ impl Position {
         remap(&mut self.join_generations,&convert);
         remap(&mut self.membership,&convert);
         remap(&mut self.direct,&convert);
+        self.account_rooms = std::mem::take(&mut self.account_rooms).into_iter().map(convert).collect();
     }
 
     fn compact(&mut self,server: &str) {
@@ -429,7 +432,8 @@ pub(super) async fn sync(State(app): State<Arc<App>>,headers: HeaderMap,query: s
             if prior.account_data.is_none() { add_default_push_rules(&app,&session,&mut global)?; }
             let mut per_room = serde_json::Map::new();
             for room in covered {
-                let from = if same_scope && prior.joined.contains_key(room) {since} else {0};
+                let from = if same_scope || prior.account_rooms.contains(room) {since} else {0};
+                next.account_rooms.insert(room.clone());
                 let events = data.room_events(room,from);
                 if !events.is_empty() { per_room.insert(room.clone(),json!(events)); }
             }
