@@ -15,7 +15,18 @@
       "One encrypted CLI message produced one DynamoDB outbox candidate and one durable accepted delivery outcome via Streams, SQS, Lambda and the live Matrix.org gateway."
     ],
     "not_verified": [
-      "The emulator process exited with code 139 after the screen sleep step. Gateway acceptance did not establish FCM delivery, a visible lock-screen notification, or tap-to-decrypt."
-    ]
+      "The first run ended with an emulator crash during screen sleep; only gateway acceptance was verified for that run."
+    ],
+    "repeat": {
+      "verified": [
+        "A restarted Android 14 emulator with SwiftShader and swipe keyguard enabled was asleep with Element X in the background before sending one fresh encrypted CLI message.",
+        "The live gateway accepted the delivery. While the emulator was still asleep, Android notification diagnostics contained the exact decrypted marker in the Element X notification.",
+        "After waking the display, the Android lock-screen UI contained the rehearsal room notification."
+      ],
+      "not_verified": [
+        "Tap-through to the room: the emulator exited with code 139 during the attempt.",
+        "PIN-protected lock screen, physical Android devices, and iOS."
+      ]
+    }
   }
 }
