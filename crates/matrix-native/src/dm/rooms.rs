@@ -566,7 +566,7 @@ pub(super) async fn state_at(app: &App,room: &RoomId,seq: u64) -> Result<Vec<Val
     state_in(app,room,&pk,0,seq).await
 }
 
-async fn state_in(app: &App,room: &RoomId,pk: &str,first: u64,seq: u64) -> Result<Vec<Value>> {
+pub(super) async fn state_in(app: &App,room: &RoomId,pk: &str,first: u64,seq: u64) -> Result<Vec<Value>> {
     if first>seq { return Ok(vec![]); }
     let mut result = membership_in(app,room,pk,first,seq).await?;
     for kind in ["m.room.create","m.room.join_rules","m.room.power_levels","m.room.encryption","m.room.name","m.room.topic","m.room.avatar","m.room.pinned_events"] {

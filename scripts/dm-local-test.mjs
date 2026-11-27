@@ -588,6 +588,7 @@ try {
       assert.equal(slidingDelta.bump_stamp,slidingDelta.timeline.at(-1).origin_server_ts);
       assert.ok(slidingDelta.bump_stamp>slideBefore.rooms[newRoom].bump_stamp);
       assert.equal(slidingDelta.initial,false);
+      assert.deepEqual(slidingDelta.required_state,[],'message-only updates should not repeat required state');
       assert.equal(slidingDelta.limited,true);
       assert.equal(slidingDelta.num_live,2);
       assert.deepEqual(slidingDelta.timeline.map(e=>e.event_id),tail.events.slice(-2).map(e=>e.event_id));
