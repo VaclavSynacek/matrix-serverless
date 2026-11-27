@@ -2,7 +2,8 @@
 // This only uses disposable accounts and drives the unmodified Element UI.
 import assert from 'node:assert/strict';
 import {createRequire} from 'node:module';
-import {readFile} from 'node:fs/promises';
+import {readFile,rename,writeFile} from 'node:fs/promises';
+import {setTimeout as sleep} from 'node:timers/promises';
 import {randomUUID} from 'node:crypto';
 
 const [port,profiles,extra] = process.argv.slice(2);
@@ -86,6 +87,24 @@ try {
   } finally { await bob.setOfflineMode(false); }
   await displays(bob,offlineMarker);
   console.log('PASS: Element caught up and decrypted a message sent while its connection was offline');
+  const restartId = randomUUID();
+  const pending = `${profiles}/restart-${restartId}`;
+  await writeFile(pending,restartId,{flag:'wx',mode:0o600});
+  await rename(pending,`${profiles}/restart-request`);
+  let restarted = false;
+  for (let attempt=0;attempt<60;attempt++) {
+    if ((await readFile(`${profiles}/restart-complete`,'utf8'))===restartId) { restarted = true; break; }
+    await sleep(250);
+  }
+  assert.ok(restarted,'Local homeserver did not restart');
+  const afterRestart = `Element message after homeserver restart ${randomUUID()}`;
+  const restartBox = await alice.waitForSelector(composerSelector,{timeout});
+  await restartBox.type(afterRestart);
+  const [sentAfterRestart] = await Promise.all([encryptedSend(alice),restartBox.press('Enter')]);
+  assert.equal(sentAfterRestart.status(),200);
+  await displays(bob,afterRestart);
+  await displays(bob,marker);
+  console.log('PASS: open Element sessions resumed encrypted chat after the homeserver process restarted');
 } catch (error) {
   for (const ctx of contexts) for (const page of await ctx.pages()) {
     console.error(await page.evaluate(()=>({body:document.body.innerText.slice(-1200),controls:[...document.querySelectorAll('button,[role="button"],input')].slice(-45).map(e=>e.getAttribute('aria-label')||e.getAttribute('placeholder')||e.textContent.trim()).filter(Boolean)})).catch(()=>undefined));

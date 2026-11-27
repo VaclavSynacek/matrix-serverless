@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn, execFileSync } from 'node:child_process';
 import { createCipheriv, createDecipheriv, generateKeyPairSync, randomBytes, sign } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 
@@ -1129,7 +1129,30 @@ try {
       console.log(`XDG_CACHE_HOME=${path}/cache XDG_DATA_HOME=${path}/data scripts/client-deps/iamb-0.13.1/iamb -C ${path}`);
     }
     console.log('Disposable fixture running; Ctrl-C cleans it up. Test data only.');
-    await new Promise(resolve => process.once('SIGINT', resolve));
+    if (process.argv.includes('--element') && experimentalRooms) {
+      // This control file exists only in the private disposable profile directory.
+      const control = `${profiles}/restart-request`;
+      const acknowledgement = `${profiles}/restart-complete`;
+      let interrupted = false;
+      const interrupt = () => { interrupted = true; };
+      process.once('SIGINT',interrupt);
+      try {
+        writeFileSync(acknowledgement,'ready',{mode:0o600});
+        while (!interrupted) {
+          if (existsSync(control)) {
+            const id = readFileSync(control,'utf8').trim();
+            rmSync(control);
+            if (!/^[0-9a-f-]{36}$/.test(id)) throw Error('Invalid local restart request');
+            await stop();
+            await start();
+            writeFileSync(acknowledgement,id,{mode:0o600});
+          }
+          await sleep(150);
+        }
+      } finally { process.off('SIGINT',interrupt); }
+    } else {
+      await new Promise(resolve => process.once('SIGINT', resolve));
+    }
   }
 } finally {
   await stop();
