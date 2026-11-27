@@ -34,6 +34,9 @@ impl Snapshot {
     fn event_list(entries: &BTreeMap<String,Entry>, since: u64) -> Vec<Value> {
         entries.iter().filter(|(_,entry)|entry.seq>since).map(|(event_type,entry)|json!({"type":event_type,"content":entry.content})).collect()
     }
+    pub fn tags(&self,room: &str) -> Option<&serde_json::Map<String,Value>> {
+        self.rooms.get(room)?.get("m.tag")?.content["tags"].as_object()
+    }
     pub fn direct_rooms(&self) -> std::collections::BTreeSet<&str> {
         self.global.get("m.direct").and_then(|entry|entry.content.as_object()).into_iter()
             .flat_map(|users|users.values()).filter_map(Value::as_array).flatten().filter_map(Value::as_str).collect()
@@ -117,6 +120,31 @@ async fn change(app: &App,headers: &HeaderMap,user: &str,room: Option<&str>,kind
         tokio::time::sleep(Duration::from_millis(20*(attempt+1))).await;
     }
     Err(unavailable())
+}
+
+pub(super) async fn get_tags(State(app): State<Arc<App>>,headers: HeaderMap,Path((user,room)): Path<(String,String)>) -> Result<Json<Value>> {
+    let session = authorize(&app,&headers,&user,Some(&room),"m.tag").await?;
+    let data = snapshot(&app,&session.user).await?;
+    Ok(Json(json!({"tags":data.tags(&room).cloned().unwrap_or_default()})))
+}
+
+async fn change_tag(app: &App,headers: &HeaderMap,user: &str,room: &str,tag: &str,content: Option<Value>) -> Result<Json<Value>> {
+    if tag.is_empty() || tag.len()>255 || tag.chars().any(char::is_control) { return Err(invalid()); }
+    change(app,headers,user,Some(room),"m.tag",|old| {
+        let mut tags = old.and_then(|value|value["tags"].as_object()).cloned().unwrap_or_default();
+        if let Some(content) = &content { tags.insert(tag.into(),content.clone()); }
+        else { tags.remove(tag); }
+        Ok(json!({"tags":tags}))
+    }).await
+}
+
+pub(super) async fn set_tag(State(app): State<Arc<App>>,headers: HeaderMap,Path((user,room,tag)): Path<(String,String,String)>,Json(content): Json<Value>) -> Result<Json<Value>> {
+    if !content.is_object() || content.get("order").is_some_and(|value|!value.as_f64().is_some_and(|order|(0.0..=1.0).contains(&order))) { return Err(invalid()); }
+    change_tag(&app,&headers,&user,&room,&tag,Some(content)).await
+}
+
+pub(super) async fn delete_tag(State(app): State<Arc<App>>,headers: HeaderMap,Path((user,room,tag)): Path<(String,String,String)>) -> Result<Json<Value>> {
+    change_tag(&app,&headers,&user,&room,&tag,None).await
 }
 
 pub(super) async fn get_global(State(app): State<Arc<App>>, headers: HeaderMap, Path((user,kind)): Path<(String,String)>) -> Result<Json<Value>> {

@@ -608,6 +608,8 @@ pub(crate) fn router(table: String, server: String) -> Router {
         .route("/devices/{device}",get(accounts::device))
         .route("/user/{user}/account_data/{kind}",get(account_data::get_global).put(account_data::set_global))
         .route("/user/{user}/rooms/{room}/account_data/{kind}",get(account_data::get_room).put(account_data::set_room))
+        .route("/user/{user}/rooms/{room}/tags",get(account_data::get_tags))
+        .route("/user/{user}/rooms/{room}/tags/{tag}",put(account_data::set_tag).delete(account_data::delete_tag))
         .route("/sync", get(sync))
         .route("/sendToDevice/{kind}/{txn}", put(to_device::send))
         .route("/rooms/{room}/send/{kind}/{txn}", put(send))
