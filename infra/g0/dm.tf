@@ -20,6 +20,16 @@ variable "dm_test_encrypted" {
   default     = false
 }
 
+variable "dm_recovery_days" {
+  description = "Enable DynamoDB point-in-time recovery for a staging restore rehearsal; null leaves it disabled."
+  type        = number
+  default     = null
+  validation {
+    condition     = var.dm_recovery_days == null ? true : var.dm_recovery_days >= 1 && var.dm_recovery_days <= 35 && floor(var.dm_recovery_days) == var.dm_recovery_days
+    error_message = "Use a whole number of recovery days from 1 through 35, or null."
+  }
+}
+
 resource "aws_dynamodb_table" "dm_test" {
   count        = var.dm_test_server_name == null ? 0 : 1
   name         = "matrix-g0-dm-test"
@@ -37,6 +47,10 @@ resource "aws_dynamodb_table" "dm_test" {
   ttl {
     attribute_name = "expires"
     enabled        = true
+  }
+  point_in_time_recovery {
+    enabled                 = var.dm_recovery_days != null
+    recovery_period_in_days = var.dm_recovery_days
   }
 }
 
