@@ -351,29 +351,39 @@ async fn state_keyed(State(app): State<Arc<App>>, headers: HeaderMap, Path((room
 async fn sync(State(app): State<Arc<App>>, headers: HeaderMap, Query(query): Query<SyncQuery>) -> Result<Json<Value>> {
     let session = app.auth(&headers).await?;
     let options = filters::sync_options(&app,&session,query.filter.as_deref()).await?;
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(query.timeout.unwrap_or(0).min(5000));
+    loop {
+        let response = sync_once(&app,&session,&headers,&query,&options).await?;
+        let now = tokio::time::Instant::now();
+        if query.full_state.unwrap_or(false)
+            || query.since.as_deref().is_none_or(|since|response.0["next_batch"].as_str()!=Some(since))
+            || now>=deadline { return Ok(response); }
+        // Poll durable state so this works across Lambda environments without a
+        // process-local signal. This is a bounded fallback, not the AppSync path.
+        tokio::time::sleep_until((now+Duration::from_millis(750)).min(deadline)).await;
+    }
+}
+
+async fn sync_once(app: &App,session: &Session,headers: &HeaderMap,query: &SyncQuery,options: &filters::Options) -> Result<Json<Value>> {
     let timeline_limit = options.timeline_limit;
     let fixture_member = member(&session.user);
     if !fixture_member && !app.experimental_rooms {
         let mut prior = rooms::Positions::new();
         let mut data_since = 0;
-        let mut data = account_data::snapshot(&app,&session.user).await?;
+        let data = account_data::snapshot(app,&session.user).await?;
         if let Some(token) = query.since.as_deref() {
             let mut parts = token.split('~');
             session.parse("unjoined",parts.next().ok_or_else(invalid)?)?;
-            prior = rooms::decode(&session,parts.next())?;
+            prior = rooms::decode(session,parts.next())?;
             data_since = parts.next().map(|s|session.parse("account-data",s)).transpose()?.unwrap_or(0);
             if parts.next().is_some() || data_since>data.seq { return Err(invalid()); }
-            if data_since==data.seq {
-                tokio::time::sleep(Duration::from_millis(query.timeout.unwrap_or(0).min(5000))).await;
-                data = account_data::snapshot(&app,&session.user).await?;
-            }
         }
-        let (mut join,invite,left,positions) = rooms::sync_snapshot(&app,&session,&prior,query.since.is_none() || query.full_state.unwrap_or(false),timeline_limit).await?;
-        app.auth(&headers).await?;
+        let (mut join,invite,left,positions) = rooms::sync_snapshot(app,session,&prior,query.since.is_none() || query.full_state.unwrap_or(false),timeline_limit).await?;
+        app.auth(headers).await?;
         options.filter_members(&mut join,&app.user_id(&session.user));
-        let next = format!("{}~{}~{}",session.cursor("unjoined",0),rooms::encode(&session,&positions)?,session.cursor("account-data",data.seq));
+        let next = format!("{}~{}~{}",session.cursor("unjoined",0),rooms::encode(session,&positions)?,session.cursor("account-data",data.seq));
         let mut account_data = data.add_to_sync(data_since,&mut join,|room|positions.contains_key(room));
-        if query.since.is_none() { add_default_push_rules(&app,&session,&mut account_data)?; }
+        if query.since.is_none() { add_default_push_rules(app,session,&mut account_data)?; }
         return Ok(Json(json!({"next_batch":next,"rooms":{"join":join,"invite":invite,"leave":left},"account_data":account_data})));
     }
     let initial = query.since.is_none();
@@ -384,52 +394,48 @@ async fn sync(State(app): State<Arc<App>>, headers: HeaderMap, Query(query): Que
         Some(token) if !fixture_member && token.split('~').count() <= 2 => {
             let (base,extension) = token.split_once('~').map_or((token,None),|(a,b)|(a,Some(b)));
             session.parse(cursor_kind,base)?;
-            (0,0,0,rooms::decode(&session,extension)?,0,typing::Snapshot::new())
+            (0,0,0,rooms::decode(session,extension)?,0,typing::Snapshot::new())
         },
         Some(token) => {
             let mut parts = token.split('~');
             let room = session.parse(cursor_kind,parts.next().ok_or_else(invalid)?)?;
             let inbox = parts.next().map(|part| session.parse("inbox",part)).transpose()?.unwrap_or(0);
             let devices = parts.next().map(|part| session.parse("directory",part)).transpose()?.unwrap_or(0);
-            let prior = rooms::decode(&session,parts.next())?;
+            let prior = rooms::decode(session,parts.next())?;
             let data_since = parts.next().map(|s|session.parse("account-data",s)).transpose()?.unwrap_or(0);
-            let typing_prior = typing::decode(&session,parts.next())?;
+            let typing_prior = typing::decode(session,parts.next())?;
             if parts.next().is_some() { return Err(invalid()); }
             (room,inbox,devices,prior,data_since,typing_prior)
         },
     };
     let fixture_head = || async { if fixture_member { app.head(app.room_partition()).await } else { Ok(0) } };
-    let heads = || async { tokio::try_join!(fixture_head(),to_device::head(&app,&session),device_keys::head(&app),account_data::snapshot(&app,&session.user)) };
-    let (mut head,mut inbox_head,mut directory_head,mut data) = heads().await?;
+    let heads = || async { tokio::try_join!(fixture_head(),to_device::head(app,session),device_keys::head(app),account_data::snapshot(app,&session.user)) };
+    let (head,inbox_head,directory_head,data) = heads().await?;
     if since > head || inbox_since > inbox_head || directory_since > directory_head || data_since > data.seq { return Err(invalid()); }
-    if !full && since == head && inbox_since == inbox_head && directory_since == directory_head && data_since == data.seq {
-        tokio::time::sleep(Duration::from_millis(query.timeout.unwrap_or(0).min(5000))).await;
-        (head,inbox_head,directory_head,data) = heads().await?;
-    }
     let after = since.max(head.saturating_sub(timeline_limit.unwrap_or(50).min(50)));
     let fixture = if fixture_member && (full || head > since) {
         json!({app.room_id():{
             "state":{"events":if full { room_state(&app) } else { vec![] }},
-            "timeline":{"events":app.events(app.room_partition(),after,head,&session).await?,"limited":after > since,"prev_batch":session.cursor("back",after)}
+            "timeline":{"events":app.events(app.room_partition(),after,head,session).await?,"limited":after > since,"prev_batch":session.cursor("back",after)}
         }})
     } else { json!({}) };
-    let (inbox_end,events) = to_device::batch(&app,&session,inbox_since,inbox_head).await?;
-    let (count,unused_fallback) = device_keys::counts(&app,&session).await?;
-    let (mut joined,mut invited,mut left,positions) = rooms::sync_snapshot(&app,&session,&prior,full || directory_head > directory_since,timeline_limit).await?;
+    let (inbox_end,events) = to_device::batch(app,session,inbox_since,inbox_head).await?;
+    let (count,unused_fallback) = device_keys::counts(app,session).await?;
+    let (mut joined,mut invited,mut left,positions) = rooms::sync_snapshot(app,session,&prior,full || directory_head > directory_since,timeline_limit).await?;
     joined.extend(fixture.as_object().ok_or_else(unavailable)?.clone());
     options.filter_members(&mut joined,&app.user_id(&session.user));
-    let mut typing_next = typing::sync(&app,&session,&typing_prior,&positions,fixture_member,&mut joined).await?;
+    let mut typing_next = typing::sync(app,session,&typing_prior,&positions,fixture_member,&mut joined).await?;
     rooms::changed_memberships(&mut invited,&mut left,&typing_prior,&mut typing_next,full);
-    app.auth(&headers).await?;
+    app.auth(headers).await?;
     // Store all inbox entries in the disposable fixture. Only a client that
     // received the response can advance its signed position. No TTL or garbage collection.
-    let cursor = format!("{}~{}~{}~{}~{}~{}",session.cursor(cursor_kind,head),session.cursor("inbox",inbox_end),session.cursor("directory",directory_head),rooms::encode(&session,&positions)?,session.cursor("account-data",data.seq),typing::encode(&session,&typing_next)?);
+    let cursor = format!("{}~{}~{}~{}~{}~{}",session.cursor(cursor_kind,head),session.cursor("inbox",inbox_end),session.cursor("directory",directory_head),rooms::encode(session,&positions)?,session.cursor("account-data",data.seq),typing::encode(session,&typing_next)?);
     let mut account_data = data.add_to_sync(data_since,&mut joined,|room|positions.contains_key(room) || (fixture_member && room==app.room_id()));
-    if initial { add_default_push_rules(&app,&session,&mut account_data)?; }
+    if initial { add_default_push_rules(app,session,&mut account_data)?; }
     // For two users a single directory generation suffices: invalidate both
     // cached key lists rather than retaining a change log.
     let changed = if directory_head > directory_since || positions.keys().any(|room| !prior.contains_key(room)) {
-        rooms::key_peers(&app,&session.user).await?.iter().map(|user| app.user_id(user)).collect::<Vec<_>>()
+        rooms::key_peers(app,&session.user).await?.iter().map(|user| app.user_id(user)).collect::<Vec<_>>()
     } else { vec![] };
     Ok(Json(json!({"next_batch":cursor,"rooms":{"join":joined,"invite":invited,"leave":left},"account_data":account_data,"to_device":{"events":events},"device_lists":{"changed":changed,"left":[]},"device_one_time_keys_count":{"signed_curve25519":count},"device_unused_fallback_key_types":unused_fallback})))
 }
