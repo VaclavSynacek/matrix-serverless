@@ -317,7 +317,12 @@ pub(super) async fn sync(State(app): State<Arc<App>>,headers: HeaderMap,query: s
             // For a changed projection, send a replacement snapshot, including
             // older events if the client expanded its requested timeline.
             let start = since.unwrap_or(0).max(head.saturating_sub(sub.timeline_limit.min(50)));
-            let timeline = app.events(&partition,start,head,&session).await?;
+            let mut num_live = 0;
+            let timeline = app.events(&partition,start,head,&session).await?.into_iter().enumerate().filter_map(|(offset,event)| {
+                if !data.allows_timeline_event(&event) { return None; }
+                if previous.is_some_and(|seq|start+offset as u64+1>seq) { num_live += 1; }
+                Some(event)
+            }).collect::<Vec<_>>();
             let room_id = ruma_common::RoomId::parse(room.as_str()).map_err(|_|invalid())?;
             let indexed = experimental && rooms::has_state_history(&app,&partition).await?;
             let (versions,state): (Vec<_>,Vec<_>) = if indexed {
@@ -354,7 +359,7 @@ pub(super) async fn sync(State(app): State<Arc<App>>,headers: HeaderMap,query: s
             let scope = if experimental {format!("back:{room}")} else {"back".into()};
             let mut payload = json!({"membership":"join","is_dm":is_dm,"bump_stamp":activity,"initial":since.is_none(),"name":name,"avatar":avatar,"joined_count":summary["m.joined_member_count"],
                 "invited_count":summary["m.invited_member_count"],"required_state":state,"timeline":timeline,"limited":start>since.unwrap_or(0),
-                "prev_batch":session.cursor(&scope,start),"num_live":previous.map_or(0,|seq|head-start.max(seq))});
+                "prev_batch":session.cursor(&scope,start),"num_live":num_live});
             if let Some(heroes) = heroes { payload["heroes"] = json!(heroes); }
             if previous.is_some_and(|seq|start<seq) && prior.timeline_limits.get(room).is_some_and(|n|*n<sub.timeline_limit) {
                 payload["expanded_timeline"] = json!(true);
