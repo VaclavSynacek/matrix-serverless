@@ -109,6 +109,10 @@ fn membership(user: &str, room: &RoomId, status: &str) -> Item {
     row
 }
 
+pub(super) async fn room_name(app: &App,id: &RoomId) -> Result<Option<String>> {
+    Ok(read_room(app,id).await?.name.filter(|name|!name.is_empty()))
+}
+
 pub(super) async fn created_at(app: &App,id: &RoomId) -> Result<u64> { Ok(read_room(app,id).await?.created_at) }
 
 async fn read_room(app: &App, id: &RoomId) -> Result<Room> {

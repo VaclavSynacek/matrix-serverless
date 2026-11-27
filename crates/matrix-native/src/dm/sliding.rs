@@ -27,6 +27,7 @@ struct ListFilter {
     not_room_types: Option<Vec<Option<String>>>,
     tags: Option<Vec<String>>,
     not_tags: Option<Vec<String>>,
+    room_name_like: Option<String>,
 }
 
 impl ListFilter {
@@ -164,12 +165,22 @@ pub(super) async fn sync(State(app): State<Arc<App>>,headers: HeaderMap,query: s
             if let Some(activity) = activity(&app,&session,&fixture).await? { candidates.push((activity,fixture.clone(),false,app.encrypted)); }
         }
         candidates.sort_by(|a,b|b.0.cmp(&a.0).then_with(||a.1.cmp(&b.1)));
+        let mut names = BTreeMap::new();
+        if body.lists.values().any(|list|list.filters.room_name_like.is_some()) {
+            for (_,id,_,_) in &candidates {
+                let name = if id==&fixture { Some("Alice & Bob (test only)".to_owned()) }
+                    else { rooms::room_name(&app,&ruma_common::RoomId::parse(id.as_str()).map_err(|_|unavailable())?).await? };
+                if let Some(name) = name { names.insert(id.as_str(),name.to_lowercase()); }
+            }
+        }
         for (name,list) in &body.lists {
+            let search = list.filters.room_name_like.as_ref().map(|name|name.to_lowercase());
             let matching = candidates.iter().filter(|(_,id,invite,encrypted)|list.filters.is_invite.is_none_or(|wanted|wanted==*invite)
                 && list.filters.is_encrypted.is_none_or(|wanted|wanted==*encrypted)
                 // Every room in the current local engine is an untyped chat room.
                 && list.filters.matches_room_type(None)
                 && list.filters.matches_tags(data.tags(id))
+                && search.as_ref().is_none_or(|needle|names.get(id.as_str()).is_some_and(|name|name.contains(needle)))
                 && list.filters.is_dm.is_none_or(|wanted|wanted==direct.contains(id.as_str()))).collect::<Vec<_>>();
             let mut ops = Vec::new();
             let mut configured = std::collections::BTreeSet::new();
