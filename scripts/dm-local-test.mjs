@@ -527,6 +527,24 @@ try {
       assert.equal(untagged.lists.tagged.count,0);
       assert.deepEqual(untagged.lists.tagged.ops,[{op:'INVALIDATE',range:[0,5]}]);
       console.log('PASS: concurrent private tags, exclusion precedence and list invalidation after tag removal');
+      const dmPath = '/user/%40bob%3Alocalhost/account_data/m.direct';
+      const opts = {timeline_limit:0,required_state:[]};
+      const discovery = {lists:{direct:{...opts,filters:{is_dm:true,not_room_types:['m.space'],room_name_like:'fAMILY'}},
+        spaces:{...opts,filters:{room_types:['m.space']}},untyped:{...opts,filters:{room_types:[null],room_name_like:'family'}}}};
+      const beforeDirect = await slide(bob,undefined,200,discovery);
+      assert.equal(beforeDirect.lists.direct.count,0);
+      assert.equal(beforeDirect.lists.spaces.count,0);
+      assert.deepEqual(beforeDirect.lists.untyped.ops[0].room_ids,[newRoom]);
+      await request(dmPath,{method:'PUT',token:bob,body:{'@alice:localhost':[newRoom]}});
+      const afterDirect = await slide(bob,beforeDirect.pos,200,{...discovery,conn_id:null});
+      assert.equal(afterDirect.lists.direct.count,1);
+      assert.equal(afterDirect.rooms[newRoom].is_dm,true);
+      assert.equal((await slide(alice,undefined,200,discovery)).lists.direct.count,0);
+      await request(dmPath,{method:'PUT',token:bob,body:{}});
+      const clearedDm = await slide(bob,afterDirect.pos,200,discovery);
+      assert.equal(clearedDm.rooms[newRoom].is_dm,false);
+      assert.equal(clearedDm.lists.direct.count,0);
+      console.log('PASS: Sliding Sync room type, name and private DM filters, including clearing a DM flag');
       const accountSlide = {...listed,extensions:{account_data:{enabled:true,lists:['all'],rooms:[]}}};
       const accountInitial = await slide(bob,undefined,200,accountSlide);
       assert.ok(accountInitial.extensions.account_data.global.some(e=>e.type==='m.push_rules'));
