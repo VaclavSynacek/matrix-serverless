@@ -288,7 +288,7 @@ fn room_state(app: &App) -> Vec<Value> {
         "event_id":format!("$fixture-{id}"),"origin_server_ts":0
     });
     let bob = app.user_id("bob");
-    let mut events = vec![event("create","m.room.create","",&alice,json!({"creator":alice,"room_version":"6","m.federate":false})),
+    let mut events = vec![event("create","m.room.create","",&alice,json!({"creator":alice,"room_version":rooms::ROOM_VERSION,"m.federate":false})),
         event("alice","m.room.member",&alice,&alice,json!({"membership":"join","displayname":"Alice"})),
         event("bob","m.room.member",&bob,&bob,json!({"membership":"join","displayname":"Bob"})),
         event("name","m.room.name","",&alice,json!({"name":"Alice & Bob (test only)"}))];

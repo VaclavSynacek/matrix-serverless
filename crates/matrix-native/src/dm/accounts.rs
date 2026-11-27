@@ -65,6 +65,7 @@ pub(super) async fn directory_search(State(app): State<Arc<App>>,headers: Header
 pub(super) async fn capabilities(State(app): State<Arc<App>>,headers: HeaderMap) -> Result<Json<Value>> {
     app.auth(&headers).await?;
     Ok(Json(json!({"capabilities":{
+        "m.room_versions":{"default":rooms::ROOM_VERSION,"available":{(rooms::ROOM_VERSION):"stable"}},
         "m.change_password":{"enabled":app.managed_users},
         "m.set_displayname":{"enabled":false},
         "m.set_avatar_url":{"enabled":false},

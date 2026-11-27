@@ -6,6 +6,7 @@ use ruma_common::{OwnedRoomId, RoomId, UserId};
 use std::collections::BTreeMap;
 
 pub(super) const ROOM_LIMIT: usize = 24;
+pub(super) const ROOM_VERSION: &str = "6";
 const INVITE_LIMIT: usize = 8;
 
 #[derive(Deserialize)]
@@ -32,12 +33,12 @@ struct InitialState {
 
 impl Create {
     fn initial_metadata(&self) -> Result<BTreeMap<String,Value>> {
-        if self.room_version.as_deref().is_some_and(|version|version!="6") {
+        if self.room_version.as_deref().is_some_and(|version|version!=ROOM_VERSION) {
             return Err(Error(StatusCode::BAD_REQUEST,"M_UNSUPPORTED_ROOM_VERSION","Only local room version 6 is available"));
         }
         if self.creation_content.as_ref().is_some_and(|content|!content.as_object().is_some_and(|fields|
             fields.is_empty() || fields.len()==1 && fields.get("m.federate")==Some(&Value::Bool(false)))) { return Err(invalid()); }
-        if self.initial_state.len()>4 { return Err(invalid()); }
+        if self.initial_state.len()>5 { return Err(invalid()); }
         let mut seen = std::collections::BTreeSet::new();
         let mut metadata = BTreeMap::new();
         for event in &self.initial_state {
@@ -45,6 +46,9 @@ impl Create {
             match event.kind.as_str() {
                 "m.room.encryption" if event.content==json!({"algorithm":"m.megolm.v1.aes-sha2"}) => {},
                 "m.room.join_rules" if event.content==json!({"join_rule":"invite"}) => {},
+                "m.room.history_visibility" if event.content==json!({"history_visibility":"shared"}) => {
+                    metadata.insert(event.kind.clone(),event.content.clone());
+                },
                 // Element sets can_join on private DMs. This room-state flag
                 // does not create guest accounts or bypass our invite-only join.
                 "m.room.guest_access" if event.content==json!({"guest_access":"forbidden"})
@@ -648,7 +652,7 @@ pub(super) async fn put_state(State(app): State<Arc<App>>, headers: HeaderMap, P
 fn fixed_state(creator: &str,name: Option<&str>,topic: Option<&str>) -> Vec<Value> {
     let event = |kind: &str,content: Value| json!({"type":kind,"state_key":"","sender":creator,"content":content});
     let mut events = vec![
-        event("m.room.create",json!({"creator":creator,"room_version":"6","m.federate":false})),
+        event("m.room.create",json!({"creator":creator,"room_version":ROOM_VERSION,"m.federate":false})),
         event("m.room.join_rules",json!({"join_rule":"invite"})),
         event("m.room.power_levels",json!({"users":{(creator):100},"users_default":0,"invite":50,"kick":50,"ban":50})),
         event("m.room.encryption",json!({"algorithm":"m.megolm.v1.aes-sha2"})),
@@ -717,7 +721,7 @@ async fn versioned_state_in(app: &App,room: &RoomId,pk: &str,first: u64,seq: u64
     if first>seq { return Ok(vec![]); }
     let members = membership_rows(app,room).await?;
     let keys = members.iter().map(|row|Ok(("m.room.member",app.user_id(text(row,"sk").ok_or_else(unavailable)?))))
-        .chain(["m.room.create","m.room.join_rules","m.room.power_levels","m.room.encryption","m.room.name","m.room.topic","m.room.avatar","m.room.pinned_events","m.room.guest_access"]
+        .chain(["m.room.create","m.room.join_rules","m.room.power_levels","m.room.encryption","m.room.name","m.room.topic","m.room.avatar","m.room.pinned_events","m.room.guest_access","m.room.history_visibility"]
             .into_iter().map(|kind|Ok((kind,String::new())))).collect::<Result<Vec<_>>>()?;
     read_state_keys(app,pk,first,seq,keys).await
 }
