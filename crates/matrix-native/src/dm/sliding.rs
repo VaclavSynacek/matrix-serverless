@@ -106,14 +106,17 @@ pub(super) struct Params { pos: Option<String>, timeout: Option<u64>, set_presen
 fn selected(event: &Value,rules: &[(String,String)],own: &str,senders: &std::collections::BTreeSet<&str>) -> bool {
     let kind = event["type"].as_str().unwrap_or_default();
     let key = event["state_key"].as_str().unwrap_or_default();
-    rules.iter().any(|(t,k)| {
-        (t=="*" || t==kind) && match k.as_str() {
+    let matches_key = |k: &str| match k {
             "*" => true,
             "$ME" => key==own,
             "$LAZY" => kind=="m.room.member" && senders.contains(key),
             _ => k==key,
-        }
-    })
+    };
+    if rules.iter().any(|(t,k)|t=="*" && k=="*") {
+        let mut overrides = rules.iter().filter(|(t,_)|t==kind).peekable();
+        return overrides.peek().is_none() || overrides.any(|(_,k)|matches_key(k));
+    }
+    rules.iter().any(|(t,k)|(t=="*" || t==kind) && matches_key(k))
 }
 
 pub(super) async fn sync(State(app): State<Arc<App>>,headers: HeaderMap,query: std::result::Result<Query<Params>,axum::extract::rejection::QueryRejection>,
@@ -150,6 +153,7 @@ pub(super) async fn sync(State(app): State<Arc<App>>,headers: HeaderMap,query: s
         let mut list_results = serde_json::Map::new();
         let mut windows = BTreeMap::new();
         let mut selected_rooms = body.room_subscriptions.clone();
+        let mut list_state = BTreeMap::<String,Vec<Vec<(String,String)>>>::new();
         let data = account_data::snapshot(&app,&session.user).await?;
         let direct = data.direct_rooms();
         let fixture = app.room_id();
@@ -198,7 +202,7 @@ pub(super) async fn sync(State(app): State<Arc<App>>,headers: HeaderMap,query: s
                     if !configured.insert(*id) { continue; }
                     let sub = selected_rooms.entry((*id).clone()).or_default();
                     sub.timeline_limit = sub.timeline_limit.max(list.timeline_limit);
-                    sub.required_state.extend(list.required_state.iter().cloned());
+                    list_state.entry((*id).clone()).or_default().push(list.required_state.clone());
                 }
                 ops.push(json!({"op":"SYNC","range":[first,last],"room_ids":ids}));
             }
@@ -218,8 +222,11 @@ pub(super) async fn sync(State(app): State<Arc<App>>,headers: HeaderMap,query: s
         }
         for (room,sub) in &mut selected_rooms {
             sub.timeline_limit = sub.timeline_limit.min(50);
-            sub.required_state.sort_unstable();
-            sub.required_state.dedup();
+            let mut selectors = list_state.remove(room).unwrap_or_default();
+            if !sub.required_state.is_empty() { selectors.push(std::mem::take(&mut sub.required_state)); }
+            for rules in &mut selectors { rules.sort_unstable(); rules.dedup(); }
+            selectors.sort_unstable();
+            selectors.dedup();
             let Some((activity,_,_,_)) = candidates.iter().find(|(_,id,invite,_)|id==room && !invite) else { continue; };
             let (partition,experimental) = match rooms::authorized_partition(&app,&session,room).await {
                 Ok(value) => value,
@@ -227,7 +234,7 @@ pub(super) async fn sync(State(app): State<Arc<App>>,headers: HeaderMap,query: s
                 Err(error) => return Err(error),
             };
             let head = app.head(&partition).await?;
-            let config = typing::marker(&serde_json::to_string(sub).map_err(|_|unavailable())?);
+            let config = typing::marker(&serde_json::to_string(&(sub.timeline_limit,&selectors)).map_err(|_|unavailable())?);
             let previous = prior.joined.get(room).copied();
             let reconfigured = prior.room_configs.get(room)!=Some(&config);
             if previous.is_some_and(|seq|seq>head) { return Err(unknown_pos()); }
@@ -259,7 +266,7 @@ pub(super) async fn sync(State(app): State<Arc<App>>,headers: HeaderMap,query: s
             let name = state.iter().find(|e|e["type"]=="m.room.name").and_then(|e|e["content"]["name"].as_str()).filter(|name|!name.is_empty()).map(str::to_owned);
             let avatar = state.iter().find(|e|e["type"]=="m.room.avatar").and_then(|e|e["content"]["url"].as_str()).map(str::to_owned);
             let senders = timeline.iter().filter_map(|event|event["sender"].as_str()).collect();
-            state.retain(|event|selected(event,&sub.required_state,&own,&senders));
+            state.retain(|event|selectors.iter().any(|rules|selected(event,rules,&own,&senders)));
             match rooms::authorized_partition(&app,&session,room).await {
                 Ok(_) => {},
                 Err(Error(StatusCode::FORBIDDEN,_,_)) => { next.joined.remove(room); next.room_configs.remove(room); continue; },
@@ -393,3 +400,18 @@ async fn activity(app: &App,session: &Session,room: &str) -> Result<Option<u64>>
 }
 
 fn unknown_pos() -> Error { Error(StatusCode::BAD_REQUEST,"M_UNKNOWN_POS","Unknown sliding sync position") }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wildcard_state_keeps_only_requested_members() {
+        let rules = [("*".into(),"*".into()),("m.room.member".into(),"$LAZY".into()),("m.room.member".into(),"$ME".into())];
+        let own = "@me:local";
+        let senders = std::collections::BTreeSet::from(["@sender:local"]);
+        for user in [own,"@sender:local"] { assert!(selected(&json!({"type":"m.room.member","state_key":user}),&rules,own,&senders)); }
+        assert!(!selected(&json!({"type":"m.room.member","state_key":"@other:local"}),&rules,own,&senders));
+        assert!(selected(&json!({"type":"m.room.name","state_key":""}),&rules,own,&senders));
+    }
+}
