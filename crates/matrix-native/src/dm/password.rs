@@ -12,7 +12,7 @@ pub(super) struct Change {
 fn yes() -> bool { true }
 
 #[derive(Deserialize)]
-struct PasswordStage {
+pub(super) struct PasswordStage {
     #[serde(rename = "type")]
     kind: String,
     session: String,
@@ -20,7 +20,7 @@ struct PasswordStage {
     password: String,
 }
 
-fn challenge(session: &Session, scope: &str, errcode: Option<&str>) -> Response {
+pub(super) fn challenge(session: &Session, scope: &str, errcode: Option<&str>) -> Response {
     let mut body = json!({
         "flows":[{"stages":["m.login.password"]}],
         "params":{}, "session":session.cursor(scope,now_ms()/1000 + 300)
@@ -30,6 +30,17 @@ fn challenge(session: &Session, scope: &str, errcode: Option<&str>) -> Response 
         body["error"] = json!("Password authentication failed or expired");
     }
     (StatusCode::UNAUTHORIZED,Json(body)).into_response()
+}
+
+pub(super) async fn verify_stage(app: &App, session: &Session, scope: &str, auth: PasswordStage, hash: String) -> Result<bool> {
+    if auth.kind != "m.login.password" || auth.identifier.kind != "m.id.user" || auth.password.len() > 512
+        || !(auth.identifier.user == session.user || auth.identifier.user == app.user_id(&session.user))
+        || !session.parse(scope,&auth.session).is_ok_and(|expiry| expiry >= now_ms()/1000) { return Ok(false); }
+    let permit = app.passwords.clone().try_acquire_owned().map_err(|_| Error(StatusCode::TOO_MANY_REQUESTS,"M_LIMIT_EXCEEDED","Try again later"))?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        PasswordHash::new(&hash).is_ok_and(|hash|Argon2::default().verify_password(auth.password.as_bytes(),&hash).is_ok())
+    }).await.map_err(|_|unavailable())
 }
 
 pub(super) async fn change(State(app): State<Arc<App>>, headers: HeaderMap, Json(body): Json<Change>) -> Result<Response> {

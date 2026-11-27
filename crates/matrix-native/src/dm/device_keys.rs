@@ -1,4 +1,5 @@
 mod one_time;
+mod cross_signing;
 
 use super::*;
 use axum::routing::post;
@@ -20,6 +21,7 @@ pub(super) fn routes() -> Router<Arc<App>> {
         .route("/keys/upload", post(upload))
         .route("/keys/query", post(query))
         .route("/keys/claim", post(one_time::claim))
+        .route("/keys/device_signing/upload",post(cross_signing::upload))
 }
 
 #[derive(Deserialize)]
@@ -114,10 +116,20 @@ async fn query(State(app): State<Arc<App>>, headers: HeaderMap, Json(body): Json
     if body.device_keys.len() > 16 || body.device_keys.values().any(|ids| ids.len() > 32) { return Err(invalid()); }
     let peers = rooms::key_peers(&app,&session.user).await?;
     let mut response = Map::new();
+    let mut masters = Map::new();
+    let mut self_signing = Map::new();
+    let mut user_signing = Map::new();
     for (user_id, ids) in body.device_keys {
         let id = ruma_common::UserId::parse(user_id.as_str()).map_err(|_|invalid())?;
         let user = rooms::account_localpart(&app,&id)?;
         if !peers.contains(user) { continue; }
+        if let Some((_,keys)) = cross_signing::read(&app,user).await? {
+            if let Some(master) = keys.master_key { masters.insert(user_id.clone(),master); }
+            if let Some(key) = keys.self_signing_key { self_signing.insert(user_id.clone(),key); }
+            if user==session.user {
+                if let Some(key) = keys.user_signing_key { user_signing.insert(user_id.clone(),key); }
+            }
+        }
         let pk = format!("device-keys#{user}");
         let mut devices = Map::new();
         let too_many = || Error(StatusCode::BAD_REQUEST,"M_LIMIT_EXCEEDED","Too many test devices");
@@ -141,7 +153,7 @@ async fn query(State(app): State<Arc<App>>, headers: HeaderMap, Json(body): Json
         }
         response.insert(user_id, Value::Object(devices));
     }
-    Ok(Json(json!({"device_keys":response,"failures":{}})))
+    Ok(Json(json!({"device_keys":response,"failures":{},"master_keys":masters,"self_signing_keys":self_signing,"user_signing_keys":user_signing})))
 }
 
 #[cfg(test)]
