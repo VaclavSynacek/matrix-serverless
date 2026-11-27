@@ -1185,6 +1185,10 @@ try {
       await replyInThread(alice,threadFirst.event_id,threadFirst.event_id,'start-thread-on-redacted-reply',400);
       console.log('PASS: a redacted root permits replies only if the thread already existed');
       const threadEdit = await edit(alice,afterThreadRedaction.event_id,'edit-thread-reply');
+      const pageWithEdits = await threadPage();
+      const revisedReply = pageWithEdits.chunk.find(e=>e.event_id===afterThreadRedaction.event_id);
+      assert.equal(revisedReply.unsigned['m.relations']['m.replace'].event_id,threadEdit.event_id);
+      assert.ok(!pageWithEdits.chunk.some(e=>e.event_id===threadEdit.event_id));
       const reactionToEdit = await react(bob,threadEdit.event_id,'reaction-in-thread');
       for (const id of [threadEdit.event_id,reactionToEdit.event_id]) {
         await threadedRead(bob,'m.read',id,'main',400);
@@ -1194,6 +1198,10 @@ try {
       const inheritedReceipt = (await threadReceipts(alice))[reactionToEdit.event_id]['m.read']['@bob:localhost'];
       assert.equal(inheritedReceipt.thread_id,threadRoot.event_id);
       console.log('PASS: edits and reactions to threaded messages inherit the thread receipt scope');
+      await redact(alice,threadEdit.event_id,'redact-thread-edit');
+      const restoredReply = (await threadPage()).chunk.find(e=>e.event_id===afterThreadRedaction.event_id);
+      assert.equal(restoredReply.unsigned?.['m.relations']?.['m.replace'],undefined);
+      console.log('PASS: thread relation pages bundle replacements while omitting redacted edits');
       const summary = (await getEvent(bob,threadRoot.event_id)).unsigned['m.relations']['m.thread'];
       assert.equal(summary.count,3);
       assert.equal(summary.latest_event.event_id,continued.event_id);

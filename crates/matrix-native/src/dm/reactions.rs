@@ -161,6 +161,7 @@ async fn related(app: &App,headers: &HeaderMap,room: &str,target: &str,relation:
     for row in rows.items() {
         let seq = integer(row,"seq").ok_or_else(unavailable)?;
         end = if backwards {seq-1} else {seq};
+        if text(row,"relation_type").is_some_and(|indexed|relation.is_some_and(|wanted|canonical_relation(indexed)!=wanted)) { continue; }
         let event = app.read(&partition,&event_key(seq)).await?.ok_or_else(unavailable)?;
         let mut event = event_response(&event,&session)?;
         let meta = &event["content"]["m.relates_to"];
@@ -174,6 +175,7 @@ async fn related(app: &App,headers: &HeaderMap,room: &str,target: &str,relation:
             chunk.push(event);
         }
     }
+    bundle_page(app,&session,&partition,Some(room),head,&mut chunk).await?;
     app.auth(headers).await?;
     rooms::authorized_partition(app,&session,room).await?;
     let (_,parent) = indexed_event(app,&session,&partition,target).await?;
