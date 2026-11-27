@@ -63,6 +63,27 @@ struct Position {
     direct: BTreeMap<String,bool>,
 }
 
+impl Position {
+    fn map_room_ids(&mut self,convert: impl Fn(String)->String) {
+        fn remap<V>(map: &mut BTreeMap<String,V>,convert: &impl Fn(String)->String) {
+            *map = std::mem::take(map).into_iter().map(|(id,value)|(convert(id),value)).collect();
+        }
+        remap(&mut self.joined,&convert);
+        remap(&mut self.room_configs,&convert);
+        remap(&mut self.membership,&convert);
+        remap(&mut self.direct,&convert);
+    }
+
+    fn compact(&mut self,server: &str) {
+        let suffix = format!(":{server}");
+        self.map_room_ids(|id|id.strip_suffix(&suffix).map(str::to_owned).unwrap_or(id));
+    }
+
+    fn expand(&mut self,server: &str) {
+        self.map_room_ids(|id|if id.contains(':') {id} else {format!("{id}:{server}")});
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Request {
@@ -146,7 +167,9 @@ pub(super) async fn sync(State(app): State<Arc<App>>,headers: HeaderMap,query: s
     let prior = if let Some(pos) = &query.pos {
         let (body,tag) = pos.rsplit_once('~').filter(|_|pos.len()<=12500).ok_or_else(unknown_pos)?;
         session.parse(&format!("{scope}:{body}"),tag).map_err(|_|unknown_pos())?;
-        serde_json::from_slice(&B64.decode(body).map_err(|_|unknown_pos())?).map_err(|_|unknown_pos())?
+        let mut position: Position = serde_json::from_slice(&B64.decode(body).map_err(|_|unknown_pos())?).map_err(|_|unknown_pos())?;
+        position.expand(&app.server);
+        position
     } else { Position::default() };
     let inbox = body.extensions.to_device.as_ref().filter(|ext|ext.enabled);
     let inbox_since = inbox.and_then(|ext|ext.since.as_deref()).map(|token|session.parse("inbox",token)).transpose()?.unwrap_or(0);
@@ -381,6 +404,7 @@ pub(super) async fn sync(State(app): State<Arc<App>>,headers: HeaderMap,query: s
         app.auth(&headers).await?;
         let now = tokio::time::Instant::now();
         if query.pos.is_none() || next!=prior || inbox_ready || now>=deadline {
+            next.compact(&app.server);
             let body = B64.encode(serde_json::to_vec(&next).map_err(|_|unavailable())?);
             let tag = session.cursor(&format!("{scope}:{body}"),0);
             return Ok(Json(json!({"pos":format!("{body}~{tag}"),"rooms":result,"lists":list_results,"extensions":extensions})));
