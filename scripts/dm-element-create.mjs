@@ -168,6 +168,24 @@ try {
   assert.equal(download.status(),200);
   await bob.waitForFunction(text=>globalThis.__dmAttachmentCleartext===text,{timeout},original);
   console.log('PASS: Element shared and decrypted a byte-exact encrypted attachment in the managed DM');
+  await alice.bringToFront();
+  const target = (await alice.waitForFunction(text=>[...document.querySelectorAll('.mx_EventTile')].find(e=>e.innerText.includes(text)),{timeout},finalMarker)).asElement();
+  assert.ok(target);
+  await target.hover();
+  const options = await target.waitForSelector('.mx_MessageActionBar [title="Options"], .mx_MessageActionBar [aria-label="Options"]',{timeout,visible:true});
+  await options.click();
+  await (await byText(alice,'[role="menuitem"],button','^Remove$')).click();
+  const [removed] = await Promise.all([alice.waitForResponse(r=>new URL(r.url()).pathname.includes('/redact/')&&r.request().method()==='PUT',{timeout}),
+    byText(alice,'[role="dialog"] button,[role="dialog"] [role="button"]','^Remove$').then(button=>button.click())]);
+  assert.equal(removed.status(),200,'Element redaction request');
+  for (const page of [bob,alice]) {
+    await page.waitForFunction(text=>![...document.querySelectorAll('.mx_EventTile')].some(e=>e.innerText.includes(text)),{timeout},finalMarker);
+    await displays(page,'Message deleted');
+  }
+  await bob.reload({waitUntil:'domcontentloaded'});
+  await displays(bob,'Message deleted');
+  assert.ok(!(await bob.evaluate(text=>document.body.innerText.includes(text),finalMarker)));
+  console.log('PASS: stock Element removed an encrypted message from both timelines and it remained redacted after reload');
 } catch (error) {
   for (const ctx of contexts) for (const page of await ctx.pages()) {
     console.error(await page.evaluate(()=>({body:document.body.innerText.slice(-1200),controls:[...document.querySelectorAll('button,[role="button"],input')].slice(-45).map(e=>e.getAttribute('aria-label')||e.getAttribute('placeholder')||e.textContent.trim()).filter(Boolean)})).catch(()=>undefined));
