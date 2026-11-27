@@ -120,7 +120,12 @@ try {
     const id = mxc.split('/').at(-1);
     const download = `/_matrix/client/v1/media/download/localhost/${id}`;
     assert.equal((await localMedia(download)).status,401);
-    assert.equal((await localMedia(`/_matrix/media/v3/download/localhost/${id}`,{token:bob})).status,404);
+    const legacy = `/_matrix/media/v3/download/localhost/${id}`;
+    assert.equal((await localMedia(legacy)).status,404);
+    assert.equal((await localMedia(legacy,{token:'not-a-token'})).status,401);
+    const legacyAuthenticated = await localMedia(legacy,{token:bob});
+    assert.equal(legacyAuthenticated.status,200);
+    assert.deepEqual(Buffer.from(await legacyAuthenticated.arrayBuffer()),ciphertext);
     assert.equal((await localMedia(download.replace('localhost/','other.example/'),{token:bob})).status,404);
     const result = await localMedia(download+'/untrusted.html',{token:bob});
     assert.equal(result.status,200);

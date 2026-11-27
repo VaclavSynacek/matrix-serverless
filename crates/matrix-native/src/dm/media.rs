@@ -52,8 +52,21 @@ async fn download_named(State(app): State<Arc<App>>,headers: HeaderMap,Path((ser
     serve(&app,&headers,&server,&id).await
 }
 
+async fn legacy_download(State(app): State<Arc<App>>,headers: HeaderMap,Path((server,id)): Path<(String,String)>) -> Result<Response> {
+    // Some clients attach a Bearer token even on the old path. Treat the
+    // path as an authenticated alias, never as access to public media.
+    if !headers.contains_key(axum::http::header::AUTHORIZATION) { return Err(missing()); }
+    serve(&app,&headers,&server,&id).await
+}
+async fn legacy_download_named(State(app): State<Arc<App>>,headers: HeaderMap,Path((server,id,_name)): Path<(String,String,String)>) -> Result<Response> {
+    legacy_download(State(app),headers,Path((server,id))).await
+}
+
 pub(super) fn routes() -> Router<Arc<App>> {
     Router::new().route("/_matrix/media/v3/upload",axum::routing::post(upload))
+        .route("/_matrix/media/v3/config",get(config))
+        .route("/_matrix/media/v3/download/{server}/{id}",get(legacy_download))
+        .route("/_matrix/media/v3/download/{server}/{id}/{filename}",get(legacy_download_named))
         .route("/_matrix/client/v1/media/config",get(config))
         .route("/_matrix/client/v1/media/download/{server}/{id}",get(download))
         .route("/_matrix/client/v1/media/download/{server}/{id}/{filename}",get(download_named))
