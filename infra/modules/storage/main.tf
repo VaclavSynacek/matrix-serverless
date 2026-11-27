@@ -19,11 +19,18 @@ variable "recovery_days" {
   }
 }
 
+variable "deletion_protection" {
+  description = "Prevent deletion of the DynamoDB table at the AWS control plane."
+  type        = bool
+  default     = false
+}
+
 resource "aws_dynamodb_table" "matrix" {
-  name         = var.name
-  billing_mode = "PAY_PER_REQUEST"
-  hash_key     = "pk"
-  range_key    = "sk"
+  name                        = var.name
+  billing_mode                = "PAY_PER_REQUEST"
+  hash_key                    = "pk"
+  range_key                   = "sk"
+  deletion_protection_enabled = var.deletion_protection
   attribute {
     name = "pk"
     type = "S"

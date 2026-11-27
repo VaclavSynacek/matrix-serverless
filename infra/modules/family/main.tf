@@ -42,12 +42,19 @@ variable "recovery_days" {
   default = 35
 }
 
+variable "deletion_protection" {
+  description = "Protect the durable database from accidental deletion, including replacement."
+  type        = bool
+  default     = true
+}
+
 data "aws_caller_identity" "current" {}
 
 module "storage" {
-  source        = "../storage"
-  name          = "${var.name}-matrix"
-  recovery_days = var.recovery_days
+  source              = "../storage"
+  name                = "${var.name}-matrix"
+  recovery_days       = var.recovery_days
+  deletion_protection = var.deletion_protection
 }
 
 module "users" {
