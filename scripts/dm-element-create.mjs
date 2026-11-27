@@ -2,7 +2,8 @@
 // This only uses disposable accounts and drives the unmodified Element UI.
 import assert from 'node:assert/strict';
 import {createRequire} from 'node:module';
-import {readFile,rename,writeFile} from 'node:fs/promises';
+import {mkdtemp,readFile,rename,rm,writeFile} from 'node:fs/promises';
+import {resolve} from 'node:path';
 import {setTimeout as sleep} from 'node:timers/promises';
 import {randomUUID} from 'node:crypto';
 
@@ -12,6 +13,7 @@ const tools = process.env.BROWSER_TOOLS_DIR ?? `${process.env.HOME}/.agents/skil
 const {connect} = createRequire(`${tools}/package.json`)('puppeteer-core');
 const browser = await connect({browserURL:`http://localhost:${port}`});
 const contexts = [];
+let attachmentDir;
 const origin = 'http://127.0.0.1:38083';
 const timeout = 20000;
 const composerSelector = '[contenteditable="true"][role="textbox"], .mx_BasicMessageComposer_input[contenteditable="true"]';
@@ -26,6 +28,18 @@ const displays = (page,marker) => page.waitForFunction(text=>[...document.queryS
 async function open(user) {
   const context = await browser.createBrowserContext(); contexts.push(context);
   const page = await context.newPage();
+  if (user==='bob') await page.evaluateOnNewDocument(() => {
+    if (window!==window.top || !globalThis.crypto?.subtle) return;
+    const decrypt = SubtleCrypto.prototype.decrypt;
+    SubtleCrypto.prototype.decrypt = async function(algorithm,key,ciphertext) {
+      const clear = await decrypt.call(this,algorithm,key,ciphertext);
+      if (algorithm?.name==='AES-CTR' && clear.byteLength===62) {
+        const text = new TextDecoder().decode(clear);
+        if (text.startsWith('Element DM attachment ')) globalThis.__dmAttachmentCleartext = text;
+      }
+      return clear;
+    };
+  });
   await page.goto(`${origin}/#/login`,{waitUntil:'domcontentloaded'});
   await page.waitForSelector('#mx_LoginForm_username',{timeout});
   await page.type('#mx_LoginForm_username',user);
@@ -135,6 +149,25 @@ try {
     await bob.waitForSelector('.mx_WhoIsTypingTile_label',{timeout,hidden:true});
   } finally { bob.off('response',onResponse); }
   console.log('PASS: stock Element displays and clears typing and submits a read receipt for the new message');
+  attachmentDir = await mkdtemp(resolve('artifacts/element-dm-file-'));
+  const filename = `dm-${randomUUID().slice(0,8)}.txt`;
+  const original = `Element DM attachment ${randomUUID()}!!!\n`;
+  assert.equal(Buffer.byteLength(original),62);
+  const file = `${attachmentDir}/${filename}`;
+  await writeFile(file,original,{mode:0o600});
+  const input = await alice.$('input[type=file][multiple]');
+  assert.ok(input,'Element attachment input was missing');
+  await input.uploadFile(file);
+  const submit = await alice.waitForSelector('button.mx_Dialog_primary',{timeout,visible:true});
+  const [upload,fileEvent] = await Promise.all([waitResponse(alice,'/upload','POST'),encryptedSend(alice),submit.click()]);
+  assert.equal(upload.status(),200);
+  assert.equal(fileEvent.status(),200);
+  const attachment = await byText(bob,'.mx_MFileBody_info',filename.replace('.','\\.'));
+  const downloaded = bob.waitForResponse(response=>response.request().method()==='GET' && new URL(response.url()).pathname.includes('/download/'),{timeout});
+  const [download] = await Promise.all([downloaded,attachment.click()]);
+  assert.equal(download.status(),200);
+  await bob.waitForFunction(text=>globalThis.__dmAttachmentCleartext===text,{timeout},original);
+  console.log('PASS: Element shared and decrypted a byte-exact encrypted attachment in the managed DM');
 } catch (error) {
   for (const ctx of contexts) for (const page of await ctx.pages()) {
     console.error(await page.evaluate(()=>({body:document.body.innerText.slice(-1200),controls:[...document.querySelectorAll('button,[role="button"],input')].slice(-45).map(e=>e.getAttribute('aria-label')||e.getAttribute('placeholder')||e.textContent.trim()).filter(Boolean)})).catch(()=>undefined));
@@ -142,5 +175,6 @@ try {
   throw error;
 } finally {
   for (const ctx of contexts) await ctx.close();
+  if (attachmentDir) await rm(attachmentDir,{recursive:true,force:true});
   browser.disconnect();
 }
