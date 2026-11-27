@@ -17,7 +17,7 @@ variable "hostname" {
   description = "Permanent Matrix server name and CloudFront alias. Changing this changes Matrix IDs."
   type        = string
   validation {
-    condition     = can(regex("^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$", var.hostname)) && length(var.hostname) <= 253
+    condition     = length(var.hostname) <= 253 && length(split(".", var.hostname)) >= 2 && alltrue([for label in split(".", var.hostname) : can(regex("^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$", label))])
     error_message = "Use a lowercase DNS hostname without a scheme, port or path."
   }
 }

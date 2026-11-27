@@ -58,6 +58,12 @@ run "managed_family_plan" {
   }
 }
 
+run "reject_non_dns_matrix_identity" {
+  command = plan
+  variables { hostname = "chat.example.org:8448" }
+  expect_failures = [var.hostname]
+}
+
 run "managed_dns_plan" {
   command = plan
   variables { route53_zone_id = "Z01234567890123456789" }
