@@ -30,11 +30,29 @@ variable "dm_recovery_days" {
   }
 }
 
+variable "staging_push_archive" {
+  description = "Opt in to live Android push rehearsal for the disposable managed stack."
+  type        = string
+  default     = null
+}
+
 module "storage" {
   count         = var.dm_test_server_name == null ? 0 : 1
   source        = "../modules/storage"
   name          = "matrix-g0-dm-test"
   recovery_days = var.dm_recovery_days
+  push_stream   = var.staging_push_archive != null
+}
+
+module "push" {
+  count      = var.staging_push_archive == null ? 0 : 1
+  source     = "../modules/push"
+  name       = "matrix-g0"
+  archive    = var.staging_push_archive
+  table_name = module.storage[0].table.name
+  table_arn  = module.storage[0].table.arn
+  stream_arn = module.storage[0].table.stream_arn
+  server     = var.dm_test_server_name
 }
 
 moved {

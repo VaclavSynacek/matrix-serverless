@@ -88,6 +88,18 @@ resource "aws_instance" "builder" {
   tags       = { Name = "matrix-g0-arm-builder" }
   depends_on = [aws_iam_role_policy.builder, aws_iam_role_policy_attachment.session_manager]
 }
+variable "wake_session_builder" {
+  description = "Start the existing session builder when it has auto-stopped."
+  type        = bool
+  default     = false
+}
+
+resource "aws_ec2_instance_state" "session" {
+  count       = var.session_builder && var.wake_session_builder ? 1 : 0
+  instance_id = aws_instance.builder.id
+  state       = "running"
+}
+
 output "bucket" { value = aws_s3_bucket.build.id }
 output "instance_id" { value = aws_instance.builder.id }
 output "session_builder" { value = var.session_builder }
