@@ -51,6 +51,8 @@ struct Position {
     #[serde(default,skip_serializing_if="Option::is_none")]
     directory: Option<u64>,
     #[serde(default,skip_serializing_if="Option::is_none")]
+    key_inventory: Option<(usize,bool)>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
     account_data: Option<(u64,String)>,
     #[serde(default,skip_serializing_if="BTreeMap::is_empty")]
     typing: typing::Snapshot,
@@ -306,6 +308,7 @@ pub(super) async fn sync(State(app): State<Arc<App>>,headers: HeaderMap,query: s
         if e2ee {
             let directory = device_keys::head(&app).await?;
             let (count,fallback) = device_keys::counts(&app,&session).await?;
+            next.key_inventory = Some((count,!fallback.is_empty()));
             let mut payload = json!({"device_one_time_keys_count":{"signed_curve25519":count},"device_unused_fallback_key_types":fallback});
             // Reuse the classic sync conservative directory invalidation: refresh
             // current peers after key or membership changes, without a left log.
