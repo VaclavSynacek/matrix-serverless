@@ -648,7 +648,7 @@ pub(super) async fn sliding_membership(app: &App,room: &RoomId,user: &str,status
     Ok(Some((id,ts,json!({"membership":"invite","invite_state":stripped}))))
 }
 
-fn summary(events: &[Value],own_id: &str) -> Value {
+pub(super) fn summary(events: &[Value],own_id: &str) -> Value {
     let named = events.iter().any(|event|event["type"]=="m.room.name"
         && event["content"]["name"].as_str().is_some_and(|name|!name.is_empty()));
     let mut joined = 0;

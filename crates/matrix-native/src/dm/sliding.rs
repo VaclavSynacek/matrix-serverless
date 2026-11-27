@@ -242,8 +242,14 @@ pub(super) async fn sync(State(app): State<Arc<App>>,headers: HeaderMap,query: s
                 let id = ruma_common::RoomId::parse(room.as_str()).map_err(|_|invalid())?;
                 rooms::state_at(&app,&id,head).await?
             } else { room_state(&app) };
-            let joined_count = state.iter().filter(|e|e["type"]=="m.room.member" && e["content"]["membership"]=="join").count();
-            let invited_count = state.iter().filter(|e|e["type"]=="m.room.member" && e["content"]["membership"]=="invite").count();
+            let summary = rooms::summary(&state,&own);
+            let heroes = summary["m.heroes"].as_array().map(|ids|ids.iter().filter_map(|id| {
+                let member = state.iter().find(|event|event["type"]=="m.room.member" && &event["state_key"]==id)?;
+                let mut hero = json!({"user_id":id});
+                if let Some(name) = member["content"]["displayname"].as_str() { hero["display_name"] = json!(name); }
+                if let Some(avatar) = member["content"]["avatar_url"].as_str() { hero["avatar_url"] = json!(avatar); }
+                Some(hero)
+            }).collect::<Vec<_>>());
             let name = state.iter().find(|e|e["type"]=="m.room.name").and_then(|e|e["content"]["name"].as_str()).filter(|name|!name.is_empty()).map(str::to_owned);
             let avatar = state.iter().find(|e|e["type"]=="m.room.avatar").and_then(|e|e["content"]["url"].as_str()).map(str::to_owned);
             let senders = timeline.iter().filter_map(|event|event["sender"].as_str()).collect();
@@ -254,9 +260,11 @@ pub(super) async fn sync(State(app): State<Arc<App>>,headers: HeaderMap,query: s
                 Err(error) => return Err(error),
             }
             let scope = if experimental {format!("back:{room}")} else {"back".into()};
-            result.insert(room.clone(),json!({"membership":"join","is_dm":is_dm,"bump_stamp":activity,"initial":since.is_none(),"name":name,"avatar":avatar,"joined_count":joined_count,
-                "invited_count":invited_count,"required_state":state,"timeline":timeline,"limited":start>since.unwrap_or(0),
-                "prev_batch":session.cursor(&scope,start),"num_live":previous.map_or(0,|seq|head-start.max(seq))}));
+            let mut payload = json!({"membership":"join","is_dm":is_dm,"bump_stamp":activity,"initial":since.is_none(),"name":name,"avatar":avatar,"joined_count":summary["m.joined_member_count"],
+                "invited_count":summary["m.invited_member_count"],"required_state":state,"timeline":timeline,"limited":start>since.unwrap_or(0),
+                "prev_batch":session.cursor(&scope,start),"num_live":previous.map_or(0,|seq|head-start.max(seq))});
+            if let Some(heroes) = heroes { payload["heroes"] = json!(heroes); }
+            result.insert(room.clone(),payload);
         }
         for (id,status) in &member_rooms {
             let room = id.as_str();
