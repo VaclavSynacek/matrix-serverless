@@ -544,13 +544,22 @@ async fn has_state_history(app: &App,pk: &str) -> Result<bool> {
 }
 
 async fn state_event_in(app: &App,pk: &str,kind: &str,state_key: &str,first: u64,seq: u64) -> Result<Option<Value>> {
+    Ok(versioned_state_event(app,pk,kind,state_key,first,seq).await?.map(|(_,event)|event))
+}
+
+async fn versioned_state_event(app: &App,pk: &str,kind: &str,state_key: &str,first: u64,seq: u64) -> Result<Option<(u64,Value)>> {
     let page = app.db().await.query().table_name(&app.table).consistent_read(true).scan_index_forward(false).limit(1)
         .key_condition_expression("pk = :pk AND sk BETWEEN :first AND :last")
         .expression_attribute_values(":pk",string(pk))
         .expression_attribute_values(":first",string(state_history_key(kind,state_key,first)))
         .expression_attribute_values(":last",string(state_history_key(kind,state_key,seq)))
         .send().await.map_err(|_|unavailable())?;
-    page.items().first().map(|row|serde_json::from_str(text(row,"json").ok_or_else(unavailable)?).map_err(|_|unavailable())).transpose()
+    page.items().first().map(|row| {
+        let (_,version) = text(row,"sk").and_then(|key|key.rsplit_once('#')).ok_or_else(unavailable)?;
+        let version = version.parse().map_err(|_|unavailable())?;
+        let event = serde_json::from_str(text(row,"json").ok_or_else(unavailable)?).map_err(|_|unavailable())?;
+        Ok((version,event))
+    }).transpose()
 }
 
 pub(super) async fn members_at(app: &App,pk: &str,senders: &BTreeMap<String,u64>) -> Result<Vec<Value>> {
@@ -563,27 +572,35 @@ pub(super) async fn members_at(app: &App,pk: &str,senders: &BTreeMap<String,u64>
 }
 
 pub(super) async fn state_at(app: &App,room: &RoomId,seq: u64) -> Result<Vec<Value>> {
+    Ok(versioned_state_at(app,room,seq).await?.into_iter().map(|(_,event)|event).collect())
+}
+
+pub(super) async fn versioned_state_at(app: &App,room: &RoomId,seq: u64) -> Result<Vec<(u64,Value)>> {
     let pk = room_partition(room);
     if !has_state_history(app,&pk).await? {
         return Err(Error(StatusCode::NOT_IMPLEMENTED,"M_UNRECOGNIZED","Room predates the historical state index"));
     }
-    state_in(app,room,&pk,0,seq).await
+    versioned_state_in(app,room,&pk,0,seq).await
 }
 
-pub(super) async fn state_in(app: &App,room: &RoomId,pk: &str,first: u64,seq: u64) -> Result<Vec<Value>> {
+async fn state_in(app: &App,room: &RoomId,pk: &str,first: u64,seq: u64) -> Result<Vec<Value>> {
+    Ok(versioned_state_in(app,room,pk,first,seq).await?.into_iter().map(|(_,event)|event).collect())
+}
+
+async fn versioned_state_in(app: &App,room: &RoomId,pk: &str,first: u64,seq: u64) -> Result<Vec<(u64,Value)>> {
     if first>seq { return Ok(vec![]); }
-    let mut result = membership_in(app,room,pk,first,seq).await?;
+    let mut result = versioned_membership_in(app,room,pk,first,seq).await?;
     for kind in ["m.room.create","m.room.join_rules","m.room.power_levels","m.room.encryption","m.room.name","m.room.topic","m.room.avatar","m.room.pinned_events"] {
-        if let Some(event) = state_event_in(app,pk,kind,"",first,seq).await? { result.push(event); }
+        if let Some(event) = versioned_state_event(app,pk,kind,"",first,seq).await? { result.push(event); }
     }
     Ok(result)
 }
 
-async fn membership_in(app: &App,room: &RoomId,pk: &str,first: u64,seq: u64) -> Result<Vec<Value>> {
+async fn versioned_membership_in(app: &App,room: &RoomId,pk: &str,first: u64,seq: u64) -> Result<Vec<(u64,Value)>> {
     let mut result = Vec::new();
     for row in &membership_rows(app,room).await? {
         let id = app.user_id(text(row,"sk").ok_or_else(unavailable)?);
-        if let Some(event) = state_event_in(app,pk,"m.room.member",&id,first,seq).await? { result.push(event); }
+        if let Some(event) = versioned_state_event(app,pk,"m.room.member",&id,first,seq).await? { result.push(event); }
     }
     Ok(result)
 }
@@ -593,7 +610,7 @@ pub(super) async fn membership_snapshot(app: &App,room: &str,pk: &str,seq: u64) 
         return Err(Error(StatusCode::NOT_IMPLEMENTED,"M_UNRECOGNIZED","Room predates the historical state index"));
     }
     let id = RoomId::parse(room).map_err(|_|invalid())?;
-    membership_in(app,&id,pk,0,seq).await
+    Ok(versioned_membership_in(app,&id,pk,0,seq).await?.into_iter().map(|(_,event)|event).collect())
 }
 
 pub(super) async fn state(app: &App, session: &Session, room: &str) -> Result<Vec<Value>> {

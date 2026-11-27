@@ -303,7 +303,9 @@ pub(super) async fn sync(State(app): State<Arc<App>>,headers: HeaderMap,query: s
             let start = since.unwrap_or(0).max(head.saturating_sub(sub.timeline_limit.min(50)));
             let timeline = app.events(&partition,start,head,&session).await?;
             let room_id = ruma_common::RoomId::parse(room.as_str()).map_err(|_|invalid())?;
-            let mut state = if experimental { rooms::state_at(&app,&room_id,head).await? } else { room_state(&app) };
+            let (versions,state): (Vec<_>,Vec<_>) = if experimental {
+                rooms::versioned_state_at(&app,&room_id,head).await?.into_iter().unzip()
+            } else { let state = room_state(&app); (vec![0;state.len()],state) };
             let summary = rooms::summary(&state,&own);
             let heroes = summary["m.heroes"].as_array().map(|ids|ids.iter().filter_map(|id| {
                 let member = state.iter().find(|event|event["type"]=="m.room.member" && &event["state_key"]==id)?;
@@ -315,17 +317,13 @@ pub(super) async fn sync(State(app): State<Arc<App>>,headers: HeaderMap,query: s
             let name = state.iter().find(|e|e["type"]=="m.room.name").and_then(|e|e["content"]["name"].as_str()).filter(|name|!name.is_empty()).map(str::to_owned);
             let avatar = state.iter().find(|e|e["type"]=="m.room.avatar").and_then(|e|e["content"]["url"].as_str()).map(str::to_owned);
             let senders = timeline.iter().filter_map(|event|event["sender"].as_str()).collect::<std::collections::BTreeSet<_>>();
-            let changed = if let Some(since) = since.filter(|_|experimental) {
-                rooms::state_in(&app,&room_id,&partition,since+1,head).await?.into_iter()
-                    .filter_map(|event|event["event_id"].as_str().map(str::to_owned)).collect::<std::collections::BTreeSet<_>>()
-            } else { Default::default() };
-            state.retain(|event| {
+            let state = state.into_iter().zip(versions).filter_map(|(event,version)| {
                 let lazy_needed = event["type"]=="m.room.member"
                     && event["state_key"].as_str().is_some_and(|user|senders.contains(user))
                     && selectors.iter().flatten().any(|(kind,key)|(kind=="m.room.member" || kind=="*") && key=="$LAZY");
-                let fresh = since.is_none() || lazy_needed || event["event_id"].as_str().is_some_and(|id|changed.contains(id));
-                fresh && selectors.iter().any(|rules|selected(event,rules,&own,&senders))
-            });
+                let fresh = since.is_none_or(|since|version>since) || lazy_needed;
+                (fresh && selectors.iter().any(|rules|selected(&event,rules,&own,&senders))).then_some(event)
+            }).collect::<Vec<_>>();
             match rooms::authorized_partition(&app,&session,room).await {
                 Ok(_) => {},
                 Err(Error(StatusCode::FORBIDDEN,_,_)) => { next.joined.remove(room); next.room_configs.remove(room); next.timeline_limits.remove(room); next.join_generations.remove(room); next.direct.remove(room); continue; },
