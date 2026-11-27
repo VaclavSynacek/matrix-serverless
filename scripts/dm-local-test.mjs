@@ -1086,6 +1086,11 @@ try {
       const withEdit = await getEvent(bob,editTarget.event_id);
       assert.equal(withEdit.content.ciphertext,'original opaque ciphertext');
       assert.equal(withEdit.unsigned['m.relations']['m.replace'].event_id,secondEdit.event_id);
+      const editBoundary = (await context(bob,editTarget.event_id,0)).start;
+      const tinyHistory = await request(`${path}/messages?dir=f&limit=1&from=${encodeURIComponent(editBoundary)}`,{token:bob});
+      assert.deepEqual(tinyHistory.chunk.map(event=>event.event_id),[editTarget.event_id]);
+      assert.equal(tinyHistory.chunk[0].unsigned['m.relations']['m.replace'].event_id,secondEdit.event_id);
+      console.log('PASS: paginated history bundles an edit even when the replacement is outside the returned window');
       await redact(alice,secondEdit.event_id,'redact-newest-edit');
       assert.equal((await context(bob,editTarget.event_id,0)).event.unsigned['m.relations']['m.replace'].event_id,edited.event_id);
       await redact(alice,edited.event_id,'redact-edit');

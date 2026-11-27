@@ -23,11 +23,21 @@ pub(super) fn index(app: &App,partition: &str,content: &Value,seq: u64) -> Resul
     Ok(TransactWriteItem::builder().put(put).build())
 }
 
-pub(super) async fn replacement_bundle(app: &App,session: &Session,partition: &str,event: &Value) -> Result<Option<Value>> {
-    if event["type"]!="m.room.encrypted" || event["unsigned"].get("redacted_because").is_some() { return Ok(None); }
+pub(super) async fn bundles(app: &App,session: &Session,partition: &str,event: &Value) -> Result<(Option<Value>,Option<Value>)> {
+    if event["type"]!="m.room.encrypted" { return Ok((None,None)); }
     let target = event["event_id"].as_str().ok_or_else(unavailable)?;
-    let Some(marker) = app.read(partition,&format!("id#{target}")).await? else { return Ok(None); };
-    if marker.get("has_replacements").and_then(|value|value.as_bool().ok())!=Some(&true) { return Ok(None); }
+    let Some(marker) = app.read(partition,&format!("id#{target}")).await? else { return Ok((None,None)); };
+    let has = |key|marker.get(key).and_then(|value|value.as_bool().ok())==Some(&true);
+    let thread = async { if has("is_thread_root") {thread_bundle(app,session,partition,event,target).await} else {Ok(None)} };
+    let replacement = async {
+        if has("has_replacements") && event["unsigned"].get("redacted_because").is_none() {
+            replacement_bundle(app,session,partition,event,target).await
+        } else { Ok(None) }
+    };
+    tokio::try_join!(thread,replacement)
+}
+
+async fn replacement_bundle(app: &App,session: &Session,partition: &str,event: &Value,target: &str) -> Result<Option<Value>> {
     let data = account_data::snapshot(app,&session.user).await?;
     if !data.allows_timeline_event(event) { return Ok(None); }
     let rows = app.db().await.query().table_name(&app.table).consistent_read(true).scan_index_forward(false).limit(32)
@@ -49,11 +59,7 @@ pub(super) async fn replacement_bundle(app: &App,session: &Session,partition: &s
     Ok(None)
 }
 
-pub(super) async fn thread_bundle(app: &App,session: &Session,partition: &str,event: &Value) -> Result<Option<Value>> {
-    if event["type"]!="m.room.encrypted" { return Ok(None); }
-    let target = event["event_id"].as_str().ok_or_else(unavailable)?;
-    let Some(marker) = app.read(partition,&format!("id#{target}")).await? else { return Ok(None); };
-    if marker.get("is_thread_root").and_then(|value|value.as_bool().ok())!=Some(&true) { return Ok(None); }
+async fn thread_bundle(app: &App,session: &Session,partition: &str,event: &Value,target: &str) -> Result<Option<Value>> {
     let rows = app.db().await.query().table_name(&app.table).consistent_read(true).scan_index_forward(false).limit(49)
         .key_condition_expression("pk = :pk AND sk BETWEEN :first AND :last")
         .expression_attribute_values(":pk",string(partition))

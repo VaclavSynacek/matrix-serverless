@@ -563,6 +563,7 @@ async fn messages(State(app): State<Arc<App>>, headers: HeaderMap, Path(room): P
         }
         included
     });
+    if experimental { bundle_page(&app,&session,&partition,&room,&mut events).await?; }
     let mut state = if !filter.lazy_load_members { vec![] } else if experimental {
         rooms::members_at(&app,&partition,&senders).await?
     } else {
@@ -605,7 +606,7 @@ async fn event(State(app): State<Arc<App>>,headers: HeaderMap,Path((room,event))
 }
 
 async fn add_relation_bundles(app: &App,session: &Session,partition: &str,room: &str,event: &mut Value) -> Result<()> {
-    let (thread,replacement) = tokio::try_join!(reactions::thread_bundle(app,session,partition,event),reactions::replacement_bundle(app,session,partition,event))?;
+    let (thread,replacement) = reactions::bundles(app,session,partition,event).await?;
     if let Some(mut bundle) = thread {
         bundle["latest_event"]["room_id"] = json!(room);
         event["unsigned"]["m.relations"]["m.thread"] = bundle;
@@ -615,6 +616,13 @@ async fn add_relation_bundles(app: &App,session: &Session,partition: &str,room: 
         event["unsigned"]["m.relations"]["m.replace"] = replacement;
     }
     Ok(())
+}
+
+async fn bundle_page(app: &App,session: &Session,partition: &str,room: &str,events: &mut [Value]) -> Result<()> {
+    use futures_util::{StreamExt,TryStreamExt,stream};
+    let mut reads = Vec::with_capacity(events.len());
+    for event in events { reads.push(add_relation_bundles(app,session,partition,room,event)); }
+    stream::iter(reads).buffer_unordered(4).try_for_each(|()|async {Ok(())}).await
 }
 
 #[derive(Deserialize)]
@@ -649,7 +657,11 @@ async fn context(State(app): State<Arc<App>>,headers: HeaderMap,Path((room,id)):
         }
         state.retain(|event|event["type"]!="m.room.member" || event["state_key"].as_str().is_some_and(|id|senders.contains(id)));
     }
-    if experimental { add_relation_bundles(&app,&session,&partition,&room,&mut target).await?; }
+    if experimental {
+        add_relation_bundles(&app,&session,&partition,&room,&mut target).await?;
+        bundle_page(&app,&session,&partition,&room,&mut before).await?;
+        bundle_page(&app,&session,&partition,&room,&mut after).await?;
+    }
     before.reverse();
     for event in before.iter_mut().chain(std::iter::once(&mut target)).chain(after.iter_mut()).chain(state.iter_mut()) { event["room_id"] = json!(&room); }
     app.auth(&headers).await?;
