@@ -429,6 +429,7 @@ async fn sync_once(app: &App,session: &Session,headers: &HeaderMap,query: &SyncQ
     joined.extend(fixture.as_object().ok_or_else(unavailable)?.clone());
     options.filter_members(&mut joined,&app.user_id(&session.user),&prior,full);
     let mut typing_next = typing::sync(app,session,&typing_prior,&positions,fixture_member,&mut joined).await?;
+    invited.retain(|_,entry|entry["invite_state"]["events"].as_array().is_some_and(|state|data.allows_invite(state)));
     rooms::changed_memberships(&mut invited,&mut left,&typing_prior,&mut typing_next,full);
     app.auth(headers).await?;
     // Store all inbox entries in the disposable fixture. Only a client that

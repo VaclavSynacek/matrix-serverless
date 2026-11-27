@@ -214,6 +214,7 @@ pub(super) async fn sync(State(app): State<Arc<App>>,headers: HeaderMap,query: s
             } else if status=="invite" {
                 if body.lists.is_empty() && !selected_rooms.contains_key(id.as_str()) { continue; }
                 if let Some((event,ts,preview)) = rooms::sliding_membership(&app,id,&session.user,status).await? {
+                    if !preview["invite_state"].as_array().is_some_and(|state|data.allows_invite(state)) { continue; }
                     candidates.push((ts,id.to_string(),true,true));
                     invite_previews.insert(id.as_str(),(event,ts,preview));
                 }

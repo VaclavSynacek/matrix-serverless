@@ -34,6 +34,15 @@ impl Snapshot {
     fn event_list(entries: &BTreeMap<String,Entry>, since: u64) -> Vec<Value> {
         entries.iter().filter(|(_,entry)|entry.seq>since).map(|(event_type,entry)|json!({"type":event_type,"content":entry.content})).collect()
     }
+    pub fn allows_invite(&self,state: &[Value]) -> bool {
+        let inviter = state.iter().find(|event|event["type"]=="m.room.member" && event["content"]["membership"]=="invite")
+            .and_then(|event|event["sender"].as_str());
+        !inviter.is_some_and(|user|self.ignores(user))
+    }
+    fn ignores(&self,user: &str) -> bool {
+        self.global.get("m.ignored_user_list").and_then(|entry|entry.content["ignored_users"].as_object())
+            .is_some_and(|users|users.contains_key(user))
+    }
     pub fn tags(&self,room: &str) -> Option<&serde_json::Map<String,Value>> {
         self.rooms.get(room)?.get("m.tag")?.content["tags"].as_object()
     }

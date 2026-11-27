@@ -655,7 +655,14 @@ try {
       assert.deepEqual((await slide(alice,aliceRead.pos,200,readSlide)).extensions.receipts.rooms,{});
       console.log('PASS: Sliding Sync receipts and fully-read markers preserve account privacy');
       await invite(alice,'@charlie:localhost');
-      const listedInvite = await slide(current,outsiderList.pos,200,listed);
+      const ignorePath = '/user/%40charlie%3Alocalhost/account_data/m.ignored_user_list';
+      await request(ignorePath,{method:'PUT',token:current,body:{ignored_users:{'@alice:localhost':{}}}});
+      const hiddenInvite = await slide(current,outsiderList.pos,200,listed);
+      assert.equal(hiddenInvite.lists.invites.count,0);
+      assert.equal(hiddenInvite.rooms[newRoom],undefined);
+      assert.equal((await request('/sync',{token:current})).rooms.invite[newRoom],undefined);
+      await request(ignorePath,{method:'PUT',token:current,body:{ignored_users:{}}});
+      const listedInvite = await slide(current,hiddenInvite.pos,200,listed);
       assert.equal(listedInvite.lists.invites.count,1);
       assert.deepEqual(listedInvite.lists.invites.ops[0].room_ids,[newRoom]);
       assert.ok(listedInvite.rooms[newRoom].invite_state.some(e=>e.type==='m.room.encryption'));
