@@ -904,6 +904,17 @@ try {
       await updateState(alice,'m.room.power_levels',{users:powerUsers,events_default:0});
       await encryptedSend(bob,'threshold-reset','permitted again');
       console.log('PASS: encrypted sends respect transactional room power thresholds');
+      await request(ignoredPath,{method:'PUT',token:bob,body:{ignored_users:{}}});
+      const trusted = (await create({preset:'trusted_private_chat',is_direct:true,invite:['@bob:localhost'],initial_state:[encryption]})).room_id;
+      const trustedPath = `/rooms/${encodeURIComponent(trusted)}`;
+      const trustedPreview = (await request('/sync',{token:bob})).rooms.invite[trusted].invite_state.events;
+      assert.equal(trustedPreview.find(e=>e.type==='m.room.power_levels').content.users['@bob:localhost'],100);
+      assert.equal(trustedPreview.find(e=>e.type==='m.room.member' && e.state_key==='@bob:localhost').content.is_direct,true);
+      await request(`/join/${encodeURIComponent(trusted)}`,{method:'POST',token:bob,body:{}});
+      await request(`${trustedPath}/state/m.room.topic`,{method:'PUT',token:bob,body:{topic:'Both members can administer this room'}});
+      await request(`${trustedPath}/kick`,{method:'POST',token:bob,body:{user_id:'@alice:localhost'},status:403});
+      await request(`${trustedPath}/state/m.room.power_levels`,{method:'PUT',token:bob,body:{users:{'@bob:localhost':100}},status:403});
+      console.log('PASS: trusted private chat grants initial invitees equal power without allowing peer demotion');
       await stop(); disableFixture = true; await start();
       assert.ok(!(await request('/joined_rooms',{token:bob})).joined_rooms.includes(room));
       const noFixture = await request('/sync',{token:bob});

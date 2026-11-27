@@ -162,7 +162,7 @@ async fn read_room(app: &App, id: &RoomId) -> Result<Room> {
 
 pub(super) async fn create(State(app): State<Arc<App>>, headers: HeaderMap, Json(body): Json<Create>) -> Result<Json<Value>> {
     let session = app.auth(&headers).await?;
-    if body.visibility.as_deref().is_some_and(|v| v != "private") || body.preset.as_deref().is_some_and(|p| p != "private_chat")
+    if body.visibility.as_deref().is_some_and(|v| v != "private") || body.preset.as_deref().is_some_and(|p| !matches!(p,"private_chat" | "trusted_private_chat"))
         || body.invite.len() > INVITE_LIMIT || body.name.as_ref().is_some_and(|s|s.len()>255) || body.topic.as_ref().is_some_and(|s|s.len()>1024) { return Err(invalid()); }
     let initial = body.initial_metadata()?;
     let room = RoomId::parse(format!("!{}:{}",random()?,app.server)).map_err(|_| unavailable())?;
@@ -187,11 +187,16 @@ pub(super) async fn create(State(app): State<Arc<App>>, headers: HeaderMap, Json
     actions.push(insert(&app,count)?);
     let pk = room_partition(&room);
     let creator = app.user_id(&session.user);
+    let mut metadata = BTreeMap::new();
     for mut event in fixed_state(&creator,body.name.as_deref(),body.topic.as_deref()) {
+        let delegated = body.preset.as_deref()==Some("trusted_private_chat") && event["type"]=="m.room.power_levels";
+        if delegated {
+            for user in &invitees { event["content"]["users"][app.user_id(user)] = json!(100); }
+        }
         decorate_state(&room,created_at,&mut event);
         actions.push(index_state(&app,&pk,0,&event)?);
+        if delegated { metadata.insert("m.room.power_levels".to_owned(),event); }
     }
-    let mut metadata = BTreeMap::new();
     for (kind,content) in initial {
         let mut event = json!({"type":kind,"state_key":"","sender":creator,"content":content});
         decorate_state(&room,created_at,&mut event);
@@ -577,9 +582,10 @@ pub(super) async fn put_state(State(app): State<Arc<App>>, headers: HeaderMap, P
             }
             let users = content.get("users").and_then(Value::as_object).ok_or_else(invalid)?;
             if users.is_empty() || users.len()>INVITE_LIMIT+1 || !users.values().any(|level|level.as_i64()==Some(100)) { return Err(invalid()); }
-            let members = joined_users(&app,&room).await?;
             for (id,level) in users {
-                if !level.as_i64().is_some_and(|level|(0..=100).contains(&level)) || !members.iter().any(|user|app.user_id(user)==*id) { return Err(invalid()); }
+                let id = UserId::parse(id.as_str()).map_err(|_|invalid())?;
+                local_user(&app,&id)?;
+                if !level.as_i64().is_some_and(|level|(0..=100).contains(&level)) { return Err(invalid()); }
             }
             None
         },
@@ -593,6 +599,30 @@ pub(super) async fn put_state(State(app): State<Arc<App>>, headers: HeaderMap, P
         let mut state: Value = serde_json::from_str(old).map_err(|_|unavailable())?;
         // The update below compares the same JSON field checked for permission.
         authority(&app,&room,&session.user,&row,"state",None)?;
+        let mut grants = Vec::new();
+        if kind=="m.room.power_levels" {
+            let previous: Room = serde_json::from_str(old).map_err(|_|unavailable())?;
+            let actor_level = power(&app,&previous,&session.user);
+            let creator = app.user_id(&previous.creator);
+            let previous_users = previous.metadata_events.get(&kind).and_then(|event|event["content"]["users"].as_object());
+            let joined = joined_users(&app,&room).await?;
+            for (id,level) in content["users"].as_object().ok_or_else(unavailable)? {
+                let target = UserId::parse(id.as_str()).map_err(|_|unavailable())?;
+                let target = local_user(&app,&target)?;
+                if power(&app,&previous,target)!=level.as_i64().ok_or_else(unavailable)? {
+                    if !joined.iter().any(|user|user==target) { return Err(invalid()); }
+                    if target!=session.user { grants.push(membership_check(&app,&room,target)?); }
+                }
+            }
+            let ids = previous_users.into_iter().flat_map(|users|users.keys().map(String::as_str)).chain(std::iter::once(creator.as_str()));
+            for id in ids {
+                let target = UserId::parse(id).map_err(|_|unavailable())?;
+                let localpart = local_user(&app,&target)?;
+                let before = power(&app,&previous,localpart);
+                let after = content["users"][id].as_i64().unwrap_or(0);
+                if localpart!=session.user && before>=actor_level && before!=after { return Err(forbidden()); }
+            }
+        }
         if let Some(field) = field { state[field] = content[field].clone(); }
         let event = json!({"type":kind,"state_key":"","sender":app.user_id(&session.user),
             "content":content,"event_id":event_id,"origin_server_ts":now_ms()});
@@ -603,6 +633,7 @@ pub(super) async fn put_state(State(app): State<Arc<App>>, headers: HeaderMap, P
             .expression_attribute_values(":new",string(state.to_string())).build().map_err(|_|unavailable())?;
         let mut actions = vec![roster_check(&app,&session.user).await?,membership_check(&app,&room,&session.user)?,
             TransactWriteItem::builder().update(change).build()];
+        actions.extend(grants);
         append_events(&app,&room,vec![event],&mut actions).await?;
         let result = app.db().await.transact_write_items().set_transact_items(Some(actions)).send().await;
         if result.is_ok() { return Ok(Json(json!({"event_id":event_id}))); }
@@ -784,6 +815,12 @@ pub(super) async fn sliding_membership(app: &App,room: &RoomId,user: &str,status
 fn invite_preview(app: &App,state: &Room,event: &Value) -> Vec<Value> {
     let creator = app.user_id(&state.creator);
     let mut stripped = fixed_state(&creator,state.name.as_deref(),state.topic.as_deref());
+    if let Some(power) = state.metadata_events.get("m.room.power_levels") {
+        if let Some(event) = stripped.iter_mut().find(|event|event["type"]=="m.room.power_levels") {
+            event["content"] = power["content"].clone();
+            event["sender"] = power["sender"].clone();
+        }
+    }
     stripped.push(json!({"type":"m.room.member","state_key":creator,"sender":creator,"content":{"membership":"join"}}));
     let mut content = event["content"].clone();
     if state.is_direct { content["is_direct"] = json!(true); }
