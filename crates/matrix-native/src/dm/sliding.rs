@@ -11,7 +11,8 @@ struct Subscription { timeline_limit: u64, required_state: Vec<(String,String)> 
 #[derive(Deserialize,serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct List {
-    ranges: Vec<[usize;2]>,
+    ranges: Option<Vec<[usize;2]>>,
+    slow_get_all_rooms: Option<bool>,
     timeline_limit: u64,
     required_state: Vec<(String,String)>,
     #[serde(default)] filters: ListFilter,
@@ -128,7 +129,7 @@ pub(super) async fn sync(State(app): State<Arc<App>>,headers: HeaderMap,query: s
     let conn_id = body.conn_id.as_deref().unwrap_or_default();
     if conn_id.len()>64 || body.room_subscriptions.len()>24 || body.room_subscriptions.values().any(|r|r.required_state.len()>64)
         || body.lists.len()>16 || body.lists.iter().any(|(name,list)|name.is_empty() || name.len()>64 || list.required_state.len()>64
-            || list.ranges.len()>16 || list.ranges.iter().any(|[first,last]|first>last || *last>1000)) {
+            || list.ranges.as_ref().is_some_and(|ranges|ranges.len()>16 || ranges.iter().any(|[first,last]|first>last || *last>1000))) {
         return Err(invalid());
     }
     for room in body.room_subscriptions.keys() { ruma_common::RoomId::parse(room.as_str()).map_err(|_|invalid())?; }
@@ -184,9 +185,12 @@ pub(super) async fn sync(State(app): State<Arc<App>>,headers: HeaderMap,query: s
                 && list.filters.matches_tags(data.tags(id))
                 && search.as_ref().is_none_or(|needle|names.get(id.as_str()).is_some_and(|name|name.contains(needle)))
                 && list.filters.is_dm.is_none_or(|wanted|wanted==direct.contains(id.as_str()))).collect::<Vec<_>>();
+            // The room-engine roster cap also bounds requests for all rooms.
+            let all = [[0,rooms::ROOM_LIMIT]];
+            let ranges = if list.slow_get_all_rooms==Some(true) { &all[..] } else {list.ranges.as_deref().unwrap_or(&all)};
             let mut ops = Vec::new();
             let mut configured = std::collections::BTreeSet::new();
-            for &[first,last] in &list.ranges {
+            for &[first,last] in ranges {
                 if first>=matching.len() { continue; }
                 let last = last.min(matching.len()-1);
                 let ids = matching[first..=last].iter().map(|(_,id,_,_)|id).collect::<Vec<_>>();
@@ -203,7 +207,7 @@ pub(super) async fn sync(State(app): State<Arc<App>>,headers: HeaderMap,query: s
             if prior.lists.get(name)==Some(&version) { response["ops"] = json!([]); }
             else if prior.lists.contains_key(name) {
                 let ops = response["ops"].as_array_mut().ok_or_else(unavailable)?;
-                for &[first,last] in &list.ranges {
+                for &[first,last] in ranges {
                     let tail = matching.len().max(first);
                     if tail<=last { ops.push(json!({"op":"INVALIDATE","range":[tail,last]})); }
                 }

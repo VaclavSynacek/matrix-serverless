@@ -4,7 +4,7 @@ use aws_sdk_dynamodb::types::ConditionCheck;
 use ruma_common::{OwnedRoomId, RoomId, UserId};
 use std::collections::BTreeMap;
 
-const ROOM_LIMIT: usize = 24;
+pub(super) const ROOM_LIMIT: usize = 24;
 const INVITE_LIMIT: usize = 8;
 
 #[derive(Deserialize)]
