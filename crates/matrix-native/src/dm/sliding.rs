@@ -49,6 +49,8 @@ struct Position {
     #[serde(default)] room_configs: BTreeMap<String,String>,
     #[serde(default,skip_serializing_if="BTreeMap::is_empty")]
     timeline_limits: BTreeMap<String,u64>,
+    #[serde(default,skip_serializing_if="BTreeMap::is_empty")]
+    join_generations: BTreeMap<String,String>,
     membership: BTreeMap<String,String>,
     lists: BTreeMap<String,String>,
     #[serde(default,skip_serializing_if="Option::is_none")]
@@ -75,6 +77,7 @@ impl Position {
         remap(&mut self.joined,&convert);
         remap(&mut self.room_configs,&convert);
         remap(&mut self.timeline_limits,&convert);
+        remap(&mut self.join_generations,&convert);
         remap(&mut self.membership,&convert);
         remap(&mut self.direct,&convert);
     }
@@ -270,7 +273,10 @@ pub(super) async fn sync(State(app): State<Arc<App>>,headers: HeaderMap,query: s
             };
             let head = app.head(&partition).await?;
             let config = typing::marker(&serde_json::to_string(&(sub.timeline_limit,&selectors)).map_err(|_|unavailable())?);
-            let previous = prior.joined.get(room).copied();
+            let generation = member_rooms.iter().find(|(id,status,_)|id.as_str()==room && status=="join")
+                .and_then(|(_,_,id)|id.as_deref()).map(typing::marker);
+            let previous = prior.joined.get(room).copied().filter(|_|prior.join_generations.get(room)==generation.as_ref());
+            if let Some(generation) = generation { next.join_generations.insert(room.clone(),generation); }
             let reconfigured = prior.room_configs.get(room)!=Some(&config);
             if previous.is_some_and(|seq|seq>head) { return Err(unknown_pos()); }
             let since = previous.filter(|_|!reconfigured);
@@ -313,7 +319,7 @@ pub(super) async fn sync(State(app): State<Arc<App>>,headers: HeaderMap,query: s
             });
             match rooms::authorized_partition(&app,&session,room).await {
                 Ok(_) => {},
-                Err(Error(StatusCode::FORBIDDEN,_,_)) => { next.joined.remove(room); next.room_configs.remove(room); next.timeline_limits.remove(room); next.direct.remove(room); continue; },
+                Err(Error(StatusCode::FORBIDDEN,_,_)) => { next.joined.remove(room); next.room_configs.remove(room); next.timeline_limits.remove(room); next.join_generations.remove(room); next.direct.remove(room); continue; },
                 Err(error) => return Err(error),
             }
             let scope = if experimental {format!("back:{room}")} else {"back".into()};
@@ -353,6 +359,7 @@ pub(super) async fn sync(State(app): State<Arc<App>>,headers: HeaderMap,query: s
             next.joined.remove(&room);
             next.room_configs.remove(&room);
             next.timeline_limits.remove(&room);
+            next.join_generations.remove(&room);
             next.direct.remove(&room);
             result.remove(&room);
         }
