@@ -1218,6 +1218,15 @@ try {
       const laterRoot = await encryptedSend(alice,'thread-list-root','another opaque root');
       await replyInThread(alice,laterRoot.event_id,laterRoot.event_id,'thread-list-reply');
       const threads = (query='',token=bob,status=200) => request(`${path}/threads${query}`,{prefix:'/_matrix/client/v1',token,status});
+      const previewEdit = await edit(bob,continued.event_id,'edit-latest-thread-reply');
+      const beforePreviewRedaction = (await threads()).chunk.find(e=>e.event_id===threadRoot.event_id);
+      const nestedPreviewEdit = beforePreviewRedaction.unsigned['m.relations']['m.thread'].latest_event.unsigned['m.relations']['m.replace'];
+      assert.equal(nestedPreviewEdit.event_id,previewEdit.event_id);
+      assert.equal(nestedPreviewEdit.room_id,newRoom);
+      await redact(bob,previewEdit.event_id,'delete-thread-preview-edit');
+      const afterPreviewRedaction = (await threads()).chunk.find(e=>e.event_id===threadRoot.event_id);
+      assert.equal(afterPreviewRedaction.unsigned['m.relations']['m.thread'].latest_event.unsigned?.['m.relations']?.['m.replace'],undefined);
+      console.log('PASS: thread previews carry the latest reply’s surviving encrypted edit');
       const newestThread = await threads('?limit=1');
       assert.deepEqual(newestThread.chunk.map(e=>e.event_id),[laterRoot.event_id]);
       assert.ok(newestThread.next_batch);

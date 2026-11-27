@@ -84,7 +84,17 @@ async fn thread_bundle(app: &App,session: &Session,partition: &str,event: &Value
         count += 1;
         if latest.is_none() { latest = Some(reply); }
     }
-    Ok(latest.map(|latest|json!({"count":count,"latest_event":latest,"current_user_participated":participated})))
+    let Some(mut latest) = latest else { return Ok(None); };
+    // A thread preview should show an edited latest reply, without recursively
+    // building thread bundles for that child.
+    let latest_id = latest["event_id"].as_str().ok_or_else(unavailable)?;
+    let marker = app.read(partition,&format!("id#{latest_id}")).await?;
+    if marker.as_ref().and_then(|row|row.get("has_replacements")).and_then(|value|value.as_bool().ok())==Some(&true) {
+        if let Some(replacement) = replacement_bundle(app,session,partition,&latest,latest_id,upper).await? {
+            latest["unsigned"]["m.relations"]["m.replace"] = replacement;
+        }
+    }
+    Ok(Some(json!({"count":count,"latest_event":latest,"current_user_participated":participated})))
 }
 
 fn thread_activity_key(seq: u64) -> String { format!("thread-activity#{seq:020}") }

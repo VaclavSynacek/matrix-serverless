@@ -609,7 +609,12 @@ async fn event(State(app): State<Arc<App>>,headers: HeaderMap,Path((room,event))
 async fn add_relation_bundles(app: &App,session: &Session,partition: &str,room: Option<&str>,upper: u64,event: &mut Value) -> Result<()> {
     let (thread,replacement) = reactions::bundles(app,session,partition,event,upper).await?;
     if let Some(mut bundle) = thread {
-        if let Some(room) = room { bundle["latest_event"]["room_id"] = json!(room); }
+        if let Some(room) = room {
+            bundle["latest_event"]["room_id"] = json!(room);
+            if let Some(edit) = bundle["latest_event"].get_mut("unsigned").and_then(|value|value.get_mut("m.relations")).and_then(|value|value.get_mut("m.replace")) {
+                edit["room_id"] = json!(room);
+            }
+        }
         event["unsigned"]["m.relations"]["m.thread"] = bundle;
     }
     if let Some(mut replacement) = replacement {
