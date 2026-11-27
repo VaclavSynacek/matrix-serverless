@@ -10,3 +10,4 @@
 /scripts/client-state/
 /tests/conformance/cache/
 /tests/conformance/results/
+/tests/recovery/node_modules/

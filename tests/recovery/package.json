@@ -1,0 +1,5 @@
+{
+  "dependencies": {
+    "matrix-js-sdk": "45.2.0"
+  }
+}

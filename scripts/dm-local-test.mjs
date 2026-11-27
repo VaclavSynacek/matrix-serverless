@@ -538,6 +538,18 @@ try {
     assert.deepEqual(next.rooms.join[encryptedRoom].timeline.events.map(e => [e.type,e.content]),[['m.room.encrypted',ciphertext]]);
     console.log('PASS: encrypted fixture exposes separate room state, rejects plaintext and persists opaque ciphertext');
   }
+  if (process.argv.includes('--sdk-recovery')) {
+    await stop();
+    encrypted = true;
+    table = 'matrix-recovery-test';
+    createTable();
+    seed('alice',hashes.alice);
+    await start();
+    const starter = await login('alice',passwords.alice);
+    const {checkRecovery} = await import('../tests/recovery/recover.mjs');
+    await checkRecovery({request,base,user:starter.user_id,room:'!dm-encrypted-fixture:localhost',token:starter.access_token,
+      device:starter.device_id,loginReplacement:()=>login('alice',passwords.alice)});
+  }
   if (interactive) {
     mkdirSync('artifacts', { recursive: true });
     profiles = mkdtempSync(resolve('artifacts/dm-iamb-'));
