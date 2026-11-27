@@ -19,7 +19,19 @@ struct List {
 
 #[derive(Default,Deserialize,serde::Serialize)]
 #[serde(deny_unknown_fields)]
-struct ListFilter { is_invite: Option<bool>, is_encrypted: Option<bool> }
+struct ListFilter {
+    is_invite: Option<bool>,
+    is_encrypted: Option<bool>,
+    room_types: Option<Vec<Option<String>>>,
+    not_room_types: Option<Vec<Option<String>>>,
+}
+
+impl ListFilter {
+    fn matches_room_type(&self,kind: Option<&str>) -> bool {
+        let contains = |types: &Vec<Option<String>>|types.iter().any(|entry|entry.as_deref()==kind);
+        self.room_types.as_ref().is_none_or(contains) && !self.not_room_types.as_ref().is_some_and(contains)
+    }
+}
 
 #[derive(Default,Deserialize,serde::Serialize,PartialEq)]
 struct Position {
@@ -142,7 +154,9 @@ pub(super) async fn sync(State(app): State<Arc<App>>,headers: HeaderMap,query: s
         candidates.sort_by(|a,b|b.0.cmp(&a.0).then_with(||a.1.cmp(&b.1)));
         for (name,list) in &body.lists {
             let matching = candidates.iter().filter(|(_,_,invite,encrypted)|list.filters.is_invite.is_none_or(|wanted|wanted==*invite)
-                && list.filters.is_encrypted.is_none_or(|wanted|wanted==*encrypted)).collect::<Vec<_>>();
+                && list.filters.is_encrypted.is_none_or(|wanted|wanted==*encrypted)
+                // Every room in the current local engine is an untyped chat room.
+                && list.filters.matches_room_type(None)).collect::<Vec<_>>();
             let mut ops = Vec::new();
             let mut configured = std::collections::BTreeSet::new();
             for &[first,last] in &list.ranges {
