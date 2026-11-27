@@ -56,6 +56,14 @@ variable "deletion_protection" {
 
 data "aws_caller_identity" "current" {}
 
+# Matrix user and room IDs depend on the server name. Refuse an in-place
+# rename rather than letting a routine revision silently fork the identity.
+resource "terraform_data" "matrix_identity" {
+  input            = var.hostname
+  triggers_replace = [var.hostname]
+  lifecycle { prevent_destroy = true }
+}
+
 module "storage" {
   source              = "../storage"
   name                = "${var.name}-matrix"
@@ -109,7 +117,7 @@ resource "aws_lambdaweb_function_revision" "matrix" {
     max_concurrency_per_environment = 64
     environment_variables = {
       MATRIX_DM_TABLE           = module.storage.table.name
-      MATRIX_DM_SERVER          = var.hostname
+      MATRIX_DM_SERVER          = terraform_data.matrix_identity.input
       MATRIX_DM_MEDIA_BUCKET    = module.media.bucket.name
       MATRIX_MANAGED_USERS      = "true"
       MATRIX_EXPERIMENTAL_ROOMS = "true"
