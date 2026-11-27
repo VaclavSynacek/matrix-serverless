@@ -186,6 +186,28 @@ try {
   await displays(bob,'Message deleted');
   assert.ok(!(await bob.evaluate(text=>document.body.innerText.includes(text),finalMarker)));
   console.log('PASS: stock Element removed an encrypted message from both timelines and it remained redacted after reload');
+  const messageTile = async page => (await page.waitForFunction(text=>[...document.querySelectorAll('.mx_EventTile')]
+    .find(element=>element.innerText.includes(text)),{timeout},marker)).asElement();
+  await bob.bringToFront();
+  const bobTile = await messageTile(bob);
+  await bobTile.hover();
+  const react = await bobTile.waitForSelector('.mx_MessageActionBar [title="React"], .mx_MessageActionBar [aria-label="React"]',{timeout,visible:true});
+  await react.click();
+  const [sentReaction] = await Promise.all([
+    bob.waitForResponse(r=>new URL(r.url()).pathname.includes('/send/m.reaction/')&&r.request().method()==='PUT',{timeout}),
+    byText(bob,'[role="menuitem"],button,[role="button"]','^(Thumbs up|👍\\uFE0F?)$').then(button=>button.click()),
+  ]);
+  assert.equal(sentReaction.status(),200);
+  const {event_id:reactionId} = await sentReaction.json();
+  const aliceTile = await messageTile(alice);
+  const aliceReaction = await aliceTile.waitForSelector('.mx_ReactionsRowButton',{timeout});
+  assert.match(await aliceReaction.evaluate(button=>button.textContent),/👍/u);
+  const ownReaction = await bobTile.waitForSelector('.mx_ReactionsRowButton',{timeout});
+  const [unreacted] = await Promise.all([bob.waitForResponse(r=>decodeURIComponent(new URL(r.url()).pathname).includes(`/redact/${reactionId}/`)
+      && r.request().method()==='PUT',{timeout}),ownReaction.click()]);
+  assert.equal(unreacted.status(),200);
+  await aliceTile.waitForSelector('.mx_ReactionsRowButton',{timeout,hidden:true});
+  console.log('PASS: stock Element showed an emoji reaction in both clients and removed it when toggled off');
 } catch (error) {
   for (const ctx of contexts) for (const page of await ctx.pages()) {
     console.error(await page.evaluate(()=>({body:document.body.innerText.slice(-1200),controls:[...document.querySelectorAll('button,[role="button"],input')].slice(-45).map(e=>e.getAttribute('aria-label')||e.getAttribute('placeholder')||e.textContent.trim()).filter(Boolean)})).catch(()=>undefined));
