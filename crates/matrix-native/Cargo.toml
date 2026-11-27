@@ -16,6 +16,7 @@ aws-sdk-dynamodb = { version = "1", default-features = false, features = ["rt-to
 argon2 = "0.5"
 ed25519-dalek = "2"
 ruma-common = "0.18"
+urlencoding = "2"
 hmac = "0.12"
 getrandom = "0.3"
 serde = { version = "1", features = ["derive"] }

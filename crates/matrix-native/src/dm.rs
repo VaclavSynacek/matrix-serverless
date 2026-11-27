@@ -5,6 +5,7 @@ mod password;
 mod accounts;
 mod account_data;
 mod rooms;
+mod backup;
 
 use argon2::{Argon2, PasswordHash, PasswordVerifier};
 use aws_sdk_dynamodb::{Client, types::{AttributeValue as Av, Put, TransactWriteItem, Update}};
@@ -401,7 +402,7 @@ pub(crate) fn router(table: String, server: String) -> Router {
     let experimental_rooms = managed_users && std::env::var("MATRIX_EXPERIMENTAL_ROOMS").is_ok_and(|v| v == "true");
     let state = Arc::new(App {table,server,encrypted,managed_users,experimental_rooms,client:OnceCell::new(),passwords:Arc::new(Semaphore::new(2)),login_queue:Arc::new(Semaphore::new(8))});
     let state_route = if experimental_rooms { get(state_default).put(rooms::put_state) } else { get(state_default) };
-    let api = device_keys::routes()
+    let api = device_keys::routes().merge(backup::routes())
         .route("/login", get(|| async { Json(json!({"flows":[{"type":"m.login.password"}]})) }).post(login))
         .route("/account/whoami", get(whoami))
         .route("/account/password", axum::routing::post(password::change))
