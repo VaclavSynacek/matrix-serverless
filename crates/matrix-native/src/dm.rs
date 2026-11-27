@@ -99,11 +99,7 @@ impl App {
                 .expression_attribute_values(":hi",string(event_key(upper)))
                 .set_exclusive_start_key(next).send().await.map_err(|_| unavailable())?;
             for row in page.items() {
-                let mut event: Value = serde_json::from_str(text(row,"json").ok_or_else(unavailable)?).map_err(|_| unavailable())?;
-                if text(row,"txn_scope") == Some(&session.id) {
-                    event["unsigned"] = json!({"transaction_id":text(row,"txn_id").ok_or_else(unavailable)?});
-                }
-                events.push(event);
+                events.push(event_response(row,session)?);
             }
             next = page.last_evaluated_key.filter(|key| !key.is_empty());
             if next.is_none() { break; }
@@ -112,6 +108,14 @@ impl App {
         Ok(events)
     }
 }
+fn event_response(row: &Item,session: &Session) -> Result<Value> {
+    let mut value: Value = serde_json::from_str(text(row,"json").ok_or_else(unavailable)?).map_err(|_|unavailable())?;
+    if text(row,"txn_scope")==Some(&session.id) {
+        value["unsigned"] = json!({"transaction_id":text(row,"txn_id").ok_or_else(unavailable)?});
+    }
+    Ok(value)
+}
+
 fn event_key(seq: u64) -> String { format!("event#{seq:020}") }
 struct Session { id: String, user: String, device: String, secret: String, epoch: Option<String> }
 impl Session {
@@ -431,6 +435,21 @@ async fn messages(State(app): State<Arc<App>>, headers: HeaderMap, Path(room): P
     Ok(Json(response))
 }
 
+async fn event(State(app): State<Arc<App>>,headers: HeaderMap,Path((room,event)): Path<(String,String)>) -> Result<Json<Value>> {
+    let session = app.auth(&headers).await?;
+    ruma_common::EventId::parse(event.as_str()).map_err(|_|invalid())?;
+    let (partition,experimental) = rooms::authorized_partition(&app,&session,&room).await?;
+    let row = app.read(&partition,&format!("id#{event}")).await?.ok_or(Error(StatusCode::NOT_FOUND,"M_NOT_FOUND","Room event not found"))?;
+    let seq = integer(&row,"seq").ok_or_else(unavailable)?;
+    let row = app.read(&partition,&event_key(seq)).await?.ok_or_else(unavailable)?;
+    let mut value = event_response(&row,&session)?;
+    if value["event_id"] != event { return Err(unavailable()); }
+    app.auth(&headers).await?;
+    if experimental { rooms::authorized_partition(&app,&session,&room).await?; }
+    value["room_id"] = json!(room);
+    Ok(Json(value))
+}
+
 pub(crate) fn router(table: String, server: String) -> Router {
     let encrypted = std::env::var("MATRIX_DM_ENCRYPTED").is_ok_and(|value| value == "true");
     let managed_users = std::env::var("MATRIX_MANAGED_USERS").is_ok_and(|value| value == "true");
@@ -459,6 +478,7 @@ pub(crate) fn router(table: String, server: String) -> Router {
         .route("/sendToDevice/{kind}/{txn}", put(to_device::send))
         .route("/rooms/{room}/send/{kind}/{txn}", put(send))
         .route("/rooms/{room}/messages", get(messages))
+        .route("/rooms/{room}/event/{event}",get(event))
         .route("/rooms/{room}/typing/{user}",put(typing::set))
         .route("/rooms/{room}/receipt/{kind}/{event}",axum::routing::post(receipts::set))
         .route("/rooms/{room}/read_markers",axum::routing::post(receipts::set_markers))

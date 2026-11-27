@@ -465,6 +465,14 @@ try {
       assert.equal((await request(`/sync?since=${encodeURIComponent(delta.next_batch)}`,{token:bob})).rooms.join[newRoom],undefined);
       const receipt = (token,kind,id,status=200) => request(`${path}/receipt/${kind}/${encodeURIComponent(id)}`,{method:'POST',token,status,body:{}});
       const newest = tail.events.at(-1).event_id;
+      const getEvent = (token,id,status=200) => request(`${path}/event/${encodeURIComponent(id)}`,{token,status});
+      const indexed = await getEvent(alice,newest);
+      assert.equal(indexed.room_id,newRoom);
+      assert.equal(indexed.unsigned.transaction_id,'new-8');
+      assert.equal((await getEvent(bob,newest)).unsigned,undefined);
+      await getEvent(current,newest,403);
+      await getEvent(alice,results[0].event_id,404);
+      console.log('PASS: direct event lookup is room-scoped and transaction metadata is sender-only');
       await receipt(current,'m.read',newest,403);
       await receipt(alice,'m.read','$missing',404);
       const receiverSince = (await request('/sync',{token:bob})).next_batch;
