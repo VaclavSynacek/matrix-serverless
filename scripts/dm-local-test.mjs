@@ -962,10 +962,14 @@ try {
       },403);
       console.log('PASS: declining an unaccepted verification request blocks later acceptance from another device');
       await verify(alice,'m.key.verification.ready','verification-initiator-ready',{...ready,from_device:aliceInfo.device_id},403);
+      const ref = {'m.relates_to':ready['m.relates_to']};
+      for (const [kind,body] of [['key',{key:'bad'}],['mac',{keys:'bad',mac:{}}],['accept',{method:'m.sas.v1'}],['cancel',{code:'m.user'}]]) {
+        await verify(bob,`m.key.verification.${kind}`,`malformed-verification-${kind}`,{...body,...ref},400);
+      }
       const canceled = await verify(bob,'m.key.verification.cancel','verification-end-accepted',cancel);
       assert.deepEqual(await verify(bob,'m.key.verification.cancel','verification-end-accepted',cancel),canceled);
       await verify(alice,'m.key.verification.done','verification-done-after-cancel',{'m.relates_to':ready['m.relates_to']},403);
-      await verify(bob,'m.key.verification.key','verification-key-after-cancel',{key:'ignored','m.relates_to':ready['m.relates_to']},403);
+      await verify(bob,'m.key.verification.key','verification-key-after-cancel',{key:Buffer.alloc(32).toString('base64'),'m.relates_to':ready['m.relates_to']},403);
       console.log('PASS: a cancelled verification cannot continue, and transaction retries are idempotent');
       const completed = await verify(alice,'m.room.message','verification-complete-request',verification);
       const done = {'m.relates_to':{rel_type:'m.reference',event_id:completed.event_id}};

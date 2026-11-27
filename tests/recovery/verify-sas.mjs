@@ -22,6 +22,15 @@ export async function verifySas({base,room,alice,bob,qr=false}) {
   },getChild(){return this;}};
   async function open(account) {
     const client = createClient({baseUrl:base,userId:account.user_id,deviceId:account.device_id,accessToken:account.access_token,
+      fetchFn: async (url,opts)=>{
+        const response = await fetch(url,opts);
+        const kind = new URL(url).pathname.split('/').at(-2);
+        if (!response.ok && kind?.startsWith('m.key.verification.')) {
+          const body = JSON.parse(opts.body);
+          errors.push(`${kind}: ${response.status}; fields: ${Object.entries(body).map(([name,value])=>`${name}:${typeof value==='string'?`string(${value.length})`:Array.isArray(value)?`array(${value.length})`:typeof value}`).join(', ')}`);
+        }
+        return response;
+      },
       verificationMethods:qr?['m.qr_code.show.v1','m.qr_code.scan.v1','m.reciprocate.v1']:['m.sas.v1'],logger});
     clients.push(client);
     await client.initRustCrypto({useIndexedDB:false});

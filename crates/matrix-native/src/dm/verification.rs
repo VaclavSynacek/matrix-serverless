@@ -25,12 +25,40 @@ fn kind_fields(kind: &str) -> Option<&'static [&'static str]> {
     }
 }
 
+fn token(value: &Value) -> bool {
+    value.as_str().is_some_and(|text|!text.is_empty() && text.len()<=64 && !text.chars().any(char::is_control))
+}
+
+fn encoded(value: &Value,min: usize,max: usize) -> bool {
+    use base64::engine::general_purpose::{STANDARD,STANDARD_NO_PAD};
+    value.as_str().filter(|text|text.len()<=88).and_then(|text|STANDARD_NO_PAD.decode(text).or_else(|_|STANDARD.decode(text)).ok())
+        .is_some_and(|bytes|(min..=max).contains(&bytes.len()))
+}
+
 fn valid_start(content: &Value) -> bool {
     match content["method"].as_str() {
-        Some("m.sas.v1") => content.get("secret").is_none(),
+        Some("m.sas.v1") => content.get("secret").is_none() &&
+            ["key_agreement_protocols","hashes","message_authentication_codes","short_authentication_string"]
+                .iter().all(|field|methods(&content[*field])),
         Some("m.reciprocate.v1") => content.as_object().is_some_and(|fields|fields.len()==4)
-            && content["secret"].as_str().and_then(|secret|base64::engine::general_purpose::STANDARD_NO_PAD.decode(secret).ok())
-                .is_some_and(|bytes|(8..=64).contains(&bytes.len())),
+            && encoded(&content["secret"],8,64),
+        _ => false,
+    }
+}
+
+fn valid_payload(kind: &str,content: &Value,device: &str) -> bool {
+    match kind {
+        "m.key.verification.ready" => content["from_device"]==device && methods(&content["methods"]),
+        "m.key.verification.start" => content["from_device"]==device && valid_start(content),
+        "m.key.verification.accept" => content.get("method").is_none_or(|method|method=="m.sas.v1")
+            && ["key_agreement_protocol","hash","message_authentication_code"].iter().all(|field|token(&content[*field]))
+            && methods(&content["short_authentication_string"]) && encoded(&content["commitment"],32,32),
+        "m.key.verification.key" => encoded(&content["key"],32,32),
+        "m.key.verification.mac" => encoded(&content["keys"],16,64) && content["mac"].as_object().is_some_and(|mac|
+            !mac.is_empty() && mac.len()<=8 && mac.iter().all(|(id,value)|!id.is_empty() && id.len()<=255 && encoded(value,16,64))),
+        "m.key.verification.cancel" => token(&content["code"])
+            && content["reason"].as_str().is_some_and(|reason|reason.len()<=512),
+        "m.key.verification.done" => true,
         _ => false,
     }
 }
@@ -51,9 +79,7 @@ pub(super) async fn authorize(app: &App,session: &Session,room: &RoomId,partitio
     } else {
         let allowed = kind_fields(kind).ok_or_else(invalid)?;
         if !fields.keys().all(|key|key=="m.relates_to" || allowed.contains(&key.as_str()))
-            || fields.get("from_device").is_some_and(|device|device!=&session.device)
-            || kind=="m.key.verification.ready" && (content["from_device"]!=session.device || !methods(&content["methods"]))
-            || kind=="m.key.verification.start" && (content["from_device"]!=session.device || !valid_start(content)) { return Err(invalid()); }
+            || !valid_payload(kind,content,&session.device) { return Err(invalid()); }
         let relation = content["m.relates_to"].as_object().filter(|rel|rel.len()==2).ok_or_else(invalid)?;
         if relation.get("rel_type").and_then(Value::as_str)!=Some("m.reference") { return Err(invalid()); }
         let id = relation.get("event_id").and_then(Value::as_str).ok_or_else(invalid)?;
