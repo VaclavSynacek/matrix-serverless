@@ -1,7 +1,7 @@
 {
   "client": "Unmodified Element Web v1.12.0 Docker image",
   "goal": "Log in from Chromium to the local encrypted homeserver and share a file",
-  "result": "LOGIN_SYNC_AND_ENCRYPTED_SEND_PASS_ATTACHMENT_DOWNLOAD_FAIL",
+  "result": "LOGIN_SYNC_ATTACHMENT_TRANSFER_AND_DECRYPTION_PASS",
   "observations": [
     "The Element Docker container was healthy and served its config and client assets.",
     "The first chrome_start attempt failed: the default PATH selected a Chromium wrapper which does not forward command-line flags. Selecting the installed Chromium directly via PATH let the same smoke script start a browser.",
@@ -9,7 +9,8 @@
     "Real keyboard input through Chromium CDP fixed the earlier form automation error. Alice and Bob each logged in and completed initial sync in separate browser contexts.",
     "Element's saved filter request used room.state.lazy_load_members=true. The server now supports it; before that change Element logged in but remained stuck at Syncing.",
     "Alice used the Element upload dialog. The upload, encrypted to-device key delivery and room-event send returned HTTP 200. Bob's Element decrypted the room event and displayed the filename and size.",
-    "Bob's Element requested the legacy /_matrix/media/v3/download route, which intentionally returns 404. Element showed Error decrypting attachment and did not download the file. The server did not loosen authenticated media policy."
+    "Element v1.12.0 rewrites legacy media URLs only if the server advertises v1.11, but its service worker still adds a Bearer token. An authenticated alias accepted that request without claiming v1.11 parity. The legacy path still returns 404 with no token and 401 for an invalid token.",
+    "Bob's stock Element received 200 and its browser decryption produced exactly the uploaded test bytes. Chromium did not save the file to disk in the automation harness; disk save was not verified."
   ],
   "verified_elsewhere": "Local API smoke verified the Matrix media round trip and decryption. This is not an Element test result."
 }
