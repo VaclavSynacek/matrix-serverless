@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# Disposable Google Play Android emulator. No host SDK, mounts or exposed ports.
+set -euo pipefail
+name=${MATRIX_ANDROID_CONTAINER:-matrix-android-test}
+sdk=ghcr.io/cirruslabs/android-sdk@sha256:f9b3ea9ed2b5fc9522adae82c7b4622ab7aa54207ef532c8e615a347dca08f31
+case "${1:-}" in
+  start)
+    docker run -d --init --name "$name" --device /dev/kvm --label matrix.disposable-android=true --entrypoint bash "$sdk" -lc '
+      set -euo pipefail
+      image="system-images;android-34;google_apis_playstore;x86_64"
+      if ! test -f "$ANDROID_HOME/system-images/android-34/google_apis_playstore/x86_64/system.img"; then
+        sdkmanager --install "$image"
+      fi
+      if ! test -e "$HOME/.android/avd/matrix-play.ini"; then
+        printf "no\n" | avdmanager create avd --name matrix-play --package "$image" --device pixel_6
+      fi
+      adb start-server
+      exec emulator -avd matrix-play -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect -accel on -memory 3072
+    ' >/dev/null
+    printf 'Starting %s. Check with: docker logs -f %s\n' "$name" "$name"
+    ;;
+  check)
+    test "$(docker exec "$name" adb shell getprop sys.boot_completed | tr -d '\r')" = 1
+    docker exec "$name" adb shell pm path com.android.vending >/dev/null
+    docker exec "$name" adb shell pm path com.google.android.gms >/dev/null
+    printf 'PASS: Android boot completed and Google Play Store and services are installed.\n'
+    ;;
+  app-info)
+    apk=${2:?Provide the downloaded, verified Element X APK}
+    test -f "$apk"
+    # Keep APK tooling inside the container too. Do not launch the app or
+    # enroll it with any homeserver as part of this check.
+    docker cp "$apk" "$name:/tmp/matrix-element-inspect.apk"
+    docker exec "$name" bash -lc '
+      set -euo pipefail
+      apk=/tmp/matrix-element-inspect.apk
+      trap '\''rm -f "$apk"'\'' EXIT
+      aapt=$(find "$ANDROID_HOME/build-tools" -name aapt | sort -V | tail -1)
+      "$aapt" dump badging "$apk" | grep -E "^(package:|sdkVersion:|native-code:)"
+      if "$aapt" dump xmltree "$apk" AndroidManifest.xml | grep -Ei "(com\.google\.firebase\.MESSAGING_EVENT|com\.google\.android\.c2dm\.intent.RECEIVE)"; then
+        echo "Firebase messaging is declared in the APK manifest; registration and delivery are not yet tested."
+      else
+        echo "No Firebase messaging declaration found in the APK manifest."
+      fi
+    '
+    ;;
+  adb)
+    shift
+    docker exec "$name" adb "$@"
+    ;;
+  stop)
+    test "$(docker inspect "$name" --format '{{index .Config.Labels \"matrix.disposable-android\"}}')" = true
+    docker rm -f "$name" >/dev/null
+    ;;
+  *) printf 'Usage: scripts/android-emulator start|check|app-info <verified.apk>|adb <args>|stop\n' >&2; exit 2 ;;
+esac
