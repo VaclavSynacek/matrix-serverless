@@ -868,6 +868,20 @@ try {
       assert.deepEqual(await request(`${path}/state/m.room.pinned_events`,{token:bob}),{pinned:[]});
       assert.deepEqual((await context(bob,pinned.event_id,0)).state.find(e=>e.type==='m.room.pinned_events').content,pins);
       console.log('PASS: room pins are scoped, authorized, synced and preserved in historical state');
+      const ignoredPath = '/user/%40bob%3Alocalhost/account_data/m.ignored_user_list';
+      await request(ignoredPath,{method:'PUT',token:bob,body:{ignored_users:{'@alice:localhost':{}}}});
+      const ignoredClassic = await request('/sync',{token:bob});
+      const ignoredSliding = await slide(bob);
+      const muted = await encryptedSend(alice,'ignored-check','hidden test message');
+      const visibleState = await updateState(alice,'m.room.topic',{topic:'State remains visible while ignored'});
+      const classicDelta = (await request(`/sync?since=${encodeURIComponent(ignoredClassic.next_batch)}`,{token:bob})).rooms.join[newRoom].timeline.events;
+      const slidingMuted = (await slide(bob,ignoredSliding.pos)).rooms[newRoom];
+      for (const timeline of [classicDelta,slidingMuted.timeline]) {
+        assert.ok(!timeline.some(e=>e.event_id===muted.event_id));
+        assert.ok(timeline.some(e=>e.event_id===visibleState.event_id));
+      }
+      assert.equal(slidingMuted.num_live,1);
+      console.log('PASS: both sync timelines hide ignored messages but keep state and correct live counts');
     }
     const other = (await login('charlie',reset)).access_token;
     const newPassword = randomBytes(24).toString('base64url');
