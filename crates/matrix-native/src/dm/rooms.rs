@@ -432,9 +432,25 @@ fn room_avatar_valid(content: &Value) -> bool {
             info.get("thumbnail_url").is_none_or(valid_uri)))
 }
 
+async fn validate_pins(app: &App,partition: &str,content: &Value) -> Result<()> {
+    let pins = content["pinned"].as_array().filter(|items|items.len()<=20).ok_or_else(invalid)?;
+    let mut seen = std::collections::BTreeSet::new();
+    for pin in pins {
+        let id = pin.as_str().filter(|id|id.len()<=255).ok_or_else(invalid)?;
+        ruma_common::EventId::parse(id).map_err(|_|invalid())?;
+        if !seen.insert(id) { return Err(invalid()); }
+    }
+    for id in seen {
+        if app.read(partition,&format!("id#{id}")).await?.is_none() {
+            return Err(Error(StatusCode::NOT_FOUND,"M_NOT_FOUND","Pinned event is not indexed in this room"));
+        }
+    }
+    Ok(())
+}
+
 pub(super) async fn put_state(State(app): State<Arc<App>>, headers: HeaderMap, Path((room,kind)): Path<(String,String)>, Json(content): Json<Value>) -> Result<Json<Value>> {
     let session = app.auth(&headers).await?;
-    let (_,experimental) = authorized_partition(&app,&session,&room).await?;
+    let (pk,experimental) = authorized_partition(&app,&session,&room).await?;
     if !experimental { return Err(forbidden()); }
     let room = RoomId::parse(room).map_err(|_|invalid())?;
     let field = match kind.as_str() {
@@ -445,6 +461,15 @@ pub(super) async fn put_state(State(app): State<Arc<App>>, headers: HeaderMap, P
         },
         "m.room.avatar" => {
             if !room_avatar_valid(&content) { return Err(invalid()); }
+            None
+        },
+        "m.room.pinned_events" => {
+            if content.as_object().is_none_or(|data|data.len()!=1) { return Err(invalid()); }
+            // Check authority before looking up any of the pinned events. The write
+            // below independently verifies the current authority transactionally.
+            let row = app.read(&pk,"state").await?.ok_or_else(not_found)?;
+            authority(&app,&room,&session.user,&row,"state",None)?;
+            validate_pins(&app,&pk,&content).await?;
             None
         },
         "m.room.power_levels" => {
@@ -459,7 +484,6 @@ pub(super) async fn put_state(State(app): State<Arc<App>>, headers: HeaderMap, P
         _ => return Err(forbidden()),
     };
     if kind!="m.room.avatar" && content.as_object().is_none_or(|data|data.len()!=1) { return Err(invalid()); }
-    let pk = room_partition(&room);
     let event_id = format!("${}",random()?);
     for _ in 0..5 {
         let row = app.read(&pk,"state").await?.ok_or_else(not_found)?;
@@ -539,7 +563,7 @@ pub(super) async fn state_at(app: &App,room: &RoomId,seq: u64) -> Result<Vec<Val
 async fn state_in(app: &App,room: &RoomId,pk: &str,first: u64,seq: u64) -> Result<Vec<Value>> {
     if first>seq { return Ok(vec![]); }
     let mut result = membership_in(app,room,pk,first,seq).await?;
-    for kind in ["m.room.create","m.room.join_rules","m.room.power_levels","m.room.encryption","m.room.name","m.room.topic","m.room.avatar"] {
+    for kind in ["m.room.create","m.room.join_rules","m.room.power_levels","m.room.encryption","m.room.name","m.room.topic","m.room.avatar","m.room.pinned_events"] {
         if let Some(event) = state_event_in(app,pk,kind,"",first,seq).await? { result.push(event); }
     }
     Ok(result)

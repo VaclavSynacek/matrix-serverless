@@ -675,6 +675,19 @@ try {
       const pastAvatar = (await context(bob,avatarSet.event_id,0)).state.find(e=>e.type==='m.room.avatar');
       assert.deepEqual(pastAvatar.content,avatar);
       console.log('PASS: room avatar authorization, invite preview, removal and historical state');
+      const pins = {pinned:[newest,duplicate[0].event_id]};
+      await updateState(bob,'m.room.pinned_events',pins,403);
+      await updateState(alice,'m.room.pinned_events',{pinned:[results[0].event_id]},404);
+      await updateState(alice,'m.room.pinned_events',{pinned:[newest,newest]},400);
+      const pinCursor = (await request('/sync',{token:bob})).next_batch;
+      const pinned = await updateState(alice,'m.room.pinned_events',pins);
+      assert.deepEqual(await request(`${path}/state/m.room.pinned_events`,{token:bob}),pins);
+      const pinSync = (await request(`/sync?since=${encodeURIComponent(pinCursor)}`,{token:bob})).rooms.join[newRoom];
+      assert.deepEqual(pinSync.timeline.events.find(e=>e.event_id===pinned.event_id).content,pins);
+      await updateState(alice,'m.room.pinned_events',{pinned:[]});
+      assert.deepEqual(await request(`${path}/state/m.room.pinned_events`,{token:bob}),{pinned:[]});
+      assert.deepEqual((await context(bob,pinned.event_id,0)).state.find(e=>e.type==='m.room.pinned_events').content,pins);
+      console.log('PASS: room pins are scoped, authorized, synced and preserved in historical state');
     }
     const other = (await login('charlie',reset)).access_token;
     const newPassword = randomBytes(24).toString('base64url');
