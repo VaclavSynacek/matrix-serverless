@@ -1,6 +1,7 @@
 //! Experimental non-federated rooms. Membership and discovery only.
 use super::*;
 use aws_sdk_dynamodb::types::ConditionCheck;
+use futures_util::{StreamExt,TryStreamExt,stream};
 use ruma_common::{OwnedRoomId, RoomId, UserId};
 use std::collections::BTreeMap;
 
@@ -589,20 +590,28 @@ async fn state_in(app: &App,room: &RoomId,pk: &str,first: u64,seq: u64) -> Resul
 
 async fn versioned_state_in(app: &App,room: &RoomId,pk: &str,first: u64,seq: u64) -> Result<Vec<(u64,Value)>> {
     if first>seq { return Ok(vec![]); }
-    let mut result = versioned_membership_in(app,room,pk,first,seq).await?;
-    for kind in ["m.room.create","m.room.join_rules","m.room.power_levels","m.room.encryption","m.room.name","m.room.topic","m.room.avatar","m.room.pinned_events"] {
-        if let Some(event) = versioned_state_event(app,pk,kind,"",first,seq).await? { result.push(event); }
-    }
-    Ok(result)
+    let members = membership_rows(app,room).await?;
+    let keys = members.iter().map(|row|Ok(("m.room.member",app.user_id(text(row,"sk").ok_or_else(unavailable)?))))
+        .chain(["m.room.create","m.room.join_rules","m.room.power_levels","m.room.encryption","m.room.name","m.room.topic","m.room.avatar","m.room.pinned_events"]
+            .into_iter().map(|kind|Ok((kind,String::new())))).collect::<Result<Vec<_>>>()?;
+    read_state_keys(app,pk,first,seq,keys).await
 }
 
 async fn versioned_membership_in(app: &App,room: &RoomId,pk: &str,first: u64,seq: u64) -> Result<Vec<(u64,Value)>> {
-    let mut result = Vec::new();
-    for row in &membership_rows(app,room).await? {
-        let id = app.user_id(text(row,"sk").ok_or_else(unavailable)?);
-        if let Some(event) = versioned_state_event(app,pk,"m.room.member",&id,first,seq).await? { result.push(event); }
+    let keys = membership_rows(app,room).await?.iter()
+        .map(|row|Ok(("m.room.member",app.user_id(text(row,"sk").ok_or_else(unavailable)?))))
+        .collect::<Result<Vec<_>>>()?;
+    read_state_keys(app,pk,first,seq,keys).await
+}
+
+async fn read_state_keys(app: &App,pk: &str,first: u64,seq: u64,keys: Vec<(&'static str,String)>) -> Result<Vec<(u64,Value)>> {
+    // Preserve output order while bounding per-room concurrent DynamoDB reads.
+    let mut requests = Vec::with_capacity(keys.len());
+    for (kind,key) in keys {
+        requests.push(async move { versioned_state_event(app,pk,kind,&key,first,seq).await });
     }
-    Ok(result)
+    let events: Vec<Option<_>> = stream::iter(requests).buffered(4).try_collect().await?;
+    Ok(events.into_iter().flatten().collect())
 }
 
 pub(super) async fn membership_snapshot(app: &App,room: &str,pk: &str,seq: u64) -> Result<Vec<Value>> {
