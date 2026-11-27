@@ -954,6 +954,19 @@ try {
       })));
       assert.deepEqual(raced.map(response=>response.status).sort(),[200,403]);
       await Promise.all(raced.map(response=>response.body?.cancel()));
+      const privatePk = `private#${trusted}`;
+      const readRow = sk => JSON.parse(aws('get-item','--table-name',table,'--consistent-read','--key',JSON.stringify({pk:{S:privatePk},sk:{S:sk}}))).Item;
+      const claim = readRow(`verification#${race.event_id}`);
+      assert.ok(Number(claim.expires.N)>Date.now()/1000);
+      const stale = await verify(alice,'m.room.message','verification-old',verification);
+      const index = readRow(`id#${stale.event_id}`);
+      const staleRow = readRow(`event#${index.seq.N.padStart(20,'0')}`);
+      const staleEvent = JSON.parse(staleRow.json.S);
+      staleEvent.origin_server_ts = Date.now()-11*60*1000;
+      staleRow.json.S = JSON.stringify(staleEvent);
+      aws('put-item','--table-name',table,'--item',JSON.stringify(staleRow));
+      await verify(bob,'m.key.verification.ready','verification-expired',{...ready,'m.relates_to':{rel_type:'m.reference',event_id:stale.event_id}},403);
+      console.log('PASS: expired room verification requests reject late accepts independently of TTL cleanup');
       const qrStart = {from_device:bobInfo.device_id,method:'m.reciprocate.v1','m.relates_to':ready['m.relates_to']};
       for (const secret of ['not a base64 secret','YQ']) {
         await verify(bob,'m.key.verification.start','invalid-qr-secret',{...qrStart,secret},400);

@@ -2,6 +2,11 @@
 use super::*;
 use ruma_common::{OwnedUserId,RoomId,UserId};
 
+const EXCHANGE_WINDOW_MS: u64 = 10 * 60 * 1000;
+const CLAIM_TTL_BUFFER_SECS: u64 = 60;
+
+fn deadline(timestamp: u64) -> u64 { timestamp.saturating_add(EXCHANGE_WINDOW_MS) }
+
 fn methods(value: &Value) -> bool {
     value.as_array().is_some_and(|values|!values.is_empty() && values.len()<=8
         && values.iter().all(|entry|entry.as_str().is_some_and(|method|!method.is_empty() && method.len()<=64)))
@@ -54,6 +59,8 @@ pub(super) async fn authorize(app: &App,session: &Session,room: &RoomId,partitio
         let id = relation.get("event_id").and_then(Value::as_str).ok_or_else(invalid)?;
         let (_,request) = indexed_event(app,session,partition,id).await?;
         if request["type"]!="m.room.message" || request["content"]["msgtype"]!="m.key.verification.request" { return Err(invalid()); }
+        let expires = deadline(request["origin_server_ts"].as_u64().ok_or_else(unavailable)?);
+        if now_ms()>=expires { return Err(forbidden()); }
         let sender = request["sender"].as_str().ok_or_else(unavailable)?;
         let recipient = request["content"]["to"].as_str().ok_or_else(unavailable)?;
         let peer = if sender==own {
@@ -68,7 +75,12 @@ pub(super) async fn authorize(app: &App,session: &Session,room: &RoomId,partitio
             if responder.is_some_and(|device|device!=session.device) { return Err(forbidden()); }
             if kind=="m.key.verification.ready" && responder.is_none() {
                 let put = Put::builder().table_name(&app.table)
-                    .set_item(Some({let mut row = key(partition,&sk); row.insert("device".into(),string(&session.device)); row}))
+                    .set_item(Some({
+                        let mut row = key(partition,&sk);
+                        row.insert("device".into(),string(&session.device));
+                        row.insert("expires".into(),number(expires.div_ceil(1000)+CLAIM_TTL_BUFFER_SECS));
+                        row
+                    }))
                     .condition_expression("attribute_not_exists(pk)").build().map_err(|_|unavailable())?;
                 actions.push(TransactWriteItem::builder().put(put).build());
             } else if responder.is_none() && kind!="m.key.verification.cancel" {
