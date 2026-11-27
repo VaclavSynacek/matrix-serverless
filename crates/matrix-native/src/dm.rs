@@ -221,13 +221,15 @@ async fn send(State(app): State<Arc<App>>, headers: HeaderMap, Path((room, kind,
         }
         let head = app.head(&partition).await?;
         let seq = head.checked_add(1).ok_or_else(unavailable)?;
+        let timestamp = now_ms();
         let update = Update::builder().table_name(&app.table).set_key(Some(key(&partition,"head")))
-            .update_expression("SET seq = :next")
+            .update_expression("SET seq = :next, bump_stamp = :bump")
             .condition_expression(if head == 0 { "attribute_not_exists(pk)" } else { "seq = :old" })
-            .expression_attribute_values(":next", number(seq));
+            .expression_attribute_values(":next", number(seq))
+            .expression_attribute_values(":bump",number(timestamp));
         let update = if head == 0 { update } else { update.expression_attribute_values(":old",number(head)) };
         let mut event = key(&partition, &event_key(seq));
-        let payload = json!({"type":kind,"content":content,"event_id":event_id,"sender":app.user_id(&session.user),"origin_server_ts":now_ms()});
+        let payload = json!({"type":kind,"content":content,"event_id":event_id,"sender":app.user_id(&session.user),"origin_server_ts":timestamp});
         event.insert("json".into(), string(payload.to_string()));
         event.insert("txn_scope".into(), string(&session.id));
         event.insert("txn_id".into(), string(&txn));

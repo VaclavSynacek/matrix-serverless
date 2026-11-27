@@ -540,7 +540,10 @@ try {
       assert.ok(performance.now()-pendingStart<4000,'pending room events should return without waiting for the deadline');
       console.log('PASS: sync waits when idle, wakes for typing and returns queued room events promptly');
       const tail = delta.rooms.join[newRoom].timeline;
-      const slidingDelta = (await slide(bob,slideBefore.pos)).rooms[newRoom];
+      const slidingDeltaResponse = await slide(bob,slideBefore.pos);
+      const slidingDelta = slidingDeltaResponse.rooms[newRoom];
+      assert.equal(slidingDelta.bump_stamp,slidingDelta.timeline.at(-1).origin_server_ts);
+      assert.ok(slidingDelta.bump_stamp>slideBefore.rooms[newRoom].bump_stamp);
       assert.equal(slidingDelta.initial,false);
       assert.equal(slidingDelta.limited,true);
       assert.equal(slidingDelta.num_live,2);
@@ -636,6 +639,9 @@ try {
       await updateState(alice,'m.room.encryption',{algorithm:'none'},403);
       const [nameEvent,topicEvent] = await Promise.all([updateState(alice,'m.room.name',{name:'New family chat'}),updateState(alice,'m.room.topic',{topic:'Family topic'})]);
       const changedRoom = (await request(`/sync?since=${encodeURIComponent(priorState)}`,{token:bob})).rooms.join[newRoom];
+      const afterStateOnly = (await slide(bob,slidingDeltaResponse.pos)).rooms[newRoom];
+      assert.equal(afterStateOnly.bump_stamp,slidingDelta.bump_stamp);
+      console.log('PASS: Sliding Sync message activity bumps rooms; membership and metadata do not');
       assert.deepEqual(changedRoom.state.events,[]);
       assert.equal(changedRoom.timeline.events.find(e=>e.type==='m.room.name').event_id,nameEvent.event_id);
       assert.equal(changedRoom.timeline.events.find(e=>e.type==='m.room.topic').event_id,topicEvent.event_id);

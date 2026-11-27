@@ -285,16 +285,19 @@ pub(super) async fn sync(State(app): State<Arc<App>>,headers: HeaderMap,Query(qu
 }
 
 async fn activity(app: &App,session: &Session,room: &str) -> Result<Option<u64>> {
-    let (partition,_) = match rooms::authorized_partition(app,session,room).await {
+    let (partition,experimental) = match rooms::authorized_partition(app,session,room).await {
         Ok(value) => value,
         Err(Error(StatusCode::FORBIDDEN,_,_)) => return Ok(None),
         Err(error) => return Err(error),
     };
-    let head = app.head(&partition).await?;
-    if head==0 { return Ok(Some(0)); }
-    let row = app.read(&partition,&event_key(head)).await?.ok_or_else(unavailable)?;
-    let event = event_response(&row,session)?;
-    Ok(event["origin_server_ts"].as_u64())
+    if let Some(stamp) = app.read(&partition,"head").await?.as_ref().and_then(|row|integer(row,"bump_stamp")) {
+        return Ok(Some(stamp));
+    }
+    // Rooms without a recorded message bump use their creation time. Older
+    // rooms acquire a bump with their first message after this rollout.
+    if !experimental { return Ok(Some(0)); }
+    let id = ruma_common::RoomId::parse(room).map_err(|_|invalid())?;
+    Ok(Some(rooms::created_at(app,&id).await?))
 }
 
 fn unknown_pos() -> Error { Error(StatusCode::BAD_REQUEST,"M_UNKNOWN_POS","Unknown sliding sync position") }

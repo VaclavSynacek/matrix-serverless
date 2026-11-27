@@ -109,6 +109,8 @@ fn membership(user: &str, room: &RoomId, status: &str) -> Item {
     row
 }
 
+pub(super) async fn created_at(app: &App,id: &RoomId) -> Result<u64> { Ok(read_room(app,id).await?.created_at) }
+
 async fn read_room(app: &App, id: &RoomId) -> Result<Room> {
     let row = app.read(&room_partition(id),"state").await?.ok_or_else(not_found)?;
     serde_json::from_str(text(&row,"json").ok_or_else(unavailable)?).map_err(|_| unavailable())
