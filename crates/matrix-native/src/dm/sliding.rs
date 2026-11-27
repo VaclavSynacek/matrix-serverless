@@ -104,9 +104,9 @@ impl Position {
 #[serde(deny_unknown_fields)]
 pub(super) struct Request {
     conn_id: Option<String>,
-    #[serde(default)] room_subscriptions: BTreeMap<String,Subscription>,
-    #[serde(default)] lists: BTreeMap<String,List>,
-    #[serde(default)] extensions: Extensions,
+    room_subscriptions: Option<BTreeMap<String,Subscription>>,
+    lists: Option<BTreeMap<String,List>>,
+    extensions: Option<Extensions>,
 }
 
 #[derive(Default,Deserialize)]
@@ -172,13 +172,16 @@ pub(super) async fn sync(State(app): State<Arc<App>>,headers: HeaderMap,query: s
     })?;
     if query.set_presence.as_deref().is_some_and(|state|!matches!(state,"online" | "offline" | "unavailable")) { return Err(invalid()); }
     let conn_id = body.conn_id.as_deref().unwrap_or_default();
+    let subscriptions = body.room_subscriptions.unwrap_or_default();
+    let lists = body.lists.unwrap_or_default();
+    let requested_extensions = body.extensions.unwrap_or_default();
     if conn_id.len()>64 || conn_id.chars().any(char::is_control)
-        || body.room_subscriptions.len()>rooms::ROOM_LIMIT || body.room_subscriptions.values().any(|r|!valid_selectors(&r.required_state))
-        || body.lists.len()>16 || body.lists.iter().any(|(name,list)|name.is_empty() || name.len()>64 || name.chars().any(char::is_control) || !valid_selectors(&list.required_state)
+        || subscriptions.len()>rooms::ROOM_LIMIT || subscriptions.values().any(|r|!valid_selectors(&r.required_state))
+        || lists.len()>16 || lists.iter().any(|(name,list)|name.is_empty() || name.len()>64 || name.chars().any(char::is_control) || !valid_selectors(&list.required_state)
             || list.ranges.as_ref().is_some_and(|ranges|ranges.len()>16 || ranges.iter().any(|[first,last]|first>last || *last>1000))) {
         return Err(invalid());
     }
-    for room in body.room_subscriptions.keys() { ruma_common::RoomId::parse(room.as_str()).map_err(|_|invalid())?; }
+    for room in subscriptions.keys() { ruma_common::RoomId::parse(room.as_str()).map_err(|_|invalid())?; }
     let scope = format!("sliding-connection:{}",digest(conn_id));
     let prior = if let Some(pos) = &query.pos {
         let (body,tag) = pos.rsplit_once('~').filter(|_|pos.len()<=12500).ok_or_else(unknown_pos)?;
@@ -188,9 +191,9 @@ pub(super) async fn sync(State(app): State<Arc<App>>,headers: HeaderMap,query: s
         position
     } else { Position::default() };
     let default_filter = ListFilter::default();
-    let inbox = body.extensions.to_device.as_ref().filter(|ext|ext.enabled);
+    let inbox = requested_extensions.to_device.as_ref().filter(|ext|ext.enabled);
     let inbox_since = inbox.and_then(|ext|ext.since.as_deref()).map(|token|session.parse("inbox",token)).transpose()?.unwrap_or(0);
-    let e2ee = body.extensions.e2ee.as_ref().is_some_and(|ext|ext.enabled);
+    let e2ee = requested_extensions.e2ee.as_ref().is_some_and(|ext|ext.enabled);
     let own = app.user_id(&session.user);
     let deadline = tokio::time::Instant::now()+Duration::from_millis(query.timeout.unwrap_or(0).min(5000));
     let mut membership_retries = 0;
@@ -199,7 +202,7 @@ pub(super) async fn sync(State(app): State<Arc<App>>,headers: HeaderMap,query: s
         let mut result = serde_json::Map::new();
         let mut list_results = serde_json::Map::new();
         let mut windows = BTreeMap::new();
-        let mut selected_rooms = body.room_subscriptions.clone();
+        let mut selected_rooms = subscriptions.clone();
         let mut list_state = BTreeMap::<String,Vec<Vec<(String,String)>>>::new();
         let data = account_data::snapshot(&app,&session.user).await?;
         let direct = data.direct_rooms();
@@ -209,10 +212,10 @@ pub(super) async fn sync(State(app): State<Arc<App>>,headers: HeaderMap,query: s
         let member_rooms = rooms::membership_positions(&app,&session.user).await?;
         for (id,status,_) in &member_rooms {
             if status=="join" {
-                if body.lists.is_empty() && !selected_rooms.contains_key(id.as_str()) { continue; }
+                if lists.is_empty() && !selected_rooms.contains_key(id.as_str()) { continue; }
                 if let Some(activity) = activity(&app,&session,id.as_str()).await? { candidates.push((activity,id.to_string(),false,true)); }
             } else if status=="invite" {
-                if body.lists.is_empty() && !selected_rooms.contains_key(id.as_str()) { continue; }
+                if lists.is_empty() && !selected_rooms.contains_key(id.as_str()) { continue; }
                 if let Some((event,ts,preview)) = rooms::sliding_membership(&app,id,&session.user,status).await? {
                     if !preview["invite_state"].as_array().is_some_and(|state|data.allows_invite(state)) { continue; }
                     candidates.push((ts,id.to_string(),true,true));
@@ -220,12 +223,12 @@ pub(super) async fn sync(State(app): State<Arc<App>>,headers: HeaderMap,query: s
                 }
             }
         }
-        if member(&session.user) && (!body.lists.is_empty() || selected_rooms.contains_key(&fixture)) {
+        if member(&session.user) && (!lists.is_empty() || selected_rooms.contains_key(&fixture)) {
             if let Some(activity) = activity(&app,&session,&fixture).await? { candidates.push((activity,fixture.clone(),false,app.encrypted)); }
         }
         candidates.sort_by(|a,b|b.0.cmp(&a.0).then_with(||a.1.cmp(&b.1)));
         let mut names = BTreeMap::new();
-        if body.lists.values().any(|list|list.filters.as_ref().is_some_and(|filter|filter.room_name_like.is_some())) {
+        if lists.values().any(|list|list.filters.as_ref().is_some_and(|filter|filter.room_name_like.is_some())) {
             for (_,id,invited,_) in &candidates {
                 let name = if *invited {
                     invite_previews.get(id.as_str()).and_then(|(_,_,preview)|preview["invite_state"].as_array())
@@ -236,7 +239,7 @@ pub(super) async fn sync(State(app): State<Arc<App>>,headers: HeaderMap,query: s
                 if let Some(name) = name { names.insert(id.as_str(),name.to_lowercase()); }
             }
         }
-        for (name,list) in &body.lists {
+        for (name,list) in &lists {
             let filter = list.filters.as_ref().unwrap_or(&default_filter);
             let search = filter.room_name_like.as_ref().map(|name|name.to_lowercase());
             let matching = candidates.iter().filter(|(_,id,invite,encrypted)|filter.is_invite.is_none_or(|wanted|wanted==*invite)
@@ -417,8 +420,8 @@ pub(super) async fn sync(State(app): State<Arc<App>>,headers: HeaderMap,query: s
             next.directory = Some(directory);
             extensions.insert("e2ee".into(),payload);
         }
-        if let Some(ext) = body.extensions.account_data.as_ref().filter(|ext|ext.enabled) {
-            let covered = next.joined.keys().filter(|id|ext.includes(id,&body.room_subscriptions,&windows)).collect::<Vec<_>>();
+        if let Some(ext) = requested_extensions.account_data.as_ref().filter(|ext|ext.enabled) {
+            let covered = next.joined.keys().filter(|id|ext.includes(id,&subscriptions,&windows)).collect::<Vec<_>>();
             let scope = typing::marker(&serde_json::to_string(&covered).map_err(|_|unavailable())?);
             let since = prior.account_data.as_ref().map_or(0,|(seq,_)|*seq);
             let same_scope = prior.account_data.as_ref().is_some_and(|(_,old)|old==&scope);
@@ -433,20 +436,20 @@ pub(super) async fn sync(State(app): State<Arc<App>>,headers: HeaderMap,query: s
             next.account_data = Some((data.seq,scope));
             extensions.insert("account_data".into(),json!({"global":global["events"],"rooms":per_room}));
         }
-        if let Some(ext) = body.extensions.typing.as_ref().filter(|ext|ext.enabled) {
+        if let Some(ext) = requested_extensions.typing.as_ref().filter(|ext|ext.enabled) {
             let mut per_room = serde_json::Map::new();
-            for room in next.joined.keys().filter(|id|ext.includes(id,&body.room_subscriptions,&windows)) {
+            for room in next.joined.keys().filter(|id|ext.includes(id,&subscriptions,&windows)) {
                 if let Some(event) = typing::room_event(&app,room,&prior.typing,&mut next.typing).await? {
                     per_room.insert(room.clone(),event);
                 }
             }
             extensions.insert("typing".into(),json!({"rooms":per_room}));
         }
-        let receipt_ext = body.extensions.receipts.as_ref().filter(|ext|ext.enabled);
-        let account_ext = body.extensions.account_data.as_ref().filter(|ext|ext.enabled);
+        let receipt_ext = requested_extensions.receipts.as_ref().filter(|ext|ext.enabled);
+        let account_ext = requested_extensions.account_data.as_ref().filter(|ext|ext.enabled);
         let mut room_receipts = serde_json::Map::new();
         for room in next.joined.keys() {
-            let included = |ext: &RoomExtension| ext.includes(room,&body.room_subscriptions,&windows);
+            let included = |ext: &RoomExtension| ext.includes(room,&subscriptions,&windows);
             let deliver_receipt = receipt_ext.is_some_and(included);
             let deliver_marker = account_ext.is_some_and(included);
             if !deliver_receipt && !deliver_marker { continue; }
