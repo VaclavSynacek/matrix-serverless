@@ -181,10 +181,24 @@ fn authority(app: &App,room: &RoomId,actor: &str,row: &Item,action: &str, target
     if target.is_some_and(|user|power(app,&state,user)>=level) { return Err(forbidden()); }
     let minimum = if action == "invite" || action == "moderate" { 50 } else { 100 };
     if level < minimum { return Err(forbidden()); }
-    let check = ConditionCheck::builder().table_name(&app.table).set_key(Some(key(&room_partition(room),"state")))
+    unchanged_state(app,&room_partition(room),original)
+}
+
+fn unchanged_state(app: &App,pk: &str,original: &str) -> Result<TransactWriteItem> {
+    let check = ConditionCheck::builder().table_name(&app.table).set_key(Some(key(pk,"state")))
         .condition_expression("#data = :expected").expression_attribute_names("#data","json")
         .expression_attribute_values(":expected",string(original)).build().map_err(|_|unavailable())?;
     Ok(TransactWriteItem::builder().condition_check(check).build())
+}
+
+pub(super) async fn can_send(app: &App,pk: &str,user: &str) -> Result<TransactWriteItem> {
+    let row = app.read(pk,"state").await?.ok_or_else(not_found)?;
+    let original = text(&row,"json").ok_or_else(unavailable)?;
+    let state: Room = serde_json::from_str(original).map_err(|_|unavailable())?;
+    let minimum = state.metadata_events.get("m.room.power_levels")
+        .and_then(|event|event["content"]["events_default"].as_i64()).unwrap_or(0);
+    if power(app,&state,user)<minimum { return Err(forbidden()); }
+    unchanged_state(app,pk,original)
 }
 
 pub(super) async fn invite(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): Path<String>, Json(body): Json<Invite>) -> Result<Json<Value>> {
@@ -510,6 +524,10 @@ pub(super) async fn put_state(State(app): State<Arc<App>>, headers: HeaderMap, P
             None
         },
         "m.room.power_levels" => {
+            if !content.as_object().is_some_and(|fields|fields.keys().all(|key|matches!(key.as_str(),"users" | "events_default")))
+                || content.get("events_default").is_some_and(|value|!value.as_i64().is_some_and(|level|(0..=100).contains(&level))) {
+                return Err(invalid());
+            }
             let users = content.get("users").and_then(Value::as_object).ok_or_else(invalid)?;
             if users.is_empty() || users.len()>INVITE_LIMIT+1 || !users.values().any(|level|level.as_i64()==Some(100)) { return Err(invalid()); }
             let members = joined_users(&app,&room).await?;
@@ -520,7 +538,7 @@ pub(super) async fn put_state(State(app): State<Arc<App>>, headers: HeaderMap, P
         },
         _ => return Err(forbidden()),
     };
-    if kind!="m.room.avatar" && content.as_object().is_none_or(|data|data.len()!=1) { return Err(invalid()); }
+    if !matches!(kind.as_str(),"m.room.avatar" | "m.room.power_levels") && content.as_object().is_none_or(|data|data.len()!=1) { return Err(invalid()); }
     let event_id = format!("${}",random()?);
     for _ in 0..5 {
         let row = app.read(&pk,"state").await?.ok_or_else(not_found)?;

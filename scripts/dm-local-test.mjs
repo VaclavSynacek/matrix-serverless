@@ -882,6 +882,14 @@ try {
       }
       assert.equal(slidingMuted.num_live,1);
       console.log('PASS: both sync timelines hide ignored messages but keep state and correct live counts');
+      const powerUsers = {'@alice:localhost':100,'@bob:localhost':0};
+      await updateState(alice,'m.room.power_levels',{users:powerUsers,events_default:101},400);
+      await updateState(alice,'m.room.power_levels',{users:powerUsers,events_default:50});
+      await encryptedSend(bob,'below-threshold','not permitted',403);
+      await encryptedSend(alice,'above-threshold','permitted');
+      await updateState(alice,'m.room.power_levels',{users:powerUsers,events_default:0});
+      await encryptedSend(bob,'threshold-reset','permitted again');
+      console.log('PASS: encrypted sends respect transactional room power thresholds');
     }
     const other = (await login('charlie',reset)).access_token;
     const newPassword = randomBytes(24).toString('base64url');

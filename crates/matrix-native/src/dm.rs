@@ -245,6 +245,7 @@ async fn send(State(app): State<Arc<App>>, headers: HeaderMap, Path((room, kind,
         if experimental {
             let id = ruma_common::RoomId::parse(room.as_str()).map_err(|_|invalid())?;
             request = request.transact_items(rooms::membership_check(&app,&id,&session.user)?)
+                .transact_items(rooms::can_send(&app,&partition,&session.user).await?)
                 .transact_items(timestamp::index(&app,&partition,seq,&payload)?);
         }
         let result = request.send().await;
