@@ -25,12 +25,30 @@ variable "deletion_protection" {
   default     = false
 }
 
+variable "restore" {
+  description = "Optional point-in-time restore into this new table from another table in the same region."
+  type        = object({ source_name = string, at = string })
+  default     = null
+  validation {
+    condition     = var.restore == null ? true : can(formatdate("YYYY-MM-DD", var.restore.at)) && can(regex("^[A-Za-z0-9_.-]{3,255}$", var.restore.source_name))
+    error_message = "Specify a valid source table name and an RFC 3339 timestamp."
+  }
+}
+
 resource "aws_dynamodb_table" "matrix" {
   name                        = var.name
   billing_mode                = "PAY_PER_REQUEST"
   hash_key                    = "pk"
   range_key                   = "sk"
   deletion_protection_enabled = var.deletion_protection
+  restore_source_name         = try(var.restore.source_name, null)
+  restore_date_time           = try(var.restore.at, null)
+  lifecycle {
+    precondition {
+      condition     = var.restore == null ? true : var.restore.source_name != var.name
+      error_message = "A restore must target a new table, not its source table."
+    }
+  }
   attribute {
     name = "pk"
     type = "S"
