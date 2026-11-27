@@ -122,7 +122,7 @@ struct RoomExtension {
 
 impl RoomExtension {
     fn includes(&self,room: &str,subscriptions: &BTreeMap<String,Subscription>,windows: &BTreeMap<String,std::collections::BTreeSet<String>>) -> bool {
-        self.rooms.as_ref().map_or_else(||subscriptions.contains_key(room),|ids|ids.iter().any(|id|id==room || id=="*" && subscriptions.contains_key(room)))
+        (subscriptions.contains_key(room) && self.rooms.as_ref().is_none_or(|ids|ids.iter().any(|id|id==room || id=="*")))
             || windows.iter().any(|(name,ids)|ids.contains(room) && self.lists.as_ref().is_none_or(|lists|lists.iter().any(|list|list==name || list=="*")))
     }
 }
@@ -503,6 +503,19 @@ fn unknown_pos() -> Error { Error(StatusCode::BAD_REQUEST,"M_UNKNOWN_POS","Unkno
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extension_selectors_do_not_promote_list_rooms_to_subscriptions() {
+        let room = "!list:local";
+        let mut subscriptions = BTreeMap::new();
+        let windows = BTreeMap::from([("home".into(),std::collections::BTreeSet::from([room.into()]))]);
+        let explicit = RoomExtension { enabled:true,lists:Some(vec![]),rooms:Some(vec![room.into()]) };
+        assert!(!explicit.includes(room,&subscriptions,&windows));
+        subscriptions.insert(room.into(),Subscription::default());
+        assert!(explicit.includes(room,&subscriptions,&windows));
+        let through_list = RoomExtension { enabled:true,lists:Some(vec!["home".into()]),rooms:Some(vec![]) };
+        assert!(through_list.includes(room,&BTreeMap::new(),&windows));
+    }
 
     #[test]
     fn compact_position_round_trips_full_room_roster() {
