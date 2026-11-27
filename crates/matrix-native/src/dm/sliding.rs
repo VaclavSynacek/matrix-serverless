@@ -54,6 +54,8 @@ struct Position {
     #[serde(default,skip_serializing_if="Option::is_none")]
     key_inventory: Option<(usize,bool)>,
     #[serde(default,skip_serializing_if="Option::is_none")]
+    key_peers: Option<std::collections::BTreeSet<String>>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
     account_data: Option<(u64,String)>,
     #[serde(default,skip_serializing_if="BTreeMap::is_empty")]
     typing: typing::Snapshot,
@@ -350,12 +352,19 @@ pub(super) async fn sync(State(app): State<Arc<App>>,headers: HeaderMap,query: s
             let (count,fallback) = device_keys::counts(&app,&session).await?;
             next.key_inventory = Some((count,!fallback.is_empty()));
             let mut payload = json!({"device_one_time_keys_count":{"signed_curve25519":count},"device_unused_fallback_key_types":fallback});
-            // Reuse the classic sync conservative directory invalidation: refresh
-            // current peers after key or membership changes, without a left log.
-            if prior.directory!=Some(directory) || next.joined.keys().any(|room|!prior.joined.contains_key(room)) {
-                let changed = rooms::key_peers(&app,&session.user).await?.iter().map(|user|app.user_id(user)).collect::<Vec<_>>();
-                payload["device_lists"] = json!({"changed":changed,"left":[]});
-            }
+            // Inspect all shared rooms, not only the current list windows. The
+            // directory generation detects key changes; the peer set detects
+            // users no longer sharing any room with this session's account.
+            if prior.directory!=Some(directory) {
+                let peers = rooms::key_peers(&app,&session.user).await?;
+                let left = prior.key_peers.iter().flatten().filter(|user|!peers.contains(*user))
+                    .map(|user|app.user_id(user)).collect::<Vec<_>>();
+                let changed = peers.iter().map(|user|app.user_id(user)).collect::<Vec<_>>();
+                payload["device_lists"] = json!({"changed":changed,"left":left});
+                // Keep cursor size bounded for very large shared subsets. Until
+                // a server-side change log exists, only small peer sets track left.
+                if serde_json::to_vec(&peers).map_err(|_|unavailable())?.len()<=1024 { next.key_peers = Some(peers); }
+            } else { next.key_peers.clone_from(&prior.key_peers); }
             next.directory = Some(directory);
             extensions.insert("e2ee".into(),payload);
         }
