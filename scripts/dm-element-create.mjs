@@ -75,6 +75,17 @@ try {
     await displays(page,reply);
   }
   console.log('PASS: Element exchanged encrypted messages both ways and decrypted the saved timeline after browser reload');
+  const offlineMarker = `Element catch-up after disconnect ${randomUUID()}`;
+  await bob.setOfflineMode(true);
+  try {
+    const box = await alice.waitForSelector(composerSelector,{timeout});
+    await box.type(offlineMarker);
+    const [committed] = await Promise.all([encryptedSend(alice),box.press('Enter')]);
+    assert.equal(committed.status(),200);
+    assert.ok(!(await bob.evaluate(text=>document.body.innerText.includes(text),offlineMarker)));
+  } finally { await bob.setOfflineMode(false); }
+  await displays(bob,offlineMarker);
+  console.log('PASS: Element caught up and decrypted a message sent while its connection was offline');
 } catch (error) {
   for (const ctx of contexts) for (const page of await ctx.pages()) {
     console.error(await page.evaluate(()=>({body:document.body.innerText.slice(-1200),controls:[...document.querySelectorAll('button,[role="button"],input')].slice(-45).map(e=>e.getAttribute('aria-label')||e.getAttribute('placeholder')||e.textContent.trim()).filter(Boolean)})).catch(()=>undefined));
