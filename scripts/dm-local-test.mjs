@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn, execFileSync } from 'node:child_process';
-import { createCipheriv, createDecipheriv, generateKeyPairSync, randomBytes, sign } from 'node:crypto';
+import { createCipheriv, createDecipheriv, createHash, generateKeyPairSync, randomBytes, sign } from 'node:crypto';
 import { once } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -1506,7 +1506,39 @@ try {
       ? (await request('/createRoom',{method:'POST',token:starter.access_token,body:{name:'Managed account recovery'}})).room_id
       : '!dm-encrypted-fixture:localhost';
     const {checkRecovery} = await import('../tests/recovery/recover.mjs');
-    await checkRecovery({request,base,user:starter.user_id,room:target,token:starter.access_token,
+    let attachment;
+    if (testMedia) {
+      const plain=randomBytes(65536), key=randomBytes(32), iv=Buffer.concat([randomBytes(8),Buffer.alloc(8)]);
+      const cipher=createCipheriv('aes-256-ctr',key,iv);
+      const ciphertext=Buffer.concat([cipher.update(plain),cipher.final()]);
+      const upload=await fetch(base+'/_matrix/media/v3/upload',{method:'POST',headers:{authorization:`Bearer ${starter.access_token}`},body:ciphertext});
+      assert.equal(upload.status,200);
+      const {content_uri:url}=await upload.json();
+      attachment={file:{url,v:'v2',iv:iv.toString('base64').replace(/=+$/,''),key:{kty:'oct',alg:'A256CTR',ext:true,key_ops:['encrypt','decrypt'],k:key.toString('base64url')},hashes:{sha256:createHash('sha256').update(ciphertext).digest('base64').replace(/=+$/,'')}},
+        async verify(file,token){
+          assert.match(file.url,/^mxc:\/\/localhost\/[A-Za-z0-9_-]+$/);
+          const response=await fetch(base+'/_matrix/client/v1/media/download/'+file.url.slice(6),{headers:{authorization:`Bearer ${token}`}});
+          assert.equal(response.status,200);
+          const bytes=Buffer.from(await response.arrayBuffer());
+          assert.deepEqual(createHash('sha256').update(bytes).digest(),Buffer.from(file.hashes.sha256,'base64'));
+          const decipher=createDecipheriv('aes-256-ctr',Buffer.from(file.key.k,'base64url'),Buffer.from(file.iv,'base64'));
+          assert.deepEqual(Buffer.concat([decipher.update(bytes),decipher.final()]),plain);
+          console.log('PASS: recovered encrypted attachment from copied database and retained media store');
+        }};
+    }
+    const restoreServer=async()=>{
+      await stop();
+      const source=table;
+      const {Items}=JSON.parse(aws('scan','--table-name',source,'--consistent-read'));
+      table=source+'-restored'; createTable();
+      for(let i=0;i<Items.length;i+=25){
+        const batch={[table]:Items.slice(i,i+25).map(Item=>({PutRequest:{Item}}))};
+        const result=JSON.parse(aws('batch-write-item','--request-items',JSON.stringify(batch)));
+        assert.deepEqual(result.UnprocessedItems,{});
+      }
+      await start();
+    };
+    await checkRecovery({request,base,attachment,restoreServer,user:starter.user_id,room:target,token:starter.access_token,
       device:starter.device_id,sliding:experimentalRooms,loginReplacement:()=>login('alice',passwords.alice)});
     disableFixture = false;
   }

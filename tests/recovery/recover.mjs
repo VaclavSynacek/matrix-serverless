@@ -4,7 +4,7 @@ import { initAsync, OlmMachine, UserId, DeviceId, RoomId, EncryptionSettings, Ba
 
 // Real Megolm and backup encryption from the Matrix Rust crypto SDK. The HTTP
 // fixture stores only ciphertext. The recovery device starts with empty memory.
-export async function checkRecovery({request,base,user,room,token,device,loginReplacement,sliding=false}) {
+export async function checkRecovery({request,base,user,room,token,device,loginReplacement,sliding=false,attachment,restoreServer}) {
   await initAsync();
   const machine = await OlmMachine.initialize(new UserId(user),new DeviceId(device));
   const recovery = BackupDecryptionKey.createRandomKey();
@@ -14,7 +14,7 @@ export async function checkRecovery({request,base,user,room,token,device,loginRe
   try {
     await machine.shareRoomKey(new RoomId(room),[],settings);
     const message = `replacement device recovered ${crypto.randomUUID()}`;
-    const encrypted = JSON.parse(await machine.encryptRoomEvent(new RoomId(room),'m.room.message',JSON.stringify({msgtype:'m.text',body:message})));
+    const encrypted = JSON.parse(await machine.encryptRoomEvent(new RoomId(room),'m.room.message',JSON.stringify(attachment ? {msgtype:'m.file',body:message,file:attachment.file} : {msgtype:'m.text',body:message})));
     const roomPath = `/rooms/${encodeURIComponent(room)}`;
     const sent = await request(`${roomPath}/send/m.room.encrypted/recovery-sdk`,{method:'PUT',token,body:encrypted});
     const version = await request('/room_keys/version',{method:'POST',token,body:{algorithm:publicKey.algorithm,auth_data:{public_key:publicKey.publicKeyBase64}}});
@@ -29,6 +29,7 @@ export async function checkRecovery({request,base,user,room,token,device,loginRe
       const result = await request(`/room_keys/keys?version=${version.version}`,{method:'PUT',token,body:upload});
       assert.equal(result.count,1);
     } finally { batch.free(); }
+    if (restoreServer) await restoreServer();
     const login = await loginReplacement();
     assert.notEqual(login.device_id,device);
     replacement = createClient({baseUrl:base,userId:user,deviceId:login.device_id,accessToken:login.access_token,logger:{
@@ -47,6 +48,7 @@ export async function checkRecovery({request,base,user,room,token,device,loginRe
     assert.equal(restored.imported,1);
     const result = await cryptoApi.decryptEvent(new MatrixEvent(event));
     assert.equal(result.clearEvent.content.body,message);
+    if (attachment) await attachment.verify(result.clearEvent.content.file,login.access_token);
     console.log('PASS: fresh Matrix SDK device restored an encrypted backup and decrypted the old Megolm message');
     // Exercise the SDK's normal classic-sync startup, not just direct API reads.
     const ready = new Promise((resolve,reject)=>{
