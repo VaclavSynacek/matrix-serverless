@@ -488,10 +488,33 @@ fn decorate_state(room: &RoomId,created_at: u64,event: &mut Value) {
     event["origin_server_ts"] = json!(created_at);
 }
 
+async fn has_state_history(app: &App,pk: &str) -> Result<bool> {
+    let row = app.read(pk,"state").await?.ok_or_else(not_found)?;
+    Ok(row.get("history_indexed").and_then(|value|value.as_bool().ok()).copied().unwrap_or(false))
+}
+
+async fn state_event_at(app: &App,pk: &str,kind: &str,state_key: &str,seq: u64) -> Result<Option<Value>> {
+    let page = app.db().await.query().table_name(&app.table).consistent_read(true).scan_index_forward(false).limit(1)
+        .key_condition_expression("pk = :pk AND sk BETWEEN :first AND :last")
+        .expression_attribute_values(":pk",string(pk))
+        .expression_attribute_values(":first",string(state_history_key(kind,state_key,0)))
+        .expression_attribute_values(":last",string(state_history_key(kind,state_key,seq)))
+        .send().await.map_err(|_|unavailable())?;
+    page.items().first().map(|row|serde_json::from_str(text(row,"json").ok_or_else(unavailable)?).map_err(|_|unavailable())).transpose()
+}
+
+pub(super) async fn members_at(app: &App,pk: &str,senders: &BTreeMap<String,u64>) -> Result<Vec<Value>> {
+    let mut result = Vec::new();
+    if senders.is_empty() || !has_state_history(app,pk).await? { return Ok(result); }
+    for (sender,seq) in senders {
+        if let Some(event) = state_event_at(app,pk,"m.room.member",sender,*seq).await? { result.push(event); }
+    }
+    Ok(result)
+}
+
 pub(super) async fn state_at(app: &App,room: &RoomId,seq: u64) -> Result<Vec<Value>> {
     let pk = room_partition(room);
-    let row = app.read(&pk,"state").await?.ok_or_else(not_found)?;
-    if !row.get("history_indexed").and_then(|value|value.as_bool().ok()).copied().unwrap_or(false) {
+    if !has_state_history(app,&pk).await? {
         return Err(Error(StatusCode::NOT_IMPLEMENTED,"M_UNRECOGNIZED","Room predates the historical state index"));
     }
     let mut state_keys = ["m.room.create","m.room.join_rules","m.room.power_levels","m.room.encryption","m.room.name","m.room.topic"]
@@ -502,15 +525,7 @@ pub(super) async fn state_at(app: &App,room: &RoomId,seq: u64) -> Result<Vec<Val
     }
     let mut result = Vec::new();
     for (kind,state_key) in state_keys {
-        let page = app.db().await.query().table_name(&app.table).consistent_read(true).scan_index_forward(false).limit(1)
-            .key_condition_expression("pk = :pk AND sk BETWEEN :first AND :last")
-            .expression_attribute_values(":pk",string(&pk))
-            .expression_attribute_values(":first",string(state_history_key(kind,&state_key,0)))
-            .expression_attribute_values(":last",string(state_history_key(kind,&state_key,seq)))
-            .send().await.map_err(|_|unavailable())?;
-        if let Some(row) = page.items().first() {
-            result.push(serde_json::from_str(text(row,"json").ok_or_else(unavailable)?).map_err(|_|unavailable())?);
-        }
+        if let Some(event) = state_event_at(app,&pk,kind,&state_key,seq).await? { result.push(event); }
     }
     Ok(result)
 }

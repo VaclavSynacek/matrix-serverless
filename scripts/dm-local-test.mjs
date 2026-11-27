@@ -459,6 +459,14 @@ try {
       const tail = delta.rooms.join[newRoom].timeline;
       assert.equal(tail.events.length,8);
       assert.equal(tail.limited,true);
+      const lazy = encodeURIComponent(JSON.stringify({types:['m.room.encrypted'],lazy_load_members:true}));
+      const range = `${path}/messages?dir=f&from=${encodeURIComponent(bobCursor)}&to=${encodeURIComponent(delta.next_batch)}&limit=50&filter=${lazy}`;
+      const page = await request(range,{token:bob});
+      assert.equal(page.chunk.length,10);
+      assert.equal(page.chunk[0].event_id,duplicate[0].event_id);
+      assert.deepEqual(page.state.map(e=>[e.type,e.state_key,e.content.membership]),[['m.room.member','@alice:localhost','join']]);
+      await request(range,{token:alice,status:400});
+      console.log('PASS: history accepts signed sync boundaries and lazy-loads only the returned senders');
       const older = await request(`${path}/messages?dir=b&from=${encodeURIComponent(tail.prev_batch)}`,{token:bob});
       assert.deepEqual(older.chunk.filter(e=>e.type==='m.room.encrypted').map(e=>e.content.ciphertext),['encrypted-0','first']);
       assert.deepEqual(older.chunk.filter(e=>e.type==='m.room.member' && e.state_key==='@bob:localhost').map(e=>e.content.membership),['join','invite']);

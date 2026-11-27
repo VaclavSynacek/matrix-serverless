@@ -413,6 +413,22 @@ fn add_default_push_rules(app: &App,session: &Session,data: &mut Value) -> Resul
     Ok(())
 }
 
+fn history_position(app: &App,session: &Session,room: &str,experimental: bool,token: &str) -> Result<u64> {
+    let mut parts = token.splitn(7,'~');
+    let base = parts.next().ok_or_else(invalid)?;
+    let fixture = member(&session.user);
+    let kind = if !fixture {"unjoined"} else if app.encrypted {"sync-encrypted"} else {"sync"};
+    let seq = session.parse(kind,base)?;
+    let rest = parts.collect::<Vec<_>>();
+    if !(3..=5).contains(&rest.len()) { return Err(invalid()); }
+    session.parse("inbox",rest[0])?;
+    session.parse("directory",rest[1])?;
+    let positions = rooms::decode(session,Some(rest[2]))?;
+    if let Some(data) = rest.get(3) { session.parse("account-data",data)?; }
+    typing::decode(session,rest.get(4).copied())?;
+    if experimental { positions.get(room).copied().ok_or_else(invalid) } else { Ok(seq) }
+}
+
 #[derive(Deserialize)]
 struct Messages { from: Option<String>, to: Option<String>, dir: String, limit: Option<u64>, filter: Option<String> }
 async fn messages(State(app): State<Arc<App>>, headers: HeaderMap, Path(room): Path<String>, Query(query): Query<Messages>) -> Result<Json<Value>> {
@@ -423,24 +439,40 @@ async fn messages(State(app): State<Arc<App>>, headers: HeaderMap, Path(room): P
         format!("{}:{room}",if backwards {"back"} else {"forward"})
     } else { "back".into() };
     let head = app.head(&partition).await?;
-    let from = query.from.as_deref().map(|s|session.parse(&scope,s)).transpose()?.unwrap_or(if backwards {head} else {0});
-    // A boundary from the other pagination direction represents the same
-    // gap between events. It is still authenticated and scoped to this room.
+    // Both directions describe the same gap between events.
     let other_scope = if backwards { format!("forward:{room}") } else if experimental {format!("back:{room}")} else {"back".into()};
-    let to = query.to.as_deref().map(|s|session.parse(&scope,s).or_else(|_|session.parse(&other_scope,s)))
-        .transpose()?.unwrap_or(if backwards {0} else {head});
+    let position = |token: &str| session.parse(&scope,token).or_else(|_|session.parse(&other_scope,token))
+        .or_else(|_|history_position(&app,&session,&room,experimental,token));
+    let from = query.from.as_deref().map(position).transpose()?.unwrap_or(if backwards {head} else {0});
+    let to = query.to.as_deref().map(position).transpose()?.unwrap_or(if backwards {0} else {head});
     if from>head || to>head { return Err(invalid()); }
     let filter = filters::RoomEventFilter::parse(query.filter.as_deref())?;
     let limit = filter.limit(query.limit);
     let (lower,upper) = if backwards { (from.saturating_sub(limit).max(to.min(from)),from) }
         else { (from,from.saturating_add(limit).min(to.max(from))) };
     let mut events = app.events(&partition,lower,upper,&session).await?;
+    let mut senders = std::collections::BTreeMap::new();
+    let mut seq = lower;
     // Advance across the scanned range even when the filter produces an empty page.
-    events.retain(|event|filter.matches(event,&room));
+    events.retain(|event| {
+        seq += 1;
+        let included = filter.matches(event,&room);
+        if included && filter.lazy_load_members {
+            if let Some(sender) = event["sender"].as_str() { senders.insert(sender.to_owned(),seq); }
+        }
+        included
+    });
+    let mut state = if !filter.lazy_load_members { vec![] } else if experimental {
+        rooms::members_at(&app,&partition,&senders).await?
+    } else {
+        room_state(&app).into_iter().filter(|event|event["type"]=="m.room.member" && event["state_key"].as_str().is_some_and(|id|senders.contains_key(id))).collect()
+    };
+    for event in &mut state { event["room_id"] = json!(&room); }
     // /messages returns room events; /sync instead identifies the room by map key.
     for event in &mut events { event["room_id"] = json!(&room); }
     if backwards { events.reverse(); }
     let mut response = json!({"start":session.cursor(&scope,from),"chunk":events});
+    if filter.lazy_load_members { response["state"] = json!(state); }
     let end = if backwards {lower} else {upper};
     if end!=from && ((backwards && end>to) || (!backwards && end<to)) {
         response["end"] = json!(session.cursor(&scope,end));
