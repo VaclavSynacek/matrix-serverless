@@ -488,6 +488,15 @@ try {
       const subscription = {timeline_limit:2,required_state:[['m.room.encryption',''],['m.room.member','$ME']]};
       const slidingBody = {conn_id:'local-test',room_subscriptions:{[newRoom]:subscription}};
       const slide = (token,pos,status=200,body=slidingBody) => request(`/org.matrix.simplified_msc3575/sync${pos?`?pos=${encodeURIComponent(pos)}`:''}`,{prefix:'/_matrix/client/unstable',method:'POST',token,status,body});
+      const slidingEndpoint = '/org.matrix.simplified_msc3575/sync';
+      const slidingRequest = {prefix:'/_matrix/client/unstable',method:'POST',token:bob,body:slidingBody};
+      for (const query of ['timeout=bad','set_presence=unknown']) {
+        assert.equal((await request(`${slidingEndpoint}?${query}`,{...slidingRequest,status:400})).errcode,'M_INVALID_PARAM');
+      }
+      assert.ok((await request(`${slidingEndpoint}?set_presence=offline`,slidingRequest)).pos);
+      const broken = await fetch(`${base}/_matrix/client/unstable${slidingEndpoint}`,{method:'POST',headers:{authorization:`Bearer ${bob}`,'content-type':'application/json'},body:'{',signal:AbortSignal.timeout(10000)});
+      assert.equal(broken.status,400);
+      assert.equal((await broken.json()).errcode,'M_BAD_JSON');
       const slideBefore = await slide(bob);
       assert.equal(slideBefore.rooms[newRoom].initial,true);
       assert.deepEqual(slideBefore.rooms[newRoom].required_state.map(e=>[e.type,e.state_key]).sort(),[['m.room.encryption',''],['m.room.member','@bob:localhost']]);
@@ -806,6 +815,9 @@ try {
       assert.equal(updated.summary['m.joined_member_count'],3);
       assert.equal(updated.summary['m.invited_member_count'],0);
       assert.deepEqual(updated.state.events.filter(e=>e.type==='m.room.member' && e.state_key==='@charlie:localhost').map(e=>e.content.membership),['join']);
+      const untitledSliding = (await slide(bob)).rooms[newRoom];
+      assert.equal(untitledSliding.name,null);
+      assert.deepEqual(untitledSliding.heroes.map(hero=>hero.user_id),['@alice:localhost','@charlie:localhost']);
       console.log('PASS: unnamed-room naming members survive lazy sync and membership counts update');
       await updateState(alice,'m.room.avatar',{});
       assert.deepEqual(await request(`${path}/state/m.room.avatar`,{token:bob}),{});
