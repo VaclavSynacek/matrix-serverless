@@ -47,6 +47,8 @@ impl ListFilter {
 struct Position {
     joined: rooms::Positions,
     #[serde(default)] room_configs: BTreeMap<String,String>,
+    #[serde(default,skip_serializing_if="BTreeMap::is_empty")]
+    timeline_limits: BTreeMap<String,u64>,
     membership: BTreeMap<String,String>,
     lists: BTreeMap<String,String>,
     #[serde(default,skip_serializing_if="Option::is_none")]
@@ -72,6 +74,7 @@ impl Position {
         }
         remap(&mut self.joined,&convert);
         remap(&mut self.room_configs,&convert);
+        remap(&mut self.timeline_limits,&convert);
         remap(&mut self.membership,&convert);
         remap(&mut self.direct,&convert);
     }
@@ -271,6 +274,7 @@ pub(super) async fn sync(State(app): State<Arc<App>>,headers: HeaderMap,query: s
             if previous.is_some_and(|seq|seq>head) { return Err(unknown_pos()); }
             let since = previous.filter(|_|!reconfigured);
             next.room_configs.insert(room.clone(),config);
+            next.timeline_limits.insert(room.clone(),sub.timeline_limit);
             next.joined.insert(room.clone(),head);
             let is_dm = direct.contains(room.as_str());
             next.direct.insert(room.clone(),is_dm);
@@ -308,7 +312,7 @@ pub(super) async fn sync(State(app): State<Arc<App>>,headers: HeaderMap,query: s
             });
             match rooms::authorized_partition(&app,&session,room).await {
                 Ok(_) => {},
-                Err(Error(StatusCode::FORBIDDEN,_,_)) => { next.joined.remove(room); next.room_configs.remove(room); continue; },
+                Err(Error(StatusCode::FORBIDDEN,_,_)) => { next.joined.remove(room); next.room_configs.remove(room); next.timeline_limits.remove(room); next.direct.remove(room); continue; },
                 Err(error) => return Err(error),
             }
             let scope = if experimental {format!("back:{room}")} else {"back".into()};
@@ -316,6 +320,9 @@ pub(super) async fn sync(State(app): State<Arc<App>>,headers: HeaderMap,query: s
                 "invited_count":summary["m.invited_member_count"],"required_state":state,"timeline":timeline,"limited":start>since.unwrap_or(0),
                 "prev_batch":session.cursor(&scope,start),"num_live":previous.map_or(0,|seq|head-start.max(seq))});
             if let Some(heroes) = heroes { payload["heroes"] = json!(heroes); }
+            if previous.is_some_and(|seq|start<seq) && prior.timeline_limits.get(room).is_some_and(|n|*n<sub.timeline_limit) {
+                payload["expanded_timeline"] = json!(true);
+            }
             result.insert(room.clone(),payload);
         }
         for (id,status) in &member_rooms {
@@ -344,6 +351,7 @@ pub(super) async fn sync(State(app): State<Arc<App>>,headers: HeaderMap,query: s
         for room in revoked {
             next.joined.remove(&room);
             next.room_configs.remove(&room);
+            next.timeline_limits.remove(&room);
             next.direct.remove(&room);
             result.remove(&room);
         }

@@ -517,6 +517,7 @@ try {
       const refreshed = await slide(bob,bobList.pos,200,expanded);
       assert.equal(refreshed.rooms[newRoom].initial,true);
       assert.equal(refreshed.rooms[newRoom].num_live,0);
+      assert.equal(refreshed.rooms[newRoom].expanded_timeline,true);
       assert.ok(refreshed.rooms[newRoom].timeline.length>1);
       assert.ok(refreshed.rooms[newRoom].required_state.some(e=>e.type==='m.room.name'));
       console.log('PASS: Sliding Sync accepts a changed room projection on the same connection');
