@@ -1,0 +1,11 @@
+{
+  "client": "Unmodified Element Web v1.12.0 Docker image",
+  "goal": "Log in from Chromium to the local encrypted homeserver and share a file",
+  "result": "FAIL_BROWSER_HARNESS",
+  "observations": [
+    "The Element Docker container was healthy and served its config and client assets.",
+    "The first chrome_start attempt failed: the default PATH selected a Chromium wrapper which does not forward command-line flags. Selecting the installed Chromium directly via PATH let the same smoke script start a browser.",
+    "The smoke scripts returned empty DOM and console output; screenshot capture also failed. No login form was confirmed and no credentials were entered."
+  ],
+  "verified_elsewhere": "Local API smoke verified the Matrix media round trip and decryption. This is not an Element test result."
+}

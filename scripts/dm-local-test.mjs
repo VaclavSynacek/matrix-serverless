@@ -628,6 +628,15 @@ try {
     await checkRecovery({request,base,user:starter.user_id,room:'!dm-encrypted-fixture:localhost',token:starter.access_token,
       device:starter.device_id,loginReplacement:()=>login('alice',passwords.alice)});
   }
+  if (process.argv.includes('--element')) {
+    if (!interactive) throw Error('--element requires --interactive');
+    await stop();
+    encrypted = true;
+    table = 'matrix-element-test';
+    createTable();
+    for (const user of ['alice','bob']) seed(user,hashes[user]);
+    await start();
+  }
   if (interactive) {
     mkdirSync('artifacts', { recursive: true });
     profiles = mkdtempSync(resolve('artifacts/dm-iamb-'));
