@@ -164,7 +164,10 @@ pub(super) async fn sync(State(app): State<Arc<App>>,headers: HeaderMap,query: s
             list_results.insert(name.clone(),response);
             windows.insert(name.clone(),configured.into_iter().cloned().collect());
         }
-        for (room,sub) in &selected_rooms {
+        for (room,sub) in &mut selected_rooms {
+            sub.timeline_limit = sub.timeline_limit.min(50);
+            sub.required_state.sort_unstable();
+            sub.required_state.dedup();
             let Some((activity,_,_,_)) = candidates.iter().find(|(_,id,invite,_)|id==room && !invite) else { continue; };
             let (partition,experimental) = match rooms::authorized_partition(&app,&session,room).await {
                 Ok(value) => value,
