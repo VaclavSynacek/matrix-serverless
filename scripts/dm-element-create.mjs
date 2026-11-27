@@ -13,12 +13,15 @@ const browser = await connect({browserURL:`http://localhost:${port}`});
 const contexts = [];
 const origin = 'http://127.0.0.1:38083';
 const timeout = 20000;
+const composerSelector = '[contenteditable="true"][role="textbox"], .mx_BasicMessageComposer_input[contenteditable="true"]';
 const byText = async (page,selector,pattern) => {
   const handle = await page.waitForFunction((selector,source)=>[...document.querySelectorAll(selector)].find(element=>
     element.getClientRects().length && !element.matches(':disabled,[aria-disabled="true"]') && new RegExp(source,'i').test((element.getAttribute('aria-label')??element.textContent).trim())),{timeout},selector,pattern);
   return handle.asElement();
 };
 const waitResponse = (page,path,method) => page.waitForResponse(r=>new URL(r.url()).pathname.endsWith(path)&&r.request().method()===method,{timeout});
+const encryptedSend = page => page.waitForResponse(r=>new URL(r.url()).pathname.includes('/send/m.room.encrypted/')&&r.request().method()==='PUT',{timeout});
+const displays = (page,marker) => page.waitForFunction(text=>[...document.querySelectorAll('.mx_EventTile')].some(e=>e.innerText.includes(text)),{timeout},marker);
 async function open(user) {
   const context = await browser.createBrowserContext(); contexts.push(context);
   const page = await context.newPage();
@@ -40,10 +43,10 @@ try {
   assert.equal(search.status(),200);
   await (await byText(alice,'[role="dialog"] button,[role="dialog"] [role="option"],[role="dialog"] [role="button"]','@bob:localhost$')).click();
   await (await byText(alice,'[role="dialog"] button,[role="dialog"] [role="button"],button','^Go$')).click();
-  const composer = await alice.waitForSelector('[contenteditable="true"][role="textbox"], .mx_BasicMessageComposer_input[contenteditable="true"]',{timeout});
+  const composer = await alice.waitForSelector(composerSelector,{timeout});
   const marker = `Element-created encrypted chat ${randomUUID()}`;
   await composer.type(marker);
-  const sent = alice.waitForResponse(r=>new URL(r.url()).pathname.includes('/send/m.room.encrypted/')&&r.request().method()==='PUT',{timeout});
+  const sent = encryptedSend(alice);
   sent.catch(()=>{});
   const [created] = await Promise.all([waitResponse(alice,'/createRoom','POST'),composer.press('Enter')]);
   assert.equal(created.status(),200,`Element createRoom failed: ${await created.text()} (local fixture request: ${created.request().postData()})`);
@@ -57,8 +60,21 @@ try {
   const [,joined] = await Promise.all([join.click(),accepted]);
   assert.equal(joined.status(),200);
   assert.equal((await sent).status(),200,'Element sent an encrypted event');
-  await bob.waitForFunction(text=>[...document.querySelectorAll('.mx_EventTile')].some(e=>e.innerText.includes(text)),{timeout},marker);
+  await displays(bob,marker);
   console.log('PASS: stock Element found Bob, created an encrypted DM, and Bob accepted and decrypted the message');
+  const reply = `Element encrypted reply ${randomUUID()}`;
+  const replyBox = await bob.waitForSelector(composerSelector,{timeout});
+  await replyBox.type(reply);
+  const [response] = await Promise.all([encryptedSend(bob),replyBox.press('Enter')]);
+  assert.equal(response.status(),200);
+  await displays(alice,reply);
+  for (const page of [alice,bob]) {
+    // Reload the same browser profile, rather than logging in a new device.
+    await page.reload({waitUntil:'domcontentloaded'});
+    await displays(page,marker);
+    await displays(page,reply);
+  }
+  console.log('PASS: Element exchanged encrypted messages both ways and decrypted the saved timeline after browser reload');
 } catch (error) {
   for (const ctx of contexts) for (const page of await ctx.pages()) {
     console.error(await page.evaluate(()=>({body:document.body.innerText.slice(-1200),controls:[...document.querySelectorAll('button,[role="button"],input')].slice(-45).map(e=>e.getAttribute('aria-label')||e.getAttribute('placeholder')||e.textContent.trim()).filter(Boolean)})).catch(()=>undefined));
