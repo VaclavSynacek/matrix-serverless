@@ -33,6 +33,16 @@ test('a gateway-rejected token is handled once without retrying delivery',async(
   assert.deepEqual(snapshot(),{requests:1,state:'completed',removed:true});
 });
 
+test('a retrying first device does not starve or replay its healthy sibling',async()=>{
+  const completed=new Set(), sent=[];
+  const store={claim:async(_event,_user,id)=>({id,state:completed.has(id)?'completed':'claimed'}),
+    complete:async({id})=>completed.add(id),retry:async()=>{}};
+  const handle=consumer({store,resolve:async()=>['a','b'].map(id=>({...delivery,pusher_id:id,pusher:{id}})),
+    send:async(_event,{id})=>{sent.push(id);return id==='a'?'retry':'accepted';}});
+  for(let i=0;i<2;i++) assert.deepEqual(await handle(batch),{batchItemFailures:[{itemIdentifier:'message-1'}]});
+  assert.deepEqual(sent,['a','b','a']);
+});
+
 test('invalid messages do not stop processing later queue items',async()=>{
   const {handle,snapshot}=fixture(['accepted']);
   assert.deepEqual(await handle({Records:[{messageId:'bad',body:'{'},...batch.Records]}),{batchItemFailures:[{itemIdentifier:'bad'}]});
