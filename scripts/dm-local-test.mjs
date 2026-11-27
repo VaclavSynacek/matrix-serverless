@@ -1086,6 +1086,20 @@ try {
       await redact(alice,edited.event_id,'redact-edit');
       assert.deepEqual((await request(`${path}/relations/${encodeURIComponent(editTarget.event_id)}/m.replace`,{prefix:'/_matrix/client/v1',token:bob})).chunk,[]);
       console.log('PASS: encrypted edits retain opaque bodies, are scoped to the original sender and disappear from relations when redacted');
+      const replyInThread = (token,root,reply,txn,status=200) => request(`${path}/send/m.room.encrypted/${txn}`,{method:'PUT',token,status,
+        body:{algorithm:'m.megolm.v1.aes-sha2',session_id:'test',ciphertext:'opaque threaded reply',
+          'm.relates_to':{rel_type:'m.thread',event_id:root,is_falling_back:true,'m.in_reply_to':{event_id:reply}}}});
+      const threadRoot = await encryptedSend(alice,'thread-root','opaque root ciphertext');
+      const threadFirst = await replyInThread(bob,threadRoot.event_id,threadRoot.event_id,'thread-first');
+      const threadSecond = await replyInThread(alice,threadRoot.event_id,threadFirst.event_id,'thread-second');
+      await replyInThread(alice,threadFirst.event_id,threadFirst.event_id,'nested-thread',400);
+      await replyInThread(alice,threadRoot.event_id,editTarget.event_id,'wrong-thread-reply',400);
+      await replyInThread(alice,results[0].event_id,results[0].event_id,'foreign-thread',404);
+      const threadPage = () => request(`${path}/relations/${encodeURIComponent(threadRoot.event_id)}/m.thread?dir=f`,{prefix:'/_matrix/client/v1',token:bob});
+      assert.deepEqual((await threadPage()).chunk.map(e=>e.event_id),[threadFirst.event_id,threadSecond.event_id]);
+      await redact(bob,threadFirst.event_id,'redact-thread-reply');
+      assert.deepEqual((await threadPage()).chunk.map(e=>e.event_id),[threadSecond.event_id]);
+      console.log('PASS: encrypted thread replies page in order and cannot attach to another room or thread');
       console.log('PASS: authorized message redaction is transactional, idempotent and visible in sync and history');
       await stop(); disableFixture = true; await start();
       assert.ok(!(await request('/joined_rooms',{token:bob})).joined_rooms.includes(room));

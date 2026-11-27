@@ -89,7 +89,7 @@ async fn related(app: &App,headers: &HeaderMap,room: &str,target: &str,relation:
         let mut event = event_response(&event,&session)?;
         let meta = &event["content"]["m.relates_to"];
         let supported = matches!((event["type"].as_str(),meta["rel_type"].as_str()),
-            (Some("m.reaction"),Some("m.annotation")) | (Some("m.room.encrypted"),Some("m.replace")));
+            (Some("m.reaction"),Some("m.annotation")) | (Some("m.room.encrypted"),Some("m.replace" | "m.thread")));
         if supported && meta["event_id"]==target && relation.is_none_or(|value|meta["rel_type"]==value)
             && kind.is_none_or(|value|event["type"]==value) && data.allows_timeline_event(&event) {
             event["room_id"] = json!(room);
@@ -114,22 +114,39 @@ pub(super) async fn authorize(app: &App,session: &Session,partition: &str,conten
     let annotation = relation.get("key").and_then(Value::as_str).ok_or_else(invalid)?;
     if annotation.is_empty() || annotation.len()>128 || annotation.chars().any(char::is_control) { return Err(invalid()); }
     let id = relation.get("event_id").and_then(Value::as_str).ok_or_else(invalid)?;
-    target_check(app,session,partition,id,false).await
+    target_check(app,session,partition,id,"m.annotation").await
 }
 
 pub(super) async fn authorize_edit(app: &App,session: &Session,partition: &str,content: &Value) -> Result<TransactWriteItem> {
     let relation = content["m.relates_to"].as_object().filter(|relation|relation.len()==2).ok_or_else(invalid)?;
     let id = relation.get("event_id").and_then(Value::as_str).ok_or_else(invalid)?;
-    target_check(app,session,partition,id,true).await
+    target_check(app,session,partition,id,"m.replace").await
 }
 
-async fn target_check(app: &App,session: &Session,partition: &str,id: &str,edit: bool) -> Result<TransactWriteItem> {
+pub(super) async fn authorize_thread(app: &App,session: &Session,partition: &str,content: &Value) -> Result<TransactWriteItem> {
+    let relation = content["m.relates_to"].as_object().ok_or_else(invalid)?;
+    if relation.keys().any(|key|!matches!(key.as_str(),"rel_type" | "event_id" | "is_falling_back" | "m.in_reply_to"))
+        || relation.get("is_falling_back").is_some_and(|value|!value.is_boolean()) { return Err(invalid()); }
+    let root = relation.get("event_id").and_then(Value::as_str).ok_or_else(invalid)?;
+    if let Some(reply) = relation.get("m.in_reply_to") {
+        let reply = reply.as_object().filter(|fields|fields.len()==1).ok_or_else(invalid)?;
+        let id = reply.get("event_id").and_then(Value::as_str).ok_or_else(invalid)?;
+        if id!=root {
+            let (_,target) = indexed_event(app,session,partition,id).await?;
+            let meta = &target["content"]["m.relates_to"];
+            if target["type"]!="m.room.encrypted" || !(meta["rel_type"]=="m.thread" && meta["event_id"]==root) { return Err(invalid()); }
+        }
+    }
+    target_check(app,session,partition,root,"m.thread").await
+}
+
+async fn target_check(app: &App,session: &Session,partition: &str,id: &str,relation: &str) -> Result<TransactWriteItem> {
     let (seq,event) = indexed_event(app,session,partition,id).await?;
     if event["type"]!="m.room.encrypted" || event["unsigned"].get("redacted_because").is_some() { return Err(invalid()); }
-    if edit {
-        if event["sender"]!=app.user_id(&session.user) { return Err(forbidden()); }
-        if event["content"]["m.relates_to"]["rel_type"]=="m.replace" { return Err(invalid()); }
-    }
+    let existing = event["content"]["m.relates_to"]["rel_type"].as_str();
+    if relation=="m.replace" && event["sender"]!=app.user_id(&session.user) { return Err(forbidden()); }
+    if (relation=="m.replace" && existing==Some("m.replace"))
+        || (relation=="m.thread" && matches!(existing,Some("m.replace" | "m.thread"))) { return Err(invalid()); }
     let sk = event_key(seq);
     let row = app.read(partition,&sk).await?.ok_or_else(unavailable)?;
     let raw = text(&row,"json").ok_or_else(unavailable)?;
