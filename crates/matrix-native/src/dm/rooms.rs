@@ -509,11 +509,11 @@ async fn has_state_history(app: &App,pk: &str) -> Result<bool> {
     Ok(row.get("history_indexed").and_then(|value|value.as_bool().ok()).copied().unwrap_or(false))
 }
 
-async fn state_event_at(app: &App,pk: &str,kind: &str,state_key: &str,seq: u64) -> Result<Option<Value>> {
+async fn state_event_in(app: &App,pk: &str,kind: &str,state_key: &str,first: u64,seq: u64) -> Result<Option<Value>> {
     let page = app.db().await.query().table_name(&app.table).consistent_read(true).scan_index_forward(false).limit(1)
         .key_condition_expression("pk = :pk AND sk BETWEEN :first AND :last")
         .expression_attribute_values(":pk",string(pk))
-        .expression_attribute_values(":first",string(state_history_key(kind,state_key,0)))
+        .expression_attribute_values(":first",string(state_history_key(kind,state_key,first)))
         .expression_attribute_values(":last",string(state_history_key(kind,state_key,seq)))
         .send().await.map_err(|_|unavailable())?;
     page.items().first().map(|row|serde_json::from_str(text(row,"json").ok_or_else(unavailable)?).map_err(|_|unavailable())).transpose()
@@ -523,7 +523,7 @@ pub(super) async fn members_at(app: &App,pk: &str,senders: &BTreeMap<String,u64>
     let mut result = Vec::new();
     if senders.is_empty() || !has_state_history(app,pk).await? { return Ok(result); }
     for (sender,seq) in senders {
-        if let Some(event) = state_event_at(app,pk,"m.room.member",sender,*seq).await? { result.push(event); }
+        if let Some(event) = state_event_in(app,pk,"m.room.member",sender,0,*seq).await? { result.push(event); }
     }
     Ok(result)
 }
@@ -533,18 +533,23 @@ pub(super) async fn state_at(app: &App,room: &RoomId,seq: u64) -> Result<Vec<Val
     if !has_state_history(app,&pk).await? {
         return Err(Error(StatusCode::NOT_IMPLEMENTED,"M_UNRECOGNIZED","Room predates the historical state index"));
     }
-    let mut result = membership_at(app,room,&pk,seq).await?;
+    state_in(app,room,&pk,0,seq).await
+}
+
+async fn state_in(app: &App,room: &RoomId,pk: &str,first: u64,seq: u64) -> Result<Vec<Value>> {
+    if first>seq { return Ok(vec![]); }
+    let mut result = membership_in(app,room,pk,first,seq).await?;
     for kind in ["m.room.create","m.room.join_rules","m.room.power_levels","m.room.encryption","m.room.name","m.room.topic","m.room.avatar"] {
-        if let Some(event) = state_event_at(app,&pk,kind,"",seq).await? { result.push(event); }
+        if let Some(event) = state_event_in(app,pk,kind,"",first,seq).await? { result.push(event); }
     }
     Ok(result)
 }
 
-async fn membership_at(app: &App,room: &RoomId,pk: &str,seq: u64) -> Result<Vec<Value>> {
+async fn membership_in(app: &App,room: &RoomId,pk: &str,first: u64,seq: u64) -> Result<Vec<Value>> {
     let mut result = Vec::new();
     for row in &membership_rows(app,room).await? {
         let id = app.user_id(text(row,"sk").ok_or_else(unavailable)?);
-        if let Some(event) = state_event_at(app,pk,"m.room.member",&id,seq).await? { result.push(event); }
+        if let Some(event) = state_event_in(app,pk,"m.room.member",&id,first,seq).await? { result.push(event); }
     }
     Ok(result)
 }
@@ -554,12 +559,12 @@ pub(super) async fn membership_snapshot(app: &App,room: &str,pk: &str,seq: u64) 
         return Err(Error(StatusCode::NOT_IMPLEMENTED,"M_UNRECOGNIZED","Room predates the historical state index"));
     }
     let id = RoomId::parse(room).map_err(|_|invalid())?;
-    membership_at(app,&id,pk,seq).await
+    membership_in(app,&id,pk,0,seq).await
 }
 
 pub(super) async fn state(app: &App, session: &Session, room: &str) -> Result<Vec<Value>> {
     authorized_partition(app,session,room).await?;
-    let (joined,_,_,_) = sync_snapshot(app,session,&Positions::new(),true,Some(0)).await?;
+    let (joined,_,_,_) = sync_snapshot(app,session,&Positions::new(),true,Some(0),false).await?;
     joined.get(room).and_then(|entry| entry["state"]["events"].as_array()).cloned().ok_or_else(not_found)
 }
 
@@ -620,7 +625,7 @@ fn summary(events: &[Value],own_id: &str) -> Value {
     result
 }
 
-pub(super) async fn sync_snapshot(app: &App, session: &Session, prior: &Positions, full: bool, timeline_limit: Option<u64>) -> Result<(serde_json::Map<String,Value>, serde_json::Map<String,Value>,serde_json::Map<String,Value>,Positions)> {
+pub(super) async fn sync_snapshot(app: &App, session: &Session, prior: &Positions, full: bool, timeline_limit: Option<u64>, lazy_members: bool) -> Result<(serde_json::Map<String,Value>, serde_json::Map<String,Value>,serde_json::Map<String,Value>,Positions)> {
     let user = session.user.as_str();
     let mut positions = Positions::new();
     let mut joined = serde_json::Map::new();
@@ -679,6 +684,23 @@ pub(super) async fn sync_snapshot(app: &App, session: &Session, prior: &Position
             if !still_joined { positions.remove(room.as_str()); continue; }
             let prev_batch = session.cursor(&format!("back:{room}"),after);
             let summary = summary(&events,&mxid);
+            if has_state_history(app,&partition).await? {
+                let initial_state = full || !prior.contains_key(room.as_str());
+                events = if initial_state { state_in(app,&room,&partition,0,after).await? }
+                    else if after>since { state_in(app,&room,&partition,since+1,after).await? }
+                    else { vec![] };
+                if lazy_members && !initial_state {
+                    let mut needed = std::collections::BTreeSet::new();
+                    needed.extend(timeline.iter().filter_map(|event|event["sender"].as_str()));
+                    if let Some(heroes) = summary["m.heroes"].as_array() { needed.extend(heroes.iter().filter_map(Value::as_str)); }
+                    for existing in events.iter().filter(|event|event["type"]=="m.room.member") {
+                        if let Some(id) = existing["state_key"].as_str() { needed.remove(id); }
+                    }
+                    for id in needed {
+                        if let Some(event) = state_event_in(app,&partition,"m.room.member",id,0,after).await? { events.push(event); }
+                    }
+                }
+            }
             joined.insert(room.to_string(),json!({"summary":summary,"state":{"events":events},"timeline":{"events":timeline,"limited":after>since,"prev_batch":prev_batch}}));
         }
     }

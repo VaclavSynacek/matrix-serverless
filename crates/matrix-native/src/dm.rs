@@ -378,9 +378,10 @@ async fn sync_once(app: &App,session: &Session,headers: &HeaderMap,query: &SyncQ
             data_since = parts.next().map(|s|session.parse("account-data",s)).transpose()?.unwrap_or(0);
             if parts.next().is_some() || data_since>data.seq { return Err(invalid()); }
         }
-        let (mut join,invite,left,positions) = rooms::sync_snapshot(app,session,&prior,query.since.is_none() || query.full_state.unwrap_or(false),timeline_limit).await?;
+        let full = query.since.is_none() || query.full_state.unwrap_or(false);
+        let (mut join,invite,left,positions) = rooms::sync_snapshot(app,session,&prior,full,timeline_limit,options.lazy_members).await?;
         app.auth(headers).await?;
-        options.filter_members(&mut join,&app.user_id(&session.user));
+        options.filter_members(&mut join,&app.user_id(&session.user),&prior,full);
         let next = format!("{}~{}~{}",session.cursor("unjoined",0),rooms::encode(session,&positions)?,session.cursor("account-data",data.seq));
         let mut account_data = data.add_to_sync(data_since,&mut join,|room|positions.contains_key(room));
         if query.since.is_none() { add_default_push_rules(app,session,&mut account_data)?; }
@@ -421,9 +422,9 @@ async fn sync_once(app: &App,session: &Session,headers: &HeaderMap,query: &SyncQ
     } else { json!({}) };
     let (inbox_end,events) = to_device::batch(app,session,inbox_since,inbox_head).await?;
     let (count,unused_fallback) = device_keys::counts(app,session).await?;
-    let (mut joined,mut invited,mut left,positions) = rooms::sync_snapshot(app,session,&prior,full || directory_head > directory_since,timeline_limit).await?;
+    let (mut joined,mut invited,mut left,positions) = rooms::sync_snapshot(app,session,&prior,full,timeline_limit,options.lazy_members).await?;
     joined.extend(fixture.as_object().ok_or_else(unavailable)?.clone());
-    options.filter_members(&mut joined,&app.user_id(&session.user));
+    options.filter_members(&mut joined,&app.user_id(&session.user),&prior,full);
     let mut typing_next = typing::sync(app,session,&typing_prior,&positions,fixture_member,&mut joined).await?;
     rooms::changed_memberships(&mut invited,&mut left,&typing_prior,&mut typing_next,full);
     app.auth(headers).await?;

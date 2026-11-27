@@ -545,10 +545,21 @@ try {
       await updateState(alice,'m.room.encryption',{algorithm:'none'},403);
       const [nameEvent,topicEvent] = await Promise.all([updateState(alice,'m.room.name',{name:'New family chat'}),updateState(alice,'m.room.topic',{topic:'Family topic'})]);
       const changedRoom = (await request(`/sync?since=${encodeURIComponent(priorState)}`,{token:bob})).rooms.join[newRoom];
-      for (const source of [changedRoom.state.events,changedRoom.timeline.events]) {
-        assert.equal(source.find(e=>e.type==='m.room.name').event_id,nameEvent.event_id);
-        assert.equal(source.find(e=>e.type==='m.room.topic').event_id,topicEvent.event_id);
-      }
+      assert.deepEqual(changedRoom.state.events,[]);
+      assert.equal(changedRoom.timeline.events.find(e=>e.type==='m.room.name').event_id,nameEvent.event_id);
+      assert.equal(changedRoom.timeline.events.find(e=>e.type==='m.room.topic').event_id,topicEvent.event_id);
+      const limitOne = encodeURIComponent(JSON.stringify({room:{timeline:{limit:1}}}));
+      const limitedState = (await request(`/sync?since=${encodeURIComponent(priorState)}&filter=${limitOne}`,{token:bob})).rooms.join[newRoom];
+      assert.equal(limitedState.timeline.limited,true);
+      assert.deepEqual(limitedState.state.events.map(e=>e.event_id),[changedRoom.timeline.events[0].event_id]);
+      assert.deepEqual(limitedState.timeline.events,[changedRoom.timeline.events[1]]);
+      const initialState = (await request(`/sync?filter=${limitOne}`,{token:bob})).rooms.join[newRoom];
+      assert.ok(initialState.state.events.some(e=>e.type==='m.room.encryption'));
+      const lastState = initialState.timeline.events[0];
+      const priorValue = initialState.state.events.find(e=>e.type===lastState.type);
+      if (lastState.type==='m.room.name') assert.deepEqual(priorValue.content,{name:'Family chat'});
+      else assert.equal(priorValue,undefined);
+      console.log('PASS: sync state describes the start of the timeline and includes only state changes hidden by a gap');
       const forward = await request(`${path}/messages?dir=f&limit=2`,{token:bob});
       const forwardNext = await request(`${path}/messages?dir=f&from=${encodeURIComponent(forward.end)}&limit=50`,{token:bob});
       const forwardIds = [...forward.chunk,...forwardNext.chunk].map(e=>e.event_id);
@@ -657,6 +668,7 @@ try {
       const updated = (await request(`/sync?since=${encodeURIComponent(namedSync.next_batch)}&filter=${summaryFilter}`,{token:bob})).rooms.join[newRoom];
       assert.equal(updated.summary['m.joined_member_count'],3);
       assert.equal(updated.summary['m.invited_member_count'],0);
+      assert.deepEqual(updated.state.events.filter(e=>e.type==='m.room.member' && e.state_key==='@charlie:localhost').map(e=>e.content.membership),['join']);
       console.log('PASS: unnamed-room naming members survive lazy sync and membership counts update');
       await updateState(alice,'m.room.avatar',{});
       assert.deepEqual(await request(`${path}/state/m.room.avatar`,{token:bob}),{});

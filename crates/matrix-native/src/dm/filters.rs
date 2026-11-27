@@ -20,7 +20,7 @@ struct StateFilter {
 struct Timeline { limit: Option<u64> }
 
 #[derive(Default)]
-pub(super) struct Options { pub timeline_limit: Option<u64>, lazy_members: bool }
+pub(super) struct Options { pub timeline_limit: Option<u64>, pub lazy_members: bool }
 
 fn parse(value: &Value) -> Result<Options> {
     let filter: Filter = serde_json::from_value(value.clone()).map_err(|_|invalid())?;
@@ -32,9 +32,11 @@ fn parse(value: &Value) -> Result<Options> {
 }
 
 impl Options {
-    pub fn filter_members(&self, joined: &mut serde_json::Map<String,Value>, user: &str) {
+    pub fn filter_members(&self, joined: &mut serde_json::Map<String,Value>, user: &str, prior: &rooms::Positions, full: bool) {
         if !self.lazy_members { return; }
-        for room in joined.values_mut() {
+        for (id,room) in joined.iter_mut() {
+            // A limited incremental timeline must not lose membership changes in its gap.
+            if !full && prior.contains_key(id) && room["timeline"]["limited"]==true { continue; }
             let mut visible = std::collections::HashSet::from([user.to_owned()]);
             if let Some(heroes) = room["summary"]["m.heroes"].as_array() {
                 visible.extend(heroes.iter().filter_map(Value::as_str).map(str::to_owned));
