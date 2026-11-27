@@ -9,6 +9,7 @@ mod backup;
 mod filters;
 mod media;
 mod typing;
+mod receipts;
 
 use argon2::{Argon2, PasswordHash, PasswordVerifier};
 use aws_sdk_dynamodb::{Client, types::{AttributeValue as Av, Put, TransactWriteItem, Update}};
@@ -230,7 +231,8 @@ async fn send(State(app): State<Arc<App>>, headers: HeaderMap, Path((room, kind,
         let mut request = app.db().await.transact_write_items()
             .transact_items(TransactWriteItem::builder().update(update.build().map_err(|_| unavailable())?).build())
             .transact_items(TransactWriteItem::builder().put(put(event)?).build())
-            .transact_items(TransactWriteItem::builder().put(put(txn_row)?).build());
+            .transact_items(TransactWriteItem::builder().put(put(txn_row)?).build())
+            .transact_items(receipts::index_action(&app,&partition,&event_id,seq)?);
         if experimental {
             let id = ruma_common::RoomId::parse(room.as_str()).map_err(|_|invalid())?;
             request = request.transact_items(rooms::membership_check(&app,&id,&session.user)?);
@@ -386,7 +388,7 @@ async fn sync(State(app): State<Arc<App>>, headers: HeaderMap, Query(query): Que
     let (mut joined,invited,left,positions) = rooms::sync_snapshot(&app,&session,&prior,full || directory_head > directory_since,timeline_limit).await?;
     joined.extend(fixture.as_object().ok_or_else(unavailable)?.clone());
     options.filter_members(&mut joined,&app.user_id(&session.user));
-    let typing_next = typing::sync(&app,&typing_prior,&positions,fixture_member,&mut joined).await?;
+    let typing_next = typing::sync(&app,&session,&typing_prior,&positions,fixture_member,&mut joined).await?;
     app.auth(&headers).await?;
     // Store all inbox entries in the disposable fixture. Only a client that
     // received the response can advance its signed position. No TTL or garbage collection.
@@ -458,6 +460,7 @@ pub(crate) fn router(table: String, server: String) -> Router {
         .route("/rooms/{room}/send/{kind}/{txn}", put(send))
         .route("/rooms/{room}/messages", get(messages))
         .route("/rooms/{room}/typing/{user}",put(typing::set))
+        .route("/rooms/{room}/receipt/{kind}/{event}",axum::routing::post(receipts::set))
         .route("/rooms/{room}/members", get(members))
         .route("/rooms/{room}/state", get(state_all))
         .route("/rooms/{room}/state/{kind}", state_route.clone())

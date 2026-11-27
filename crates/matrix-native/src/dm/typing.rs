@@ -57,6 +57,8 @@ async fn active(app: &App,room: &str) -> Result<Vec<String>> {
     Ok(active)
 }
 
+pub(super) fn marker(input: &str) -> String { digest(input)[..22].to_owned() }
+
 pub(super) type Snapshot = std::collections::BTreeMap<String,String>;
 
 pub(super) fn encode(session: &Session, snapshot: &Snapshot) -> Result<String> {
@@ -69,25 +71,27 @@ pub(super) fn decode(session: &Session, value: Option<&str>) -> Result<Snapshot>
     let (body,tag) = value.split_once('.').filter(|_|value.len()<=4096).ok_or_else(invalid)?;
     session.parse(&format!("typing:{body}"),tag)?;
     let snapshot: Snapshot = serde_json::from_slice(&B64.decode(body).map_err(|_|invalid())?).map_err(|_|invalid())?;
-    if snapshot.len()>25 { return Err(invalid()); }
+    if snapshot.len()>50 { return Err(invalid()); }
     Ok(snapshot)
 }
 
-pub(super) async fn sync(app: &App,prior: &Snapshot,positions: &rooms::Positions,fixture_member: bool,joined: &mut serde_json::Map<String,Value>) -> Result<Snapshot> {
+pub(super) async fn sync(app: &App,session: &Session,prior: &Snapshot,positions: &rooms::Positions,fixture_member: bool,joined: &mut serde_json::Map<String,Value>) -> Result<Snapshot> {
     let fixture_room = app.room_id();
     let mut next = Snapshot::new();
     for room in positions.keys().map(String::as_str).chain(fixture_member.then_some(fixture_room.as_str())) {
         let roster = active(app,room).await?;
-        let room_digest = digest(room);
+        let room_digest = marker(room);
         let current = if roster.is_empty() { None } else {
             let encoded = serde_json::to_string(&roster).map_err(|_|unavailable())?;
-            let state = digest(&encoded);
+            let state = marker(&encoded);
             next.insert(room_digest.clone(),state.clone());
             Some(state)
         };
-        if prior.get(&room_digest)==current.as_ref() { continue; }
-        let value = joined.entry(room.to_owned()).or_insert_with(||json!({}));
-        value["ephemeral"] = json!({"events":[{"type":"m.typing","content":{"user_ids":roster}}]});
+        if prior.get(&room_digest)!=current.as_ref() {
+            let value = joined.entry(room.to_owned()).or_insert_with(||json!({}));
+            value["ephemeral"] = json!({"events":[{"type":"m.typing","content":{"user_ids":roster}}]});
+        }
+        receipts::sync(app,session,room,prior,&mut next,joined).await?;
     }
     Ok(next)
 }

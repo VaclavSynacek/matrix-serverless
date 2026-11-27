@@ -463,6 +463,23 @@ try {
       assert.deepEqual(older.chunk.filter(e=>e.type==='m.room.encrypted').map(e=>e.content.ciphertext),['encrypted-0','first']);
       assert.deepEqual(older.chunk.filter(e=>e.type==='m.room.member' && e.state_key==='@bob:localhost').map(e=>e.content.membership),['join','invite']);
       assert.equal((await request(`/sync?since=${encodeURIComponent(delta.next_batch)}`,{token:bob})).rooms.join[newRoom],undefined);
+      const receipt = (token,kind,id,status=200) => request(`${path}/receipt/${kind}/${encodeURIComponent(id)}`,{method:'POST',token,status,body:{}});
+      const newest = tail.events.at(-1).event_id;
+      await receipt(current,'m.read',newest,403);
+      await receipt(alice,'m.read','$missing',404);
+      const receiverSince = (await request('/sync',{token:bob})).next_batch;
+      await receipt(alice,'m.read',newest);
+      await receipt(alice,'m.read',duplicate[0].event_id); // Older receipts cannot roll back progress.
+      await receipt(alice,'m.read.private',newest);
+      const recipientReceipt = await request(`/sync?since=${encodeURIComponent(receiverSince)}`,{token:bob});
+      const notification = recipientReceipt.rooms.join[newRoom].ephemeral.events.find(e=>e.type==='m.receipt');
+      assert.deepEqual(Object.keys(notification.content),[newest]);
+      assert.equal(typeof notification.content[newest]['m.read']['@alice:localhost'].ts,'number');
+      assert.equal(notification.content[newest]['m.read.private'],undefined);
+      const own = (await request('/sync',{token:alice})).rooms.join[newRoom].ephemeral.events.find(e=>e.type==='m.receipt');
+      assert.equal(typeof own.content[newest]['m.read.private']['@alice:localhost'].ts,'number');
+      assert.equal((await request(`/sync?since=${encodeURIComponent(recipientReceipt.next_batch)}`,{token:bob})).rooms.join[newRoom],undefined);
+      console.log('PASS: monotonic room receipts, private receipt isolation and incremental sync');
       await invite(alice,'@charlie:localhost');
       await join(current);
       const members = await request(`${path}/members?membership=join`,{token:bob});

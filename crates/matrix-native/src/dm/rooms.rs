@@ -79,7 +79,10 @@ async fn append_membership(app: &App,room: &RoomId,entries: Vec<Value>,actions: 
     }.build().map_err(|_|unavailable())?;
     actions.push(TransactWriteItem::builder().update(update).build());
     for (index,event) in entries.into_iter().enumerate() {
-        let mut row = key(&pk,&event_key(old+index as u64+1));
+        let seq = old+index as u64+1;
+        let id = event["event_id"].as_str().ok_or_else(unavailable)?;
+        actions.push(receipts::index_action(app,&pk,id,seq)?);
+        let mut row = key(&pk,&event_key(seq));
         row.insert("json".into(),string(event.to_string()));
         actions.push(insert(app,row)?);
     }
