@@ -103,6 +103,11 @@ struct Inbox {
 #[derive(Deserialize)]
 pub(super) struct Params { pos: Option<String>, timeout: Option<u64>, set_presence: Option<String> }
 
+fn valid_selectors(rules: &[(String,String)]) -> bool {
+    rules.len()<=64 && rules.iter().all(|(kind,key)|!kind.is_empty() && kind.len()<=255 && key.len()<=255
+        && !kind.chars().any(char::is_control) && !key.chars().any(char::is_control))
+}
+
 fn selected(event: &Value,rules: &[(String,String)],own: &str,senders: &std::collections::BTreeSet<&str>) -> bool {
     let kind = event["type"].as_str().unwrap_or_default();
     let key = event["state_key"].as_str().unwrap_or_default();
@@ -130,8 +135,9 @@ pub(super) async fn sync(State(app): State<Arc<App>>,headers: HeaderMap,query: s
     })?;
     if query.set_presence.as_deref().is_some_and(|state|!matches!(state,"online" | "offline" | "unavailable")) { return Err(invalid()); }
     let conn_id = body.conn_id.as_deref().unwrap_or_default();
-    if conn_id.len()>64 || body.room_subscriptions.len()>24 || body.room_subscriptions.values().any(|r|r.required_state.len()>64)
-        || body.lists.len()>16 || body.lists.iter().any(|(name,list)|name.is_empty() || name.len()>64 || list.required_state.len()>64
+    if conn_id.len()>64 || conn_id.chars().any(char::is_control)
+        || body.room_subscriptions.len()>rooms::ROOM_LIMIT || body.room_subscriptions.values().any(|r|!valid_selectors(&r.required_state))
+        || body.lists.len()>16 || body.lists.iter().any(|(name,list)|name.is_empty() || name.len()>64 || name.chars().any(char::is_control) || !valid_selectors(&list.required_state)
             || list.ranges.as_ref().is_some_and(|ranges|ranges.len()>16 || ranges.iter().any(|[first,last]|first>last || *last>1000))) {
         return Err(invalid());
     }
