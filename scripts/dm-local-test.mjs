@@ -87,10 +87,15 @@ try {
     const signature = sign(null, Buffer.from(JSON.stringify(data)), ed.privateKey).toString('base64').replace(/=+$/, '');
     const key = raw(generateKeyPairSync('x25519').publicKey);
     const keySignature = sign(null, Buffer.from(JSON.stringify({key})), ed.privateKey).toString('base64').replace(/=+$/, '');
-    return {deviceKeys:{...data, signatures: {[user]: {[signatureId]: signature}}},
+    const fallbackKey = () => {
+      const payload = {fallback:true,key:raw(generateKeyPairSync('x25519').publicKey)};
+      const signature = sign(null,Buffer.from(JSON.stringify(payload)),ed.privateKey).toString('base64').replace(/=+$/,'');
+      return {...payload,signatures:{[user]:{[signatureId]:signature}}};
+    };
+    return {fallbackKey,deviceKeys:{...data, signatures: {[user]: {[signatureId]: signature}}},
       oneTimeKeys:{'signed_curve25519:test':{key, signatures:{[user]:{[signatureId]:keySignature}}}}};
   };
-  const {deviceKeys:signed, oneTimeKeys} = publicKeys();
+  const {deviceKeys:signed, oneTimeKeys, fallbackKey} = publicKeys();
   const upload = (keys, status = 200, token = alice) => request('/keys/upload', {method:'POST', body:{device_keys:keys}, token, status});
   await upload({...signed, algorithms:['tampered']}, 400);
   await upload(signed, 400, bob);
@@ -133,6 +138,21 @@ try {
   console.log('PASS: to-device delivery survives a lost sync response and restart, with no duplicate or cross-device leak');
   assert.equal((await uploadOneTime()).one_time_key_counts.signed_curve25519, 0);
   assert.deepEqual((await claim()).one_time_keys, {});
+  const fallbackA = fallbackKey();
+  const fallbackB = fallbackKey();
+  const uploadFallback = (id,key) => request('/keys/upload',{method:'POST',token:alice,body:{fallback_keys:{[id]:key}}});
+  await uploadFallback('signed_curve25519:fallback-a',fallbackA);
+  assert.deepEqual((await request('/sync',{token:alice})).device_unused_fallback_key_types,['signed_curve25519']);
+  for (const result of await Promise.all([claim(),claim()])) {
+    assert.deepEqual(result.one_time_keys['@alice:localhost'][aliceDevice],{'signed_curve25519:fallback-a':fallbackA});
+  }
+  await uploadFallback('signed_curve25519:fallback-a',fallbackA);
+  assert.deepEqual((await request('/sync',{token:alice})).device_unused_fallback_key_types,[]);
+  await uploadFallback('signed_curve25519:fallback-b',fallbackB);
+  await uploadFallback('signed_curve25519:fallback-a',fallbackA);
+  assert.deepEqual((await request('/sync',{token:alice})).device_unused_fallback_key_types,['signed_curve25519']);
+  assert.deepEqual((await claim()).one_time_keys['@alice:localhost'][aliceDevice],{'signed_curve25519:fallback-b':fallbackB});
+  console.log('PASS: reusable fallback key, used/unused sync state and safe replacement on retries');
   assert.deepEqual((await readKeys()).device_keys['@alice:localhost'][aliceDevice], signed);
   console.log('PASS: signed public device keys, owner authorization, retry and immutable identity across restart');
   const synced = await request(`/sync?since=${initial.next_batch}`, { token: bob });

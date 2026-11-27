@@ -10,8 +10,9 @@ pub(super) async fn head(app: &App) -> Result<u64> {
     app.read("device-directory","head").await?.map_or(Ok(0),|row| integer(&row,"seq").ok_or_else(unavailable))
 }
 
-pub(super) async fn count(app: &App, session: &Session) -> Result<usize> {
-    one_time::upload(app,session,Map::new()).await
+pub(super) async fn counts(app: &App, session: &Session) -> Result<(usize, Vec<&'static str>)> {
+    let state = one_time::upload(app,session,Map::new(),Map::new()).await?;
+    Ok((state.count,state.unused_fallback))
 }
 
 pub(super) fn routes() -> Router<Arc<App>> {
@@ -61,9 +62,6 @@ fn device_signature(value: &Value, user_id: &str, device: &str) -> Result<String
 async fn upload(State(app): State<Arc<App>>, headers: HeaderMap, Json(body): Json<Upload>) -> Result<Json<Value>> {
     let session = app.auth(&headers).await?;
     rooms::key_features(&app,&session.user)?;
-    if !body.fallback_keys.is_empty() {
-        return Err(Error(StatusCode::NOT_IMPLEMENTED, "M_UNRECOGNIZED", "Fallback keys are not implemented by this fixture"));
-    }
     if let Some(mut value) = body.device_keys {
         let user_id = app.user_id(&session.user);
         let payload_hash = device_signature(&value, &user_id, &session.device)?;
@@ -103,8 +101,8 @@ async fn upload(State(app): State<Arc<App>>, headers: HeaderMap, Json(body): Jso
         }
         if !done { return Err(unavailable()); }
     }
-    let counts = one_time::upload(&app, &session, body.one_time_keys).await?;
-    Ok(Json(json!({"one_time_key_counts":{"signed_curve25519":counts}})))
+    let state = one_time::upload(&app, &session, body.one_time_keys,body.fallback_keys).await?;
+    Ok(Json(json!({"one_time_key_counts":{"signed_curve25519":state.count}})))
 }
 
 #[derive(Deserialize)]

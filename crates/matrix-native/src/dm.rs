@@ -357,7 +357,7 @@ async fn sync(State(app): State<Arc<App>>, headers: HeaderMap, Query(query): Que
         }})
     } else { json!({}) };
     let (inbox_end,events) = to_device::batch(&app,&session,inbox_since,inbox_head).await?;
-    let count = device_keys::count(&app,&session).await?;
+    let (count,unused_fallback) = device_keys::counts(&app,&session).await?;
     let (mut joined,invited,left,positions) = rooms::sync_snapshot(&app,&session,&prior,full || directory_head > directory_since).await?;
     joined.extend(fixture.as_object().ok_or_else(unavailable)?.clone());
     app.auth(&headers).await?;
@@ -370,7 +370,7 @@ async fn sync(State(app): State<Arc<App>>, headers: HeaderMap, Query(query): Que
     let changed = if directory_head > directory_since || positions.keys().any(|room| !prior.contains_key(room)) {
         rooms::key_peers(&app,&session.user).await?.iter().map(|user| app.user_id(user)).collect::<Vec<_>>()
     } else { vec![] };
-    Ok(Json(json!({"next_batch":cursor,"rooms":{"join":joined,"invite":invited,"leave":left},"account_data":account_data,"to_device":{"events":events},"device_lists":{"changed":changed,"left":[]},"device_one_time_keys_count":{"signed_curve25519":count}})))
+    Ok(Json(json!({"next_batch":cursor,"rooms":{"join":joined,"invite":invited,"leave":left},"account_data":account_data,"to_device":{"events":events},"device_lists":{"changed":changed,"left":[]},"device_one_time_keys_count":{"signed_curve25519":count},"device_unused_fallback_key_types":unused_fallback})))
 }
 
 #[derive(Deserialize)]
