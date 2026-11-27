@@ -24,6 +24,44 @@ pub(super) async fn display_name(State(app): State<Arc<App>>, headers: HeaderMap
     profile(State(app),headers,Path(user)).await
 }
 
+#[derive(Deserialize)]
+pub(super) struct DirectorySearch { search_term: String, limit: Option<usize> }
+
+pub(super) async fn directory_search(State(app): State<Arc<App>>,headers: HeaderMap,Json(query): Json<DirectorySearch>) -> Result<Json<Value>> {
+    let session = app.auth(&headers).await?;
+    let term = query.search_term.trim();
+    if term.len()>255 || term.chars().any(char::is_control) { return Err(invalid()); }
+    if term.is_empty() { return Ok(Json(json!({"results":[],"limited":false}))); }
+    let term = term.to_lowercase();
+    let limit = query.limit.unwrap_or(10).min(50);
+    // On a closed, operator-managed family server the local roster is the
+    // directory. No credentials, devices or remote profiles are consulted.
+    let (entries,incomplete) = if app.managed_users {
+        let page = app.db().await.query().table_name(&app.table).consistent_read(true).limit(128)
+            .key_condition_expression("pk = :roster").expression_attribute_values(":roster",string("roster"))
+            .send().await.map_err(|_|unavailable())?;
+        let incomplete = page.last_evaluated_key().is_some_and(|key|!key.is_empty());
+        let entries = page.items().iter().map(|row|Ok((text(row,"sk").ok_or_else(unavailable)?.to_owned(),
+            text(row,"display_name").ok_or_else(unavailable)?.to_owned()))).collect::<Result<Vec<_>>>()?;
+        (entries,incomplete)
+    } else { (vec![("alice".to_owned(),"Alice".to_owned()),("bob".to_owned(),"Bob".to_owned())],false) };
+    let mut matches = entries.into_iter().filter_map(|(user,name)| {
+        if user==session.user { return None; }
+        let id = app.user_id(&user);
+        let name_lower = name.to_lowercase();
+        let score = if id==term || user==term || name_lower==term {0}
+            else if user.starts_with(&term) || name_lower.starts_with(&term) {1}
+            else if id.contains(&term) || name_lower.contains(&term) {2}
+            else { return None; };
+        Some((score,id,name))
+    }).collect::<Vec<_>>();
+    matches.sort_unstable();
+    let limited = incomplete || matches.len()>limit;
+    let results = matches.into_iter().take(limit).map(|(_,id,name)|json!({"user_id":id,"display_name":name})).collect::<Vec<_>>();
+    app.auth(&headers).await?;
+    Ok(Json(json!({"results":results,"limited":limited})))
+}
+
 pub(super) async fn capabilities(State(app): State<Arc<App>>,headers: HeaderMap) -> Result<Json<Value>> {
     app.auth(&headers).await?;
     Ok(Json(json!({"capabilities":{

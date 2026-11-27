@@ -605,6 +605,7 @@ pub(crate) fn router(table: String, server: String) -> Router {
         .route("/logout/all", axum::routing::post(accounts::logout_all))
         .route("/profile/{user}", get(accounts::profile))
         .route("/profile/{user}/displayname", get(accounts::display_name))
+        .route("/user_directory/search",axum::routing::post(accounts::directory_search))
         .route("/joined_rooms", get(accounts::joined_rooms))
         .route("/pushrules",get(accounts::push_rules))
         .route("/pushrules/",get(accounts::push_rules))

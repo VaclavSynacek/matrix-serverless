@@ -406,10 +406,18 @@ try {
     assert.deepEqual((await request('/joined_rooms',{token:charlie})).joined_rooms,[]);
     assert.deepEqual((await request('/joined_rooms',{token:alice})).joined_rooms,[room]);
     assert.deepEqual(await request('/profile/%40charlie%3Alocalhost',{token:alice}),{displayname:'Charlie'});
+    const search = (search_term,token=alice,status=200,limit) => request('/user_directory/search',{method:'POST',token,status,body:{search_term,limit}});
+    assert.deepEqual(await search('ChArLiE'),{results:[{user_id:'@charlie:localhost',display_name:'Charlie'}],limited:false});
+    assert.deepEqual((await search('@charlie:localhost')).results.map(row=>row.user_id),['@charlie:localhost']);
+    assert.deepEqual(await search(' '),{results:[],limited:false});
+    assert.deepEqual(await search('charlie',alice,200,0),{results:[],limited:true});
+    await search('charlie',null,401);
     await request('/profile/%40charlie%3Aother.example',{token:alice,status:404});
     await request(`${roomPath}/messages?dir=b`,{token:charlie,status:403});
     await send(charlie,'blocked','not a member',roomPath,403);
     aws('delete-item','--table-name',table,'--key',JSON.stringify({pk:{S:'roster'},sk:{S:'charlie'}}));
+    assert.deepEqual(await search('charlie'),{results:[],limited:false});
+    console.log('PASS: authenticated local directory finds managed users and omits removed roster entries');
     await request('/account/whoami',{token:charlie,status:401});
     await login('charlie',initialPassword,403);
     put('roster','charlie',{activation:'reactivated',display_name:'Charlie'});
