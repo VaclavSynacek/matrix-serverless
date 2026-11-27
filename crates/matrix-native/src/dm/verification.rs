@@ -10,13 +10,23 @@ fn methods(value: &Value) -> bool {
 fn kind_fields(kind: &str) -> Option<&'static [&'static str]> {
     match kind {
         "m.key.verification.ready" => Some(&["from_device","methods"]),
-        "m.key.verification.start" => Some(&["from_device","method","key_agreement_protocols","hashes","message_authentication_codes","short_authentication_string"]),
+        "m.key.verification.start" => Some(&["from_device","method","key_agreement_protocols","hashes","message_authentication_codes","short_authentication_string","secret"]),
         "m.key.verification.accept" => Some(&["method","key_agreement_protocol","hash","message_authentication_code","short_authentication_string","commitment"]),
         "m.key.verification.key" => Some(&["key"]),
         "m.key.verification.mac" => Some(&["keys","mac"]),
         "m.key.verification.done" => Some(&[]),
         "m.key.verification.cancel" => Some(&["code","reason"]),
         _ => None,
+    }
+}
+
+fn valid_start(content: &Value) -> bool {
+    match content["method"].as_str() {
+        Some("m.sas.v1") => content.get("secret").is_none(),
+        Some("m.reciprocate.v1") => content.as_object().is_some_and(|fields|fields.len()==4)
+            && content["secret"].as_str().and_then(|secret|base64::engine::general_purpose::STANDARD_NO_PAD.decode(secret).ok())
+                .is_some_and(|bytes|(8..=64).contains(&bytes.len())),
+        _ => false,
     }
 }
 
@@ -37,7 +47,7 @@ pub(super) async fn authorize(app: &App,session: &Session,room: &RoomId,partitio
         if !fields.keys().all(|key|key=="m.relates_to" || allowed.contains(&key.as_str()))
             || fields.get("from_device").is_some_and(|device|device!=&session.device)
             || kind=="m.key.verification.ready" && (content["from_device"]!=session.device || !methods(&content["methods"]))
-            || kind=="m.key.verification.start" && (content["from_device"]!=session.device || content["method"]!="m.sas.v1") { return Err(invalid()); }
+            || kind=="m.key.verification.start" && (content["from_device"]!=session.device || !valid_start(content)) { return Err(invalid()); }
         let relation = content["m.relates_to"].as_object().filter(|rel|rel.len()==2).ok_or_else(invalid)?;
         if relation.get("rel_type").and_then(Value::as_str)!=Some("m.reference") { return Err(invalid()); }
         let id = relation.get("event_id").and_then(Value::as_str).ok_or_else(invalid)?;

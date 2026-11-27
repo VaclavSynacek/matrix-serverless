@@ -14,7 +14,7 @@ async function until(label,read) {
   throw Error(`Timed out waiting for ${label}`);
 }
 
-export async function verifySas({base,room,alice,bob}) {
+export async function verifySas({base,room,alice,bob,qr=false}) {
   const clients = [];
   const errors = [];
   const logger = {trace(){},debug(){},info(){},log(){},warn(){},error(...args){
@@ -22,7 +22,7 @@ export async function verifySas({base,room,alice,bob}) {
   },getChild(){return this;}};
   async function open(account) {
     const client = createClient({baseUrl:base,userId:account.user_id,deviceId:account.device_id,accessToken:account.access_token,
-      verificationMethods:['m.sas.v1'],logger});
+      verificationMethods:qr?['m.qr_code.show.v1','m.qr_code.scan.v1','m.reciprocate.v1']:['m.sas.v1'],logger});
     clients.push(client);
     await client.initRustCrypto({useIndexedDB:false});
     await client.startClient({lazyLoadMembers:false,initialSyncLimit:10});
@@ -43,6 +43,25 @@ export async function verifySas({base,room,alice,bob}) {
     assert.equal((await right.crypto.getUserVerificationStatus(alice.user_id)).isVerified(),false);
     let incoming;
     right.client.on(CryptoEvent.VerificationRequestReceived,request=>{if (request.otherUserId===alice.user_id) incoming=request;});
+    if (qr) {
+      const outgoing = await left.crypto.requestVerificationDM(bob.user_id,room);
+      const accepted = await until('QR verification request',()=>incoming);
+      await accepted.accept();
+      await until('QR verification ready',()=>outgoing.phase===VerificationPhase.Ready);
+      const bytes = await outgoing.generateQRCode();
+      assert.ok(bytes instanceof Uint8ClampedArray && bytes.length>0);
+      const scanner = await accepted.scanQRCode(bytes);
+      const scanned = scanner.verify(); scanned.catch(()=>{});
+      const display = await until('display receives QR reciprocation',()=>outgoing.verifier);
+      const confirmed = display.verify(); confirmed.catch(()=>{});
+      const confirmation = await until('QR display confirmation',()=>display.getReciprocateQrCodeCallbacks());
+      confirmation.confirm();
+      await until('both QR handshakes completing',()=>outgoing.phase===VerificationPhase.Done && accepted.phase===VerificationPhase.Done);
+      await Promise.all([scanned,confirmed]);
+      await Promise.all([[left,bob.user_id],[right,alice.user_id]].map(([side,peer])=>until('QR-verified peer identity',async()=>(await side.crypto.getUserVerificationStatus(peer)).isCrossSigningVerified())));
+      console.log('PASS: upstream Matrix SDK clients verified both identities using generated and scanned QR payload bytes');
+      return;
+    }
     async function negotiate() {
       incoming = undefined;
       const outgoing = await left.crypto.requestVerificationDM(bob.user_id,room);

@@ -940,6 +940,11 @@ try {
       await verify(bob,'m.key.verification.ready','verification-wrong-room',ready,404,path);
       await verify(bob,'m.key.verification.ready','verification-invalid-relation',{...ready,'m.relates_to':{...ready['m.relates_to'],rel_type:'m.annotation'}},400);
       const savedReady = await verify(bob,'m.key.verification.ready','verification-ready',ready);
+      const qrStart = {from_device:bobInfo.device_id,method:'m.reciprocate.v1','m.relates_to':ready['m.relates_to']};
+      for (const secret of ['not a base64 secret','YQ']) {
+        await verify(bob,'m.key.verification.start','invalid-qr-secret',{...qrStart,secret},400);
+      }
+      await verify(bob,'m.key.verification.start','invalid-qr-device',{...qrStart,from_device:aliceInfo.device_id,secret:'AQIDBAUGBwg'},400);
       const wire = (await request(`${trustedPath}/messages?dir=b`,{token:alice})).chunk;
       assert.deepEqual(wire.find(e=>e.event_id===savedReady.event_id).content,ready);
       console.log('PASS: in-room key verification controls are delivered and bound to local parties, device and room');
@@ -1109,8 +1114,8 @@ try {
     assert.deepEqual(next.rooms.join[encryptedRoom].timeline.events.map(e => [e.type,e.content]),[['m.room.encrypted',ciphertext]]);
     console.log('PASS: encrypted fixture exposes separate room state, rejects plaintext and persists opaque ciphertext');
   }
-  if (process.argv.includes('--sdk-sas')) {
-    if (!experimentalRooms) throw Error('--sdk-sas requires --experimental-rooms');
+  if (process.argv.includes('--sdk-sas') || process.argv.includes('--sdk-qr')) {
+    if (!experimentalRooms) throw Error('SDK verification requires --experimental-rooms');
     await stop();
     disableFixture = true;
     table = 'matrix-sas-test';
@@ -1122,7 +1127,7 @@ try {
     const {room_id:room} = await request('/createRoom',{method:'POST',token:alice.access_token,body:{preset:'trusted_private_chat',invite:[bob.user_id]}});
     await request(`/join/${encodeURIComponent(room)}`,{method:'POST',token:bob.access_token,body:{}});
     const {verifySas} = await import('../tests/recovery/verify-sas.mjs');
-    await verifySas({base,room,alice,bob});
+    await verifySas({base,room,alice,bob,qr:process.argv.includes('--sdk-qr')});
     disableFixture = false;
   }
   if (process.argv.includes('--sdk-recovery')) {
@@ -1196,4 +1201,4 @@ try {
 }
 // The SDK can leave a background timer after stopClient. This is a one-shot
 // check; exit only after assertions and fixture cleanup have completed.
-if (process.argv.includes('--sdk-recovery') || process.argv.includes('--sdk-sas')) process.exit(process.exitCode ?? 0);
+if (process.argv.some(arg=>['--sdk-recovery','--sdk-sas','--sdk-qr'].includes(arg))) process.exit(process.exitCode ?? 0);
