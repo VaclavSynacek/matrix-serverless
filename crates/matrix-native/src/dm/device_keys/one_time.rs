@@ -160,10 +160,19 @@ pub(super) async fn claim(State(app): State<Arc<App>>, headers: HeaderMap, Json(
             if requests.len() > 32 { return Err(invalid()); }
         }
     }
-    let mut response = json!({});
+    let mut claimed = Vec::new();
     for (user,device) in requests {
-        if let Some((id,value)) = consume(&app,&user,&device).await? {
-            response[app.user_id(&user)][device][id] = value;
+        if let Some((id,value)) = consume(&app,&user,&device).await? { claimed.push((user,device,id,value)); }
+    }
+    let mut response = json!({});
+    if !claimed.is_empty() {
+        // Claims consume keys before the response. If access changed during
+        // the batch, discard those keys rather than returning or reusing them.
+        let live = rooms::key_peers(&app,&session.user).await?;
+        for (user,device,id,value) in claimed {
+            if live.contains(&user) && !app.device_revoked(&user,&device).await? {
+                response[app.user_id(&user)][device][id] = value;
+            }
         }
     }
     app.auth(&headers).await?;

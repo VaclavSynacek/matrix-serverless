@@ -1541,7 +1541,8 @@ try {
           const {device_id:device,access_token:token}=await login(user,passwords.alice);
           if (i===0) await request(`/join/${encodeURIComponent(familyRoom)}`,{method:'POST',token,body:{}});
           const keys=publicKeys(id,device);
-          await request('/keys/upload',{method:'POST',token,body:{device_keys:keys.deviceKeys,one_time_keys:keys.oneTimeKeys}});
+          await request('/keys/upload',{method:'POST',token,body:{device_keys:keys.deviceKeys,one_time_keys:keys.oneTimeKeys,
+            fallback_keys:{'signed_curve25519:family-fallback':keys.fallbackKey()}}});
           byteSizedShare(batch[id],device);
           claims[id][device]='signed_curve25519';
           sessions.push({token,device});
@@ -1599,6 +1600,12 @@ try {
       assert.deepEqual(Object.keys(mixedKeys.device_keys),[invite[1]]);
       for (const kind of ['master_keys','self_signing_keys','user_signing_keys']) assert.ok(!Object.hasOwn(mixedKeys[kind],invite[0]));
       await request('/keys/query',{method:'POST',token:sessions[0].token,body:{device_keys:{[invite[1]]:[]}},status:401});
+      const mixedClaims={one_time_keys:{[invite[0]]:claims[invite[0]],[invite[1]]:claims[invite[1]]}};
+      const remainingKeys=await request('/keys/claim',{method:'POST',token:current,body:mixedClaims});
+      assert.deepEqual(Object.keys(remainingKeys.one_time_keys),[invite[1]]);
+      assert.equal(Object.keys(remainingKeys.one_time_keys[invite[1]]).length,2);
+      for (const keys of Object.values(remainingKeys.one_time_keys[invite[1]])) assert.equal(keys['signed_curve25519:family-fallback'].fallback,true);
+      await request('/keys/claim',{method:'POST',token:sessions[0].token,body:mixedClaims,status:401});
       console.log('PASS: both sync modes retain a peer across shared rooms and drop it on roster suspension');
     }
     const selections=await Promise.all([login('charlie',newPassword),login('charlie',newPassword)]);
