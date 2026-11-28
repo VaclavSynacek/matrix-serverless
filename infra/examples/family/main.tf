@@ -29,6 +29,11 @@ variable "push_archive" {
   default     = null
 }
 
+variable "enable_push_alarms" {
+  description = "Opt in to recurring CloudWatch monitoring charges for push."
+  type        = bool
+  default     = false
+}
 variable "push_alarm_topic_arn" {
   description = "Optional existing SNS topic for push dead-letter alarms."
   type        = string
@@ -44,6 +49,7 @@ module "family" {
   route53_zone_id                   = var.route53_zone_id
   users                             = var.users
   push_archive                      = var.push_archive
+  enable_push_alarms                = var.enable_push_alarms
   push_alarm_topic_arn              = var.push_alarm_topic_arn
   advertise_simplified_sliding_sync = var.advertise_simplified_sliding_sync
 }

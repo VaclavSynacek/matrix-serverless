@@ -49,6 +49,12 @@ variable "advertise_simplified_sliding_sync" {
   default     = false
 }
 
+variable "enable_push_alarms" {
+  description = "Opt in to recurring CloudWatch monitoring charges for push."
+  type        = bool
+  default     = false
+}
+
 variable "push_alarm_topic_arn" {
   description = "Optional existing SNS topic for push dead-letter alarms."
   type        = string
@@ -125,6 +131,7 @@ module "push" {
   table_arn       = module.storage.table.arn
   stream_arn      = module.storage.table.stream_arn
   server          = var.hostname
+  enable_alarms   = var.enable_push_alarms
   alarm_topic_arn = var.push_alarm_topic_arn
 }
 
@@ -198,6 +205,10 @@ resource "aws_route53_record" "matrix" {
 
 output "push_failure_monitor" {
   value = one(module.push[*].failure_monitor)
+  precondition {
+    condition     = var.push_archive != null || (!var.enable_push_alarms && var.push_alarm_topic_arn == null)
+    error_message = "Push monitoring requires a push worker archive."
+  }
 }
 
 output "public_url" {

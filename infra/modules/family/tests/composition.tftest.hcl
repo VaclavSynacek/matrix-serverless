@@ -88,6 +88,19 @@ run "push_worker_plan" {
     error_message = "The optional worker must enable the outbox and the exact Element gateway."
   }
   assert {
+    condition     = output.push_failure_monitor.alarm_name == null && output.push_failure_monitor.gateway_failure_alarm_name == null
+    error_message = "Push alone must not provision billable alarms."
+  }
+}
+
+run "optional_push_alarms_plan" {
+  command = plan
+  variables {
+    push_archive         = "main.tf"
+    enable_push_alarms   = true
+    push_alarm_topic_arn = "arn:aws:sns:eu-central-1:123456789012:family-alerts"
+  }
+  assert {
     condition = (
       output.push_failure_monitor.alarm_name == "${var.name}-push-dead-letter" &&
       output.push_failure_monitor.gateway_failure_alarm_name == "${var.name}-push-gateway-failure"

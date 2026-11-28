@@ -10,6 +10,11 @@ variable "table_name" { type = string }
 variable "table_arn" { type = string }
 variable "stream_arn" { type = string }
 variable "server" { type = string }
+variable "enable_alarms" {
+  description = "Opt in to CloudWatch alarms and a custom gateway-failure metric, which can incur recurring charges."
+  type        = bool
+  default     = false
+}
 variable "alarm_topic_arn" {
   description = "Optional existing SNS topic for push failure alarms. No topic or subscription is created."
   type        = string
@@ -109,6 +114,7 @@ resource "aws_lambda_event_source_mapping" "delivery" {
 # Partial batch failures do not necessarily increment Lambda Errors.
 # Alarm on the dead-letter backlog shared by the stream and delivery paths.
 resource "aws_cloudwatch_metric_alarm" "dead_letter" {
+  count               = var.enable_alarms ? 1 : 0
   alarm_name          = "${var.name}-push-dead-letter"
   alarm_description   = "Matrix push jobs exhausted their retries. Inspect the failed queue before replaying or deleting messages."
   namespace           = "AWS/SQS"
@@ -126,6 +132,7 @@ resource "aws_cloudwatch_metric_alarm" "dead_letter" {
 # Non-retryable gateway responses are acknowledged rather than sent to the
 # dead-letter queue. Surface them separately without logging payloads or IDs.
 resource "aws_cloudwatch_log_metric_filter" "gateway_failure" {
+  count          = var.enable_alarms ? 1 : 0
   name           = "${var.name}-push-gateway-failure"
   log_group_name = aws_cloudwatch_log_group.worker["consume"].name
   pattern        = "\"MATRIX_PUSH_PERMANENT_GATEWAY_FAILURE\""
@@ -137,10 +144,11 @@ resource "aws_cloudwatch_log_metric_filter" "gateway_failure" {
 }
 
 resource "aws_cloudwatch_metric_alarm" "gateway_failure" {
+  count               = var.enable_alarms ? 1 : 0
   alarm_name          = "${var.name}-push-gateway-failure"
   alarm_description   = "The Matrix push gateway returned a non-retryable HTTP response. Check gateway configuration and compatibility."
-  namespace           = aws_cloudwatch_log_metric_filter.gateway_failure.metric_transformation[0].namespace
-  metric_name         = aws_cloudwatch_log_metric_filter.gateway_failure.metric_transformation[0].name
+  namespace           = aws_cloudwatch_log_metric_filter.gateway_failure[count.index].metric_transformation[0].namespace
+  metric_name         = aws_cloudwatch_log_metric_filter.gateway_failure[count.index].metric_transformation[0].name
   statistic           = "Sum"
   period              = 60
   evaluation_periods  = 1
@@ -153,8 +161,12 @@ resource "aws_cloudwatch_metric_alarm" "gateway_failure" {
 output "failure_monitor" {
   value = {
     queue_url                  = aws_sqs_queue.dead.url
-    alarm_name                 = aws_cloudwatch_metric_alarm.dead_letter.alarm_name
-    gateway_failure_alarm_name = aws_cloudwatch_metric_alarm.gateway_failure.alarm_name
+    alarm_name                 = one(aws_cloudwatch_metric_alarm.dead_letter[*].alarm_name)
+    gateway_failure_alarm_name = one(aws_cloudwatch_metric_alarm.gateway_failure[*].alarm_name)
+  }
+  precondition {
+    condition     = var.enable_alarms || var.alarm_topic_arn == null
+    error_message = "An SNS topic requires push alarms to be enabled."
   }
 }
 

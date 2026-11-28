@@ -16,7 +16,7 @@ Non-federatable is a room property, not an account property. A future implementa
 
 Keep the existing Rust native HTTP runtime, Lambda workers, on-demand DynamoDB, private S3 media, CloudFront and OpenTofu. No always-on instance, provisioned concurrency or NAT gateway. Commit durable state before acknowledging a mutation. Scope transaction IDs to the protocol-defined caller and operation. Use Streams and AppSync notifications as wakeups, never as the source of sync history. SQS workers tolerate duplicate records and partial failures. Do not promise exactly-once external notification delivery across worker crashes.
 
-Ten users does not mean ten devices, ten events, or a bounded lifetime history. Specify and enforce resource limits, paginate without silent truncation, and exercise limits with realistic encrypted payloads. Never log tokens, passwords, recovery keys, media bodies or push keys.
+Ten users does not mean ten devices, ten events, or a bounded lifetime history. Specify and enforce resource limits, paginate without silent truncation, and exercise limits with realistic encrypted payloads. Never log tokens, passwords, recovery keys, media bodies or push keys. The default push deployment exposes its dead-letter queue without creating billable alarms. `enable_push_alarms = true` adds optional CloudWatch alarms and a custom gateway-failure metric; review their recurring charges separately from the baseline deployment.
 
 ## Release gates
 
