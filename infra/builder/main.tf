@@ -12,6 +12,28 @@ data "aws_ssm_parameter" "ami" {
   name = "/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64"
 }
 data "aws_vpc" "default" { default = true }
+
+variable "subnet_id" {
+  description = "Public subnet in the selected account's default VPC for the temporary builder."
+  type        = string
+  default     = null
+}
+
+data "aws_subnets" "default" {
+  count = var.subnet_id == null ? 1 : 0
+  filter {
+    name   = "vpc-id"
+    values = [data.aws_vpc.default.id]
+  }
+  filter {
+    name   = "default-for-az"
+    values = ["true"]
+  }
+}
+
+data "aws_subnet" "builder" {
+  id = var.subnet_id == null ? sort(data.aws_subnets.default[0].ids)[0] : var.subnet_id
+}
 variable "session_builder" {
   description = "Keep the ARM builder running for iterative builds via SSM; auto-stop after six hours."
   type        = bool
@@ -64,7 +86,7 @@ resource "aws_security_group" "builder" {
 resource "aws_instance" "builder" {
   ami                                  = data.aws_ssm_parameter.ami.value
   instance_type                        = "t4g.large"
-  subnet_id                            = "subnet-050f22fb4911a9f69"
+  subnet_id                            = data.aws_subnet.builder.id
   associate_public_ip_address          = true
   vpc_security_group_ids               = [aws_security_group.builder.id]
   iam_instance_profile                 = aws_iam_instance_profile.builder.name
@@ -72,7 +94,13 @@ resource "aws_instance" "builder" {
   user_data_replace_on_change          = true
   # A stopped session builder has no current public IP; provider refresh can
   # represent that as false. Preserve the instance and its warm Cargo cache.
-  lifecycle { ignore_changes = [ami, associate_public_ip_address] }
+  lifecycle {
+    ignore_changes = [ami, associate_public_ip_address]
+    precondition {
+      condition     = data.aws_subnet.builder.vpc_id == data.aws_vpc.default.id
+      error_message = "The builder subnet must belong to the default VPC."
+    }
+  }
   metadata_options { http_tokens = "required" }
   root_block_device {
     volume_size = var.session_builder ? 40 : 24
