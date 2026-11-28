@@ -18,6 +18,8 @@ struct Pusher {
     epoch: Option<String>,
     #[serde(default)]
     registered_at: u64,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    device_id: Option<String>,
 }
 
 fn enabled() -> bool { std::env::var("MATRIX_PUSH_GATEWAY_URL").is_ok_and(|url| !url.is_empty()) }
@@ -75,11 +77,13 @@ pub(super) async fn list(State(app): State<Arc<App>>,headers: HeaderMap) -> Resu
     let (_,stored) = registrations(&app,&session.user).await?;
     let mut visible = Vec::new();
     for (id,pusher) in stored {
-        if pusher.epoch==session.epoch && owners(&app,&id).await?.1.contains(&session.user) {
+        let Some(device) = pusher.device_id.as_deref() else { continue; };
+        if pusher.epoch==session.epoch && !app.device_revoked(&session.user,device).await? && owners(&app,&id).await?.1.contains(&session.user) {
             let mut value = serde_json::to_value(pusher).map_err(|_|unavailable())?;
             let fields = value.as_object_mut().ok_or_else(unavailable)?;
             fields.remove("epoch");
             fields.remove("registered_at");
+            fields.remove("device_id");
             value["kind"] = json!("http");
             visible.push(value);
         }
@@ -105,7 +109,7 @@ pub(super) async fn set(State(app): State<Arc<App>>,headers: HeaderMap,Json(body
                 device_display_name:field("device_display_name",128)?.into(),lang:field("lang",32)?.into(),
                 profile_tag:body.get("profile_tag").filter(|value|!value.is_null()).map(|value|
                     value.as_str().filter(|tag|tag.len()<=64 && !tag.chars().any(char::is_control)).map(str::to_owned).ok_or_else(invalid)).transpose()?,
-                data:body["data"].clone(),epoch:session.epoch.clone(),registered_at:now_ms()})
+                data:body["data"].clone(),epoch:session.epoch.clone(),registered_at:now_ms(),device_id:Some(session.device.clone())})
         },
         _ => return Err(invalid()),
     };
@@ -114,7 +118,7 @@ pub(super) async fn set(State(app): State<Arc<App>>,headers: HeaderMap,Json(body
         if let Some(pusher) = &registration {
             let mut pusher = pusher.clone();
             if owning.contains(&session.user) {
-                if let Some(prior) = stored.get(&id).filter(|prior|prior.epoch==session.epoch && prior.registered_at>0) {
+                if let Some(prior) = stored.get(&id).filter(|prior|prior.epoch==session.epoch && prior.device_id==pusher.device_id && prior.registered_at>0) {
                     pusher.registered_at = prior.registered_at;
                 }
             }

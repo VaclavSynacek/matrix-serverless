@@ -148,6 +148,7 @@ pub(super) async fn claim(State(app): State<Arc<App>>, headers: HeaderMap, Json(
     }
     let mut response = json!({});
     for (user,device) in requests {
+        if app.device_revoked(&user,&device).await? { continue; }
         if let Some((id,value)) = consume(&app,&user,&device).await? {
             response[app.user_id(&user)][device][id] = value;
         }

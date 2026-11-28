@@ -86,6 +86,7 @@ pub(super) async fn send(State(app): State<Arc<App>>, headers: HeaderMap, Path((
         let user = rooms::account_localpart(&app,&id)?;
         if !peers.contains(user) { return Err(forbidden()); }
         for (device,content) in recipients(&app,user,devices).await? {
+            if app.device_revoked(user,&device).await? { continue; }
             let event = json!({"sender":app.user_id(&session.user),"type":kind,"content":content});
             deliveries.push((partition(user,&device),event.to_string()));
             if deliveries.len() > 16 { return Err(invalid()); }

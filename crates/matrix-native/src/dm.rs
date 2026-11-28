@@ -87,12 +87,17 @@ impl App {
         if integer(&row,"expires").unwrap_or(0) <= now_ms()/1000 { return Err(unknown_token()); }
         let field = |k| text(&row,k).map(str::to_owned).ok_or_else(unavailable);
         let user = field("user")?;
+        let device = field("device")?;
+        if self.device_revoked(&user,&device).await? { return Err(unknown_token()); }
         if self.managed_users {
             let current = self.credential(&user).await?.ok_or_else(unknown_token)?;
             let epoch = text(&current,"epoch").ok_or_else(unavailable)?;
             if text(&row,"epoch") != Some(epoch) { return Err(unknown_token()); }
         } else if !member(&user) { return Err(forbidden()); }
-        Ok(Session { id, user, device:field("device")?, secret:field("cursor_secret")?, epoch:text(&row,"epoch").map(str::to_owned) })
+        Ok(Session { id, user, device, secret:field("cursor_secret")?, epoch:text(&row,"epoch").map(str::to_owned) })
+    }
+    async fn device_revoked(&self,user: &str,device: &str) -> Result<bool> {
+        Ok(self.read(&format!("devices#{user}"),device).await?.is_some_and(|row| row.contains_key("revoked_at")))
     }
     async fn events(&self, partition: &str, after: u64, upper: u64, session: &Session) -> Result<Vec<Value>> {
         if after >= upper { return Ok(vec![]); }
@@ -171,6 +176,7 @@ async fn login(State(app): State<Arc<App>>, Json(body): Json<Login>) -> Result<J
         Some(_) => return Err(invalid()), None => random()?,
     };
     if body.initial_device_display_name.as_ref().is_some_and(|name|name.len()>255) { return Err(invalid()); }
+    if app.device_revoked(&user,&device).await? { return Err(forbidden()); }
     let token = random()?;
     let epoch = text(&row,"epoch").map(str::to_owned);
     let mut row = key("session",&digest(&token));
@@ -182,6 +188,7 @@ async fn login(State(app): State<Arc<App>>, Json(body): Json<Login>) -> Result<J
     let put = Put::builder().table_name(&app.table).set_item(Some(row)).condition_expression("attribute_not_exists(pk)")
         .build().map_err(|_|unavailable())?;
     let update = Update::builder().table_name(&app.table).set_key(Some(key(&format!("devices#{user}"),&device)))
+        .condition_expression("attribute_not_exists(revoked_at)")
         .update_expression("SET last_seen_ts = :seen, display_name = if_not_exists(display_name, :display)")
         .expression_attribute_values(":seen",number(now_ms())).expression_attribute_values(":display",body.initial_device_display_name.map_or(Av::Null(true),string))
         .build().map_err(|_|unavailable())?;
@@ -714,7 +721,7 @@ pub(crate) fn router(table: String, server: String) -> Router {
         .route("/user/{user}/filter",axum::routing::post(filters::create))
         .route("/user/{user}/filter/{id}",get(filters::get_filter))
         .route("/devices",get(accounts::devices))
-        .route("/devices/{device}",get(accounts::device).put(accounts::update_device))
+        .route("/devices/{device}",get(accounts::device).put(accounts::update_device).delete(accounts::delete_device))
         .route("/user/{user}/account_data/{kind}",get(account_data::get_global).put(account_data::set_global))
         .route("/user/{user}/rooms/{room}/account_data/{kind}",get(account_data::get_room).put(account_data::set_room))
         .route("/user/{user}/rooms/{room}/tags",get(account_data::get_tags))

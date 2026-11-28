@@ -1367,6 +1367,25 @@ try {
     await request('/logout',{token:disposable,method:'POST'});
     await request('/account/whoami',{token:disposable,status:401});
     await request('/account/whoami',{token:current});
+    const lost = await login('charlie',newPassword);
+    if (pushFixture) {
+      await request('/pushers/set',{method:'POST',token:lost.access_token,body:{kind:'http',app_id:'test.android',pushkey:'local-revocation-test',app_display_name:'Test',device_display_name:'Lost device',lang:'en',data:{url:gateway,format:'event_id_only'}}});
+      assert.equal((await request('/pushers',{token:current})).pushers.length,1);
+    }
+    const lostPath = `/devices/${encodeURIComponent(lost.device_id)}`;
+    const revoke = (token,body,status) => request(lostPath,{method:'DELETE',token,body,status});
+    const prompt = await revoke(current,{},401);
+    const deletion = {type:'m.login.password',identifier:{type:'m.id.user',user:'charlie'},password:newPassword,session:prompt.session};
+    await revoke(lost.access_token,{auth:deletion},401);
+    await revoke(current,{auth:{...deletion,password:'wrong'}},401);
+    await revoke(current,{auth:deletion},200);
+    await request('/sync',{token:lost.access_token,status:401});
+    await request(lostPath,{token:current,status:404});
+    if (pushFixture) assert.deepEqual(await request('/pushers',{token:current}),{pushers:[]});
+    assert.ok(!(await request('/devices',{token:current})).devices.some(device=>device.device_id===lost.device_id));
+    await request('/login',{method:'POST',body:{type:'m.login.password',user:'charlie',password:newPassword,device_id:lost.device_id},status:403});
+    await request('/sync',{token:current});
+    console.log('PASS: device deletion requires bound password UIA, revokes only the selected device, and prevents ID reuse');
     const remaining = (await login('charlie',newPassword)).access_token;
     await request('/logout/all',{token:current,method:'POST'});
     await request('/account/whoami',{token:remaining,status:401});

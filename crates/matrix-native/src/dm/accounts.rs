@@ -149,20 +149,24 @@ fn device_response(row: &Item) -> Result<Value> {
 
 pub(super) async fn devices(State(app): State<Arc<App>>,headers: HeaderMap) -> Result<Json<Value>> {
     let session = app.auth(&headers).await?;
-    let page = app.db().await.query().table_name(&app.table).consistent_read(true)
-        .key_condition_expression("pk = :pk").expression_attribute_values(":pk",string(format!("devices#{}",session.user)))
-        .limit(65).send().await.map_err(|_|unavailable())?;
-    if page.items().len()>64 || page.last_evaluated_key().is_some_and(|key|!key.is_empty()) {
-        return Err(Error(StatusCode::BAD_REQUEST,"M_LIMIT_EXCEEDED","Too many test devices"));
+    let mut devices = Vec::new();
+    let mut next = None;
+    loop {
+        let page = app.db().await.query().table_name(&app.table).consistent_read(true)
+            .key_condition_expression("pk = :pk").expression_attribute_values(":pk",string(format!("devices#{}",session.user)))
+            .filter_expression("attribute_not_exists(revoked_at)").set_exclusive_start_key(next).send().await.map_err(|_|unavailable())?;
+        for row in page.items() { devices.push(device_response(row)?); }
+        if devices.len()>64 { return Err(Error(StatusCode::BAD_REQUEST,"M_LIMIT_EXCEEDED","Too many active devices")); }
+        next = page.last_evaluated_key.filter(|key|!key.is_empty());
+        if next.is_none() { break; }
     }
-    let devices = page.items().iter().map(device_response).collect::<Result<Vec<_>>>()?;
     Ok(Json(json!({"devices":devices})))
 }
 
 pub(super) async fn device(State(app): State<Arc<App>>,headers: HeaderMap,Path(id): Path<String>) -> Result<Json<Value>> {
     let session = app.auth(&headers).await?;
     if id.is_empty() || id.len()>64 { return Err(invalid()); }
-    let row = app.read(&format!("devices#{}",session.user),&id).await?.ok_or(Error(StatusCode::NOT_FOUND,"M_NOT_FOUND","Device not found"))?;
+    let row = app.read(&format!("devices#{}",session.user),&id).await?.filter(|row|!row.contains_key("revoked_at")).ok_or(Error(StatusCode::NOT_FOUND,"M_NOT_FOUND","Device not found"))?;
     Ok(Json(device_response(&row)?))
 }
 
@@ -178,16 +182,16 @@ pub(super) async fn update_device(State(app): State<Arc<App>>,headers: HeaderMap
     let partition = format!("devices#{}",session.user);
     let missing = || Error(StatusCode::NOT_FOUND,"M_NOT_FOUND","Device not found");
     let Some(name) = body.display_name else {
-        app.read(&partition,&id).await?.ok_or_else(missing)?;
+        app.read(&partition,&id).await?.filter(|row|!row.contains_key("revoked_at")).ok_or_else(missing)?;
         return Ok(Json(json!({})));
     };
     let update = Update::builder().table_name(&app.table).set_key(Some(key(&partition,&id)))
-        .condition_expression("attribute_exists(pk)").update_expression("SET display_name = :name")
+        .condition_expression("attribute_exists(pk) AND attribute_not_exists(revoked_at)").update_expression("SET display_name = :name")
         .expression_attribute_values(":name",string(&name)).build().map_err(|_|unavailable())?;
     let wake = Update::builder().table_name(&app.table).set_key(Some(key("device-directory","head")))
         .update_expression("ADD seq :one").expression_attribute_values(":one",number(1)).build().map_err(|_|unavailable())?;
     for attempt in 0..6 {
-        let row = app.read(&partition,&id).await?.ok_or_else(missing)?;
+        let row = app.read(&partition,&id).await?.filter(|row|!row.contains_key("revoked_at")).ok_or_else(missing)?;
         if text(&row,"display_name")==Some(&name) { return Ok(Json(json!({}))); }
         if app.db().await.transact_write_items()
             .transact_items(TransactWriteItem::builder().update(update.clone()).build())
@@ -198,6 +202,46 @@ pub(super) async fn update_device(State(app): State<Arc<App>>,headers: HeaderMap
         tokio::time::sleep(Duration::from_millis(20*(attempt+1))).await;
     }
     Err(unavailable())
+}
+
+#[derive(Deserialize)]
+pub(super) struct DeleteDevice { auth: Option<password::PasswordStage> }
+
+pub(super) async fn delete_device(State(app): State<Arc<App>>,headers: HeaderMap,Path(id): Path<String>,Json(body): Json<DeleteDevice>) -> Result<Response> {
+    let session = app.auth(&headers).await?;
+    if !app.managed_users { return Err(Error(StatusCode::NOT_IMPLEMENTED,"M_UNRECOGNIZED","Device revocation requires a managed account")); }
+    if id.is_empty() || id.len()>64 || !id.bytes().all(|b|b.is_ascii_alphanumeric() || b==b'-' || b==b'_') { return Err(invalid()); }
+    let pk = format!("devices#{}",session.user);
+    let missing = || Error(StatusCode::NOT_FOUND,"M_NOT_FOUND","Device not found");
+    let row = app.read(&pk,&id).await?.ok_or_else(missing)?;
+    if row.contains_key("revoked_at") { return Ok(Json(json!({})).into_response()); }
+    let credential = app.credential(&session.user).await?.ok_or_else(unknown_token)?;
+    let hash = text(&credential,"password_hash").ok_or_else(unavailable)?;
+    let scope = format!("delete-device:{id}:{}",digest(hash));
+    let Some(stage) = body.auth else { return Ok(password::challenge(&session,&scope,None)); };
+    if !password::verify_stage(&app,&session,&scope,stage,hash.to_owned()).await? {
+        return Ok(password::challenge(&session,&scope,Some("M_FORBIDDEN")));
+    }
+    app.auth(&headers).await?;
+    let revoke = Update::builder().table_name(&app.table).set_key(Some(key(&pk,&id)))
+        .condition_expression("attribute_exists(pk) AND attribute_not_exists(revoked_at)")
+        .update_expression("SET revoked_at = :now REMOVE display_name,last_seen_ts")
+        .expression_attribute_values(":now",number(now_ms())).build().map_err(|_|unavailable())?;
+    let wake = Update::builder().table_name(&app.table).set_key(Some(key("device-directory","head")))
+        .update_expression("ADD seq :one").expression_attribute_values(":one",number(1)).build().map_err(|_|unavailable())?;
+    let generation = text(&credential,"activation").ok_or_else(unavailable)?;
+    let check = |pk| aws_sdk_dynamodb::types::ConditionCheck::builder().table_name(&app.table).set_key(Some(key(pk,&session.user)))
+        .expression_attribute_values(":generation",string(generation));
+    let roster = check("roster").condition_expression("activation = :generation").build().map_err(|_|unavailable())?;
+    let verifier = check("credential").condition_expression("activation = :generation AND #epoch = :epoch AND password_hash = :hash")
+        .expression_attribute_names("#epoch","epoch").expression_attribute_values(":epoch",string(session.epoch.as_deref().ok_or_else(unknown_token)?))
+        .expression_attribute_values(":hash",string(hash)).build().map_err(|_|unavailable())?;
+    app.db().await.transact_write_items()
+        .transact_items(TransactWriteItem::builder().condition_check(roster).build())
+        .transact_items(TransactWriteItem::builder().condition_check(verifier).build())
+        .transact_items(TransactWriteItem::builder().update(revoke).build())
+        .transact_items(TransactWriteItem::builder().update(wake).build()).send().await.map_err(|_|unavailable())?;
+    Ok(Json(json!({})).into_response())
 }
 
 pub(super) async fn logout(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Json<Value>> {

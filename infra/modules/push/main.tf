@@ -35,7 +35,7 @@ locals {
     ]
     consume = [
       { Effect = "Allow", Action = ["sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes"], Resource = aws_sqs_queue.jobs.arn },
-      { Effect = "Allow", Action = ["dynamodb:GetItem", "dynamodb:Query"], Resource = var.table_arn, Condition = { "ForAllValues:StringLike" = { "dynamodb:LeadingKeys" = ["push-outbox", "push-delivery", "pushers#*", "push-owners", "private#*", "receipts#*", "room-members#*", "roster", "credential", "account-data#*", "rooms#*"] } } },
+      { Effect = "Allow", Action = ["dynamodb:GetItem", "dynamodb:Query"], Resource = var.table_arn, Condition = { "ForAllValues:StringLike" = { "dynamodb:LeadingKeys" = ["push-outbox", "push-delivery", "pushers#*", "push-owners", "private#*", "receipts#*", "room-members#*", "roster", "credential", "account-data#*", "rooms#*", "devices#*"] } } },
       { Effect = "Allow", Action = ["dynamodb:UpdateItem"], Resource = var.table_arn, Condition = { "ForAllValues:StringLike" = { "dynamodb:LeadingKeys" = ["push-delivery", "pushers#*", "push-owners"] } } }
     ]
   }

@@ -131,11 +131,19 @@ async fn query(State(app): State<Arc<App>>, headers: HeaderMap, Json(body): Json
         let too_many = || Error(StatusCode::BAD_REQUEST,"M_LIMIT_EXCEEDED","Too many test devices");
         let mut rows = Vec::new();
         if ids.is_empty() {
-            let page = app.db().await.query().table_name(&app.table).consistent_read(true)
-                .key_condition_expression("pk = :pk").expression_attribute_values(":pk",string(&pk))
-                .limit(33).send().await.map_err(|_| unavailable())?;
-            if page.items().len() > 32 || page.last_evaluated_key().is_some_and(|key| !key.is_empty()) { return Err(too_many()); }
-            rows = page.items.unwrap_or_default();
+            let mut next = None;
+            loop {
+                let page = app.db().await.query().table_name(&app.table).consistent_read(true)
+                    .key_condition_expression("pk = :pk").expression_attribute_values(":pk",string(&pk))
+                    .limit(33).set_exclusive_start_key(next).send().await.map_err(|_| unavailable())?;
+                for row in page.items.unwrap_or_default() {
+                    let id = text(&row,"sk").ok_or_else(unavailable)?;
+                    if !app.device_revoked(user,id).await? { rows.push(row); }
+                }
+                if rows.len()>32 { return Err(too_many()); }
+                next = page.last_evaluated_key.filter(|key|!key.is_empty());
+                if next.is_none() { break; }
+            }
         } else {
             for id in ids {
                 if id.is_empty() || id.len() > 64 { return Err(invalid()); }
@@ -145,6 +153,7 @@ async fn query(State(app): State<Arc<App>>, headers: HeaderMap, Json(body): Json
         let device_profiles = format!("devices#{user}");
         for row in &rows {
             let id = text(row,"sk").ok_or_else(unavailable)?;
+            if app.device_revoked(user,id).await? { continue; }
             let mut value = serde_json::from_str(text(row,"json").ok_or_else(unavailable)?).map_err(|_| unavailable())?;
             signatures::add_device(&app,user,id,&mut value,&identity).await?;
             if let Some(device) = app.read(&device_profiles,id).await? {

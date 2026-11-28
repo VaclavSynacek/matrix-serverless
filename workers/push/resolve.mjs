@@ -66,6 +66,10 @@ export async function resolvePush(event,{store,server,now=Date.now}) {
       if (pusher.epoch!==credential.epoch || !Number.isSafeInteger(pusher.registered_at) || pusher.registered_at<=0
           || pusher.registered_at>message.origin_server_ts || pusher.data?.url!==elementGateway || pusher.data?.format!=='event_id_only'
           || typeof pusher.app_id!=='string' || typeof pusher.pushkey!=='string' || id!==slot(pusher.app_id,pusher.pushkey)) continue;
+      // Legacy registrations without a device binding must be renewed.
+      if (typeof pusher.device_id!=='string' || !/^[A-Za-z0-9_-]{1,64}$/.test(pusher.device_id)) continue;
+      const device = await store.get(`devices#${user}`,pusher.device_id);
+      if (!device || device.revoked_at!==undefined) continue;
       const ownership = object((await store.get('push-owners',id))?.json,[]);
       if (!Array.isArray(ownership) || !ownership.includes(user)) continue;
       planned.push({user,pusher_id:id,registration:pusher,event:{room_id:room,event_id:event},pusher:{kind:'http',app_id:pusher.app_id,pushkey:pusher.pushkey,data:pusher.data}});

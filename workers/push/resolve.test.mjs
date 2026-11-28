@@ -24,11 +24,12 @@ function fixture() {
   const message={event_id:event,sender,type:'m.room.encrypted',origin_server_ts:2000,content:{ciphertext:'fixture only'}};
   const updateMessage=value=>set(roomPk,`event#${String(seq).padStart(20,'0')}`,{json:JSON.stringify({...message,...value})});
   updateMessage({});
-  const pusher={app_id:app,pushkey:token,epoch:'original',registered_at:1000,data:{url:elementGateway,format:'event_id_only'}};
+  const pusher={app_id:app,pushkey:token,epoch:'original',device_id:'phone',registered_at:1000,data:{url:elementGateway,format:'event_id_only'}};
   for (const user of ['alice','bob','charlie']) {
     set('roster',user,{activation:'valid'});
     set('credential',user,{activation:'valid',epoch:'original'});
     set(`rooms#${user}`,room,{membership:'join'});
+    set(`devices#${user}`,'phone',{sk:'phone'});
     data(`pushers#${user}`,{[id]:pusher});
   }
   set('push-owners',id,{json:JSON.stringify(['alice','bob'])});
@@ -82,6 +83,8 @@ test('an enabled mute suppresses only its own room and account',async()=>{
 
 test('stale credentials, newly enrolled pushers and missing ownership are not used',async()=>{
   for (const change of [
+    f=>f.set('devices#bob','phone',{revoked_at:2001}),
+    f=>f.data('pushers#bob',{[id]:{...f.pusher,device_id:undefined}}),
     f=>f.set('credential','bob',{activation:'valid',epoch:'reissued'}),
     f=>f.set('push-outbox',event,{room_id:room,seq,expires:3}),
     f=>f.data('pushers#bob',{[id]:{...f.pusher,registered_at:2001}}),
