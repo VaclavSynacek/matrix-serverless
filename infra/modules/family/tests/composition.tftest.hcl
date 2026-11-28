@@ -48,6 +48,11 @@ run "managed_family_plan" {
   }
 
   assert {
+    condition     = output.push_failure_monitor == null
+    error_message = "Push monitoring must not exist when push is disabled."
+  }
+
+  assert {
     condition     = length(aws_route53_record.matrix) == 0
     error_message = "DNS must remain unmanaged unless a hosted-zone ID was supplied."
   }
@@ -81,6 +86,10 @@ run "push_worker_plan" {
       aws_lambdaweb_function_revision.matrix.service_config[0].environment_variables.MATRIX_PUSH_GATEWAY_URL == "https://matrix.org/_matrix/push/v1/notify"
     )
     error_message = "The optional worker must enable the outbox and the exact Element gateway."
+  }
+  assert {
+    condition     = output.push_failure_monitor.alarm_name == "${var.name}-push-dead-letter"
+    error_message = "Push deployments must expose the dead-letter queue monitor."
   }
 }
 

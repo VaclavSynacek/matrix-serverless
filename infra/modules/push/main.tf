@@ -10,6 +10,11 @@ variable "table_name" { type = string }
 variable "table_arn" { type = string }
 variable "stream_arn" { type = string }
 variable "server" { type = string }
+variable "alarm_topic_arn" {
+  description = "Optional existing SNS topic for push failure alarms. No topic or subscription is created."
+  type        = string
+  default     = null
+}
 
 resource "aws_sqs_queue" "dead" {
   name                      = "${var.name}-push-failures"
@@ -99,6 +104,30 @@ resource "aws_lambda_event_source_mapping" "delivery" {
   function_name           = aws_lambda_function.worker["consume"].arn
   batch_size              = 1
   function_response_types = ["ReportBatchItemFailures"]
+}
+
+# Partial batch failures do not necessarily increment Lambda Errors.
+# Alarm on the dead-letter backlog shared by the stream and delivery paths.
+resource "aws_cloudwatch_metric_alarm" "dead_letter" {
+  alarm_name          = "${var.name}-push-dead-letter"
+  alarm_description   = "Matrix push jobs exhausted their retries. Inspect the failed queue before replaying or deleting messages."
+  namespace           = "AWS/SQS"
+  metric_name         = "ApproximateNumberOfMessagesVisible"
+  dimensions          = { QueueName = aws_sqs_queue.dead.name }
+  statistic           = "Maximum"
+  period              = 60
+  evaluation_periods  = 1
+  threshold           = 1
+  comparison_operator = "GreaterThanOrEqualToThreshold"
+  treat_missing_data  = "notBreaching"
+  alarm_actions       = var.alarm_topic_arn == null ? [] : [var.alarm_topic_arn]
+}
+
+output "failure_monitor" {
+  value = {
+    queue_url  = aws_sqs_queue.dead.url
+    alarm_name = aws_cloudwatch_metric_alarm.dead_letter.alarm_name
+  }
 }
 
 output "enabled" {

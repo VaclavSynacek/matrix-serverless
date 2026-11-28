@@ -49,6 +49,12 @@ variable "advertise_simplified_sliding_sync" {
   default     = false
 }
 
+variable "push_alarm_topic_arn" {
+  description = "Optional existing SNS topic for push dead-letter alarms."
+  type        = string
+  default     = null
+}
+
 variable "push_archive" {
   description = "Optional worker ZIP from scripts/package-push-worker.sh. Enables the Element gateway only; do not enable before a delivery rehearsal."
   type        = string
@@ -111,14 +117,15 @@ module "artifact" {
 }
 
 module "push" {
-  count      = var.push_archive == null ? 0 : 1
-  source     = "../push"
-  name       = var.name
-  archive    = var.push_archive
-  table_name = module.storage.table.name
-  table_arn  = module.storage.table.arn
-  stream_arn = module.storage.table.stream_arn
-  server     = var.hostname
+  count           = var.push_archive == null ? 0 : 1
+  source          = "../push"
+  name            = var.name
+  archive         = var.push_archive
+  table_name      = module.storage.table.name
+  table_arn       = module.storage.table.arn
+  stream_arn      = module.storage.table.stream_arn
+  server          = var.hostname
+  alarm_topic_arn = var.push_alarm_topic_arn
 }
 
 resource "aws_lambdaweb_function" "matrix" { function_name = var.name }
@@ -187,6 +194,10 @@ resource "aws_route53_record" "matrix" {
     zone_id                = module.edge.distribution.hosted_zone_id
     evaluate_target_health = false
   }
+}
+
+output "push_failure_monitor" {
+  value = one(module.push[*].failure_monitor)
 }
 
 output "public_url" {

@@ -29,6 +29,12 @@ variable "push_archive" {
   default     = null
 }
 
+variable "push_alarm_topic_arn" {
+  description = "Optional existing SNS topic for push dead-letter alarms."
+  type        = string
+  default     = null
+}
+
 module "family" {
   source                            = "../../modules/family"
   name                              = var.name
@@ -38,9 +44,11 @@ module "family" {
   route53_zone_id                   = var.route53_zone_id
   users                             = var.users
   push_archive                      = var.push_archive
+  push_alarm_topic_arn              = var.push_alarm_topic_arn
   advertise_simplified_sliding_sync = var.advertise_simplified_sliding_sync
 }
 
+output "push_failure_monitor" { value = module.family.push_failure_monitor }
 output "public_url" { value = module.family.public_url }
 output "dns_target" { value = module.family.dns_target }
 output "table_name" { value = module.family.table_name }
