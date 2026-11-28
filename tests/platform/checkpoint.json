@@ -10,8 +10,7 @@
     "A correlated AppSync IAM publish woke 100 waits spanning two execution environments after readiness. Earlier cold-subscription wake attempts did not wake all waiters.",
     "CloudFront preserved Bearer and X-Matrix authorization, escaped request target, HTTP method and JSON body. Unsigned direct origin requests returned 403.",
     "50 MiB upload used ten S3 multipart parts and downloaded with matching checksum; one byte over limit returned HTTP 413. This is not evidence that duplex HTTP echo works.",
-    "CloudFront resources were imported after an interrupted apply; staging revision rollback and a clean plan were observed.",
-    "Temporary ARM builder and its supporting resources were destroyed through OpenTofu. The serverless probe stack remains deployed."
+    "CloudFront resources were imported after an interrupted apply; staging revision rollback and a clean plan were observed."
   ],
   "not_verified": [
     "60-second idle/heartbeat test timed out on its first sample; investigate the 60-second CloudFront origin read timeout before retesting.",
@@ -22,7 +21,7 @@
   ],
   "local_checks": [
     "cargo test --locked -p matrix-native: three passed",
-    "tofu fmt -check and tofu validate: builder, g0 and lifecycle passed with local build artifacts present",
+    "tofu fmt -check and tofu validate: g0 and lifecycle passed with local build artifacts present",
     "SyTest --help and Complement compilation passed; see tests/conformance/inventory.json"
   ],
   "review_note": "Do not deploy the platform probes as production routes. Review source and lock files only; local artifacts, plans, state, caches and client session data are ignored."

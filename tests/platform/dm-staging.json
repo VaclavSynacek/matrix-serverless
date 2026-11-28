@@ -9,8 +9,7 @@
     "OpenTofu switched the endpoint to the new revision at 100% traffic. The post-rollout plan returned no changes.",
     "The staging HTTPS smoke test passed authentication, two-way send/sync and concurrent retry idempotency.",
     "The same pre-rollout access token and sync cursor retrieved a committed event after rollout. History also returned that event exactly once.",
-    "Unmodified matrix-commander-rs 0.13.0 logged in and exchanged messages both ways over staging HTTPS.",
-    "OpenTofu destroyed the temporary ARM builder stack."
+    "Unmodified matrix-commander-rs 0.13.0 logged in and exchanged messages both ways over staging HTTPS."
   ],
   "not_claimed": ["E2EE", "Matrix conformance suite results", "Production acceptance", "Separate forced environment-termination test beyond revision replacement"]
 }

@@ -3,7 +3,7 @@
   "region": "eu-central-1",
   "server_source_commit": "c1b344b949b5c2c28832b65312e5e7e35f15151d",
   "verified": {
-    "arm64_native_listener": "Five concurrent 30-second holds did not block health requests in the builder smoke test.",
+    "arm64_native_listener": "Five concurrent 30-second holds did not block health requests in the native listener smoke test.",
     "edge": "CloudFront health returned 200; unauthenticated direct-origin health returned 403.",
     "client": "Unmodified matrix-commander-rs 0.13.0 exchanged encrypted messages in both directions in a newly created invite-only room. Raw sync returned ciphertext and plaintext sends were rejected.",
     "media": "6 MiB and 50 MiB uploads; modern and authenticated legacy downloads matched ciphertext and decrypted checksums. Legacy anonymous and invalid-bearer requests failed. The oversized upload was rejected.",
