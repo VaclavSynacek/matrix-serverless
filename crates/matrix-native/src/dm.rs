@@ -349,11 +349,19 @@ fn room_state(app: &App) -> Vec<Value> {
     }
     events
 }
+async fn authorized_room_state(app: &App, headers: &HeaderMap, room: &str) -> Result<Vec<Value>> {
+    let session = app.auth(headers).await?;
+    let (_,experimental) = rooms::authorized_partition(app,&session,room).await?;
+    let events = if experimental { rooms::state(app,&session,room).await? } else { room_state(app) };
+    // Match history and membership reads: revalidate after gathering state so
+    // a concurrent device revocation or room removal can deny the response.
+    app.auth(headers).await?;
+    if experimental { rooms::authorized_partition(app,&session,room).await?; }
+    Ok(events)
+}
+
 async fn state_all(State(app): State<Arc<App>>, headers: HeaderMap, Path(room): Path<String>) -> Result<Json<Value>> {
-    let session = app.auth(&headers).await?;
-    let (_,experimental) = rooms::authorized_partition(&app,&session,&room).await?;
-    let events = if experimental { rooms::state(&app,&session,&room).await? } else { room_state(&app) };
-    Ok(Json(json!(events)))
+    Ok(Json(json!(authorized_room_state(&app,&headers,&room).await?)))
 }
 
 #[derive(Deserialize)]
@@ -401,23 +409,19 @@ async fn joined_members(State(app): State<Arc<App>>,headers: HeaderMap,Path(room
     Ok(Json(json!({"joined":joined})))
 }
 
-async fn state_content(app: &App, session: &Session,room: &str,kind: &str, key: &str) -> Result<Json<Value>> {
-    let (_,experimental) = rooms::authorized_partition(app,session,room).await?;
-    let events = if experimental { rooms::state(app,session,room).await? } else { room_state(app) };
-    events.into_iter()
+async fn state_content(app: &App, headers: &HeaderMap,room: &str,kind: &str, key: &str) -> Result<Json<Value>> {
+    authorized_room_state(app,headers,room).await?.into_iter()
         .find(|event| event["type"] == kind && event["state_key"] == key)
         .map(|event| Json(event["content"].clone()))
         .ok_or(Error(StatusCode::NOT_FOUND,"M_NOT_FOUND","Room state event does not exist"))
 }
 
 async fn state_default(State(app): State<Arc<App>>, headers: HeaderMap, Path((room, kind)): Path<(String,String)>) -> Result<Json<Value>> {
-    let session = app.auth(&headers).await?;
-    state_content(&app,&session,&room,&kind,"").await
+    state_content(&app,&headers,&room,&kind,"").await
 }
 
 async fn state_keyed(State(app): State<Arc<App>>, headers: HeaderMap, Path((room, kind, key)): Path<(String,String,String)>) -> Result<Json<Value>> {
-    let session = app.auth(&headers).await?;
-    state_content(&app,&session,&room,&kind,&key).await
+    state_content(&app,&headers,&room,&kind,&key).await
 }
 
 async fn sync(State(app): State<Arc<App>>, headers: HeaderMap, Query(query): Query<SyncQuery>) -> Result<Json<Value>> {

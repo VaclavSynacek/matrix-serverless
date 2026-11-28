@@ -985,6 +985,10 @@ try {
       await request(historicalMembers,{token:alice,status:400});
       await request(historicalMembers,{token:current,status:403});
       await request(`${path}/joined_members`,{token:current,status:403});
+      const stateAliases=['/state','/state/m.room.encryption','/state/m.room.member/%40bob%3Alocalhost'];
+      for (const prefix of [api,'/_matrix/client/r0']) {
+        for (const suffix of stateAliases) await request(path+suffix,{prefix,token:current,status:403});
+      }
       const combined = await request(`${path}/members?membership=leave&not_membership=leave`,{token:bob});
       assert.equal(combined.chunk.length,3);
       console.log('PASS: current joined roster and signed historical membership respect room access');
@@ -1005,6 +1009,8 @@ try {
       await action(alice,'unban','@charlie:localhost');
       await invite(alice,'@charlie:localhost');
       await join(current);
+      for (const suffix of stateAliases) await request(path+suffix,{token:current});
+      console.log('PASS: private room state aliases deny a kicked member and allow state again only after rejoin');
       const missedRejoin = await slide(current,listedJoin.pos,200,listed);
       assert.equal(missedRejoin.rooms[newRoom].initial,true,'a missed leave/rejoin must replace the old projection');
       assert.equal(missedRejoin.rooms[newRoom].num_live,0);
