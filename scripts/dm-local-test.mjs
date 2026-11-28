@@ -1464,8 +1464,14 @@ try {
     }
     const lostPath = `/devices/${encodeURIComponent(lost.device_id)}`;
     const revoke = (token,body,status) => request(lostPath,{method:'DELETE',token,body,status});
-    const prompt = await revoke(current,{},401);
+    const prompt = await revoke(current,undefined,401);
+    assert.deepEqual(prompt.flows,[{stages:['m.login.password']}]);
+    const emptyJson=await fetch(`${base}${api}${lostPath}`,{method:'DELETE',headers:{authorization:`Bearer ${current}`,'content-type':'application/json'},signal:AbortSignal.timeout(10000)});
+    assert.equal(emptyJson.status,401);
+    assert.deepEqual((await emptyJson.json()).flows,prompt.flows);
     const deletion = {type:'m.login.password',identifier:{type:'m.id.user',user:'charlie'},password:newPassword,session:prompt.session};
+    const sessionless=await revoke(current,{auth:{...deletion,session:undefined}},401);
+    assert.equal(sessionless.errcode,'M_FORBIDDEN');
     await revoke(lost.access_token,{auth:deletion},401);
     await revoke(current,{auth:{...deletion,password:'wrong'}},401);
     await revoke(current,{auth:deletion},200);

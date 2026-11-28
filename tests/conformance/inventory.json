@@ -15,18 +15,22 @@
     "complement_sync_filters": {"suite":"tests/csapi TestSyncFilter","environment":"local Linux Docker fixture with DynamoDB Local","passed":2,"failed":0,"scope":"Saved timeline-limit filters; broader filter selectors are not implemented."},
     "complement_key_backup": {"suite":"tests/csapi TestE2EKeyBackupReplaceRoomKeyRules","environment":"local Linux Docker fixture with DynamoDB Local","passed":2,"failed":0,"scope":"Replacement preference only; real-client recovery is not verified."},
     "complement_account_data": {"suite":"tests/csapi TestAddAccountData","environment":"local Linux Docker fixture with DynamoDB Local","passed":2,"failed":0},
-    "complement_invite": {"suite":"tests/csapi TestRoomsInvite (all subtests executed)","environment":"local Linux Docker fixture with DynamoDB Local","passed":8,"failed":0,"initial_failure":"Creator re-invite timed out because sync omitted the earlier invitation after the invitee joined. Atomic membership-event history and bounded local power delegation resolved the scenario."}
+    "complement_invite": {"suite":"tests/csapi TestRoomsInvite (all subtests executed)","environment":"local Linux Docker fixture with DynamoDB Local","passed":8,"failed":0,"initial_failure":"Creator re-invite timed out because sync omitted the earlier invitation after the invitee joined. Atomic membership-event history and bounded local power delegation resolved the scenario."},
+    "complement_devices": {"suite":"TestDeviceManagement", "command":"bash scripts/conformance-run complement-build && bash scripts/conformance-run complement-devices matrix-complement-local:dev", "environment":"local Docker fixture", "passed":5, "failed":2, "scope":"All GET and PUT subtests passed. Both DELETE subtests omit the issued UIA session and fail against the server's bound-session requirement. The empty DELETE now returns a password challenge; challenge-bound deletion has separate local and live CLI evidence."}
   },
   "blockers": {
-    "server": "Experimental encrypted room fixture; no broad protocol conformance claim",
+    "server": "Invite-only private family profile; no broad protocol conformance claim",
     "complement": ["Requires disposable homeserver Docker image, not remote URL", "EXPOSE 8008 HTTP and 8448 federation HTTPS", "Runtime SERVER_NAME, self-contained storage and repeatable startup", "Trust /complement/ca/ca.crt and use mounted CA to issue server certificates", "GET /_matrix/client/versions must return 200", "Docker API/socket access and mock-federation reachability"],
     "sytest": ["Default backend expects Synapse; use custom HomeserverFactory/Homeserver plugin for full serverless testing", "Manual backend supports only one server and cannot provide full multi-server federation suite", "Manual mode is mutating: do not point it at AWS without explicit approval", "Disposable accounts and isolated resettable storage required"]
   },
   "inventory": [
     {"area":"discovery/login", "apis":["GET /_matrix/client/versions", "GET/POST /_matrix/client/v3/login", "POST /_matrix/client/v3/register"]},
     {"area":"rooms/sync", "apis":["POST /createRoom", "POST /join/{roomIdOrAlias}", "PUT /rooms/{roomId}/send/{eventType}/{txnId}", "GET /sync", "room state, membership, history, filters, account data"]},
-    {"area":"encryption transport", "apis":["POST /keys/upload", "POST /keys/query", "POST /keys/claim", "PUT /sendToDevice/{eventType}/{txnId}", "devices, cross-signing, key backup"]},
-    {"area":"federation/media", "apis":["server signing keys", "signed federation transactions and joins", "authenticated media upload/download"]}
+    {"area":"devices", "apis":["GET /devices", "GET/PUT/DELETE /devices/{deviceId}"], "upstream":["Complement TestDeviceManagement", "SyTest tests/10apidoc/12device_management.pl"], "evidence":["tests/platform/device-revocation-staging.json"], "restriction":"Deletion requires the password UIA session issued by this server, bound to the caller and target device."},
+    {"area":"encryption transport", "apis":["POST /keys/upload", "POST /keys/query", "POST /keys/claim", "PUT /sendToDevice/{eventType}/{txnId}", "cross-signing, key backup"], "evidence":["tests/platform/family-copied-recovery-local.json"]},
+    {"area":"notifications", "apis":["GET /pushers", "POST /pushers/set", "GET /pushrules/", "PUT/DELETE /pushrules/global/room/{roomId}"], "evidence":["tests/platform/element-x-android-local.json"], "restriction":"One configured HTTPS gateway and a subset of room push rules."},
+    {"area":"media", "apis":["authenticated media upload/download"], "evidence":["tests/platform/dm-media-staging.json"]},
+    {"area":"federation", "status":"out of scope for the private family release", "apis":["server signing keys", "signed federation transactions and joins"]}
   ],
   "caveats": ["One SyTest version-discovery case, seven Complement login cases and all eight Complement invite cases and both Complement account-data cases passed; this is not broader conformance", "No blanket blacklist configured", "Closed registration requires test-only provisioning adapter; do not enable public production registration", "Complement and SyTest do not by themselves prove real-client encryption/decryption"]
 }

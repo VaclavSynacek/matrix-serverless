@@ -207,7 +207,7 @@ pub(super) async fn update_device(State(app): State<Arc<App>>,headers: HeaderMap
 #[derive(Deserialize)]
 pub(super) struct DeleteDevice { auth: Option<password::PasswordStage> }
 
-pub(super) async fn delete_device(State(app): State<Arc<App>>,headers: HeaderMap,Path(id): Path<String>,Json(body): Json<DeleteDevice>) -> Result<Response> {
+pub(super) async fn delete_device(State(app): State<Arc<App>>,headers: HeaderMap,Path(id): Path<String>,body: axum::body::Bytes) -> Result<Response> {
     let session = app.auth(&headers).await?;
     if !app.managed_users { return Err(Error(StatusCode::NOT_IMPLEMENTED,"M_UNRECOGNIZED","Device revocation requires a managed account")); }
     if id.is_empty() || id.len()>64 || !id.bytes().all(|b|b.is_ascii_alphanumeric() || b==b'-' || b==b'_') { return Err(invalid()); }
@@ -218,7 +218,8 @@ pub(super) async fn delete_device(State(app): State<Arc<App>>,headers: HeaderMap
     let credential = app.credential(&session.user).await?.ok_or_else(unknown_token)?;
     let hash = text(&credential,"password_hash").ok_or_else(unavailable)?;
     let scope = format!("delete-device:{id}:{}",digest(hash));
-    let Some(stage) = body.auth else { return Ok(password::challenge(&session,&scope,None)); };
+    let stage = if body.is_empty() { None } else { serde_json::from_slice::<DeleteDevice>(&body).map_err(|_|invalid())?.auth };
+    let Some(stage) = stage else { return Ok(password::challenge(&session,&scope,None)); };
     if !password::verify_stage(&app,&session,&scope,stage,hash.to_owned()).await? {
         return Ok(password::challenge(&session,&scope,Some("M_FORBIDDEN")));
     }

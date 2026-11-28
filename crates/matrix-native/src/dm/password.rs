@@ -15,6 +15,7 @@ fn yes() -> bool { true }
 pub(super) struct PasswordStage {
     #[serde(rename = "type")]
     kind: String,
+    #[serde(default)] // Missing session still fails validation against the issued challenge.
     session: String,
     identifier: Identifier,
     password: String,
