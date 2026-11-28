@@ -96,6 +96,12 @@ impl App {
         } else if !member(&user) { return Err(forbidden()); }
         Ok(Session { id, user, device, secret:field("cursor_secret")?, epoch:text(&row,"epoch").map(str::to_owned) })
     }
+    fn active_device_check(&self,user: &str,device: &str) -> Result<TransactWriteItem> {
+        let check = aws_sdk_dynamodb::types::ConditionCheck::builder().table_name(&self.table)
+            .set_key(Some(key(&format!("devices#{user}"),device)))
+            .condition_expression("attribute_not_exists(revoked_at)").build().map_err(|_|unavailable())?;
+        Ok(TransactWriteItem::builder().condition_check(check).build())
+    }
     async fn device_revoked(&self,user: &str,device: &str) -> Result<bool> {
         Ok(self.read(&format!("devices#{user}"),device).await?.is_some_and(|row| row.contains_key("revoked_at")))
     }
@@ -267,7 +273,8 @@ async fn send(State(app): State<Arc<App>>, headers: HeaderMap, Path((room, kind,
         let mut request = app.db().await.transact_write_items()
             .transact_items(TransactWriteItem::builder().update(update.build().map_err(|_| unavailable())?).build())
             .transact_items(TransactWriteItem::builder().put(put(event)?).build())
-            .transact_items(TransactWriteItem::builder().put(put(txn_row)?).build());
+            .transact_items(TransactWriteItem::builder().put(put(txn_row)?).build())
+            .transact_items(app.active_device_check(&session.user,&session.device)?);
         let mut thread_root = None;
         if experimental {
             let id = ruma_common::RoomId::parse(room.as_str()).map_err(|_|invalid())?;
@@ -317,8 +324,9 @@ async fn send(State(app): State<Arc<App>>, headers: HeaderMap, Path((room, kind,
             if let Some(job) = pushers::enqueue(&app,&room,&event_id,seq)? { request = request.transact_items(job); }
         }
         let result = request.transact_items(receipts::index_action_with_thread(&app,&partition,&event_id,seq,thread_root.as_deref())?).send().await;
-        if experimental && result.is_err() { rooms::authorized_partition(&app,&session,&room).await?; }
         if result.is_ok() { return Ok(Json(json!({"event_id":event_id}))); }
+        app.auth(&headers).await?;
+        if experimental { rooms::authorized_partition(&app,&session,&room).await?; }
         tokio::time::sleep(Duration::from_millis(20 * (attempt + 1))).await;
     }
     // A timed-out commit may have succeeded. Use the durable result, never a guessed success.

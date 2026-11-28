@@ -25,7 +25,7 @@ pub(super) async fn redact(State(app): State<Arc<App>>,headers: HeaderMap,Path((
         let permission = rooms::can_redact(&app,&partition,&session.user,original["sender"]==sender).await?;
         let event = json!({"type":"m.room.redaction","event_id":id,"sender":sender,"redacts":target,
             "content":body.reason.as_ref().map_or_else(||json!({}),|reason|json!({"reason":reason})),"origin_server_ts":now_ms()});
-        let mut actions = vec![permission,rooms::membership_check(&app,&room,&session.user)?];
+        let mut actions = vec![permission,rooms::membership_check(&app,&room,&session.user)?,app.active_device_check(&session.user,&session.device)?];
         let mut entry = key("txn",&txn_key);
         entry.insert("event_id".into(),string(&id));
         let put = Put::builder().table_name(&app.table).set_item(Some(entry)).condition_expression("attribute_not_exists(pk)")
@@ -54,6 +54,7 @@ pub(super) async fn redact(State(app): State<Arc<App>>,headers: HeaderMap,Path((
         if app.db().await.transact_write_items().set_transact_items(Some(actions)).send().await.is_ok() {
             return Ok(Json(json!({"event_id":id})));
         }
+        app.auth(&headers).await?;
         rooms::authorized_partition(&app,&session,room.as_str()).await?;
         tokio::time::sleep(Duration::from_millis(20*(attempt+1))).await;
     }

@@ -57,12 +57,9 @@ async fn replace(app: &App, user: &str, device: &str, old: Option<u64>, pool: &P
         Some(rev) => put.condition_expression("revision = :revision").expression_attribute_values(":revision",number(rev)),
         None => put.condition_expression("attribute_not_exists(pk)"),
     }.build().map_err(|_|unavailable())?;
-    let device_active = aws_sdk_dynamodb::types::ConditionCheck::builder().table_name(&app.table)
-        .set_key(Some(key(&format!("devices#{user}"),device)))
-        .condition_expression("attribute_not_exists(revoked_at)").build().map_err(|_|unavailable())?;
     let write = app.db().await.transact_write_items()
         .transact_items(TransactWriteItem::builder().put(put).build())
-        .transact_items(TransactWriteItem::builder().condition_check(device_active).build());
+        .transact_items(app.active_device_check(user,device)?);
     match write.send().await {
         Ok(_) => Ok(true),
         Err(err) if err.as_service_error().and_then(|e| match e {

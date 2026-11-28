@@ -134,10 +134,7 @@ pub(super) async fn send(State(app): State<Arc<App>>, headers: HeaderMap, Path((
         // A revocation racing a share forces the inbox write to retry. The
         // next attempt drops that device without starving active recipients.
         for (user,device) in active {
-            let check = aws_sdk_dynamodb::types::ConditionCheck::builder().table_name(&app.table)
-                .set_key(Some(key(&format!("devices#{user}"),device)))
-                .condition_expression("attribute_not_exists(revoked_at)").build().map_err(|_|unavailable())?;
-            actions.push(TransactWriteItem::builder().condition_check(check).build());
+            actions.push(app.active_device_check(user,device)?);
         }
         if app.db().await.transact_write_items().set_transact_items(Some(actions)).send().await.is_ok() { return Ok(Json(json!({}))); }
         tokio::time::sleep(Duration::from_millis(20 * (attempt+1))).await;
