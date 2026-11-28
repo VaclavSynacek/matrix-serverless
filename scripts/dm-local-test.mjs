@@ -970,6 +970,9 @@ try {
       const roster = () => request(`${path}/joined_members`,{token:bob});
       assert.deepEqual(Object.keys((await roster()).joined).sort(),['@alice:localhost','@bob:localhost','@charlie:localhost']);
       await action(alice,'kick','@charlie:localhost');
+      const classicAfterKick = await request(`/sync?since=${encodeURIComponent(beforeKick)}`,{token:bob});
+      assert.deepEqual(classicAfterKick.device_lists.left,['@charlie:localhost']);
+      assert.deepEqual((await request(`/sync?since=${encodeURIComponent(classicAfterKick.next_batch)}`,{token:bob})).device_lists.left,[]);
       const cryptoAfterKick = await cryptoSlide(current,cryptoBeforeKick.extensions.to_device.next_batch,cryptoBeforeKick.pos);
       assert.deepEqual(cryptoAfterKick.extensions.e2ee.device_lists.left.sort(),['@alice:localhost','@bob:localhost']);
       assert.deepEqual(cryptoAfterKick.extensions.e2ee.device_lists.changed,['@charlie:localhost']);
@@ -1011,6 +1014,10 @@ try {
       await join(current);
       for (const suffix of stateAliases) await request(path+suffix,{token:current});
       console.log('PASS: private room state aliases deny a kicked member and allow state again only after rejoin');
+      const classicAfterRejoin=await request(`/sync?since=${encodeURIComponent(classicAfterKick.next_batch)}`,{token:bob});
+      assert.ok(classicAfterRejoin.device_lists.changed.includes('@charlie:localhost'));
+      assert.deepEqual(classicAfterRejoin.device_lists.left,[]);
+      console.log('PASS: Classic Sync reports lost and rejoined device peers without replay');
       const missedRejoin = await slide(current,listedJoin.pos,200,listed);
       assert.equal(missedRejoin.rooms[newRoom].initial,true,'a missed leave/rejoin must replace the old projection');
       assert.equal(missedRejoin.rooms[newRoom].num_live,0);

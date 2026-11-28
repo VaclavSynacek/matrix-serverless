@@ -506,18 +506,29 @@ async fn sync_once(app: &App,session: &Session,headers: &HeaderMap,query: &SyncQ
     let mut typing_next = typing::sync(app,session,&typing_prior,&positions,fixture_member,&mut joined).await?;
     invited.retain(|_,entry|entry["invite_state"]["events"].as_array().is_some_and(|state|data.allows_invite(state)));
     rooms::changed_memberships(&mut invited,&mut left,&typing_prior,&mut typing_next,full);
+    let directory_changed = directory_head > directory_since || positions.keys().any(|room| !prior.contains_key(room));
+    let (changed,device_left) = if app.experimental_rooms {
+        // The global directory generation tracks key writes. Membership loss
+        // and roster suspension can change the peer set without a key write.
+        let key = typing::marker("classic-sync:device-peers");
+        let peers = rooms::key_peers(app,&session.user).await?;
+        let previous = typing_prior.get(&key).map(|value|value.split(',').collect::<std::collections::BTreeSet<_>>());
+        let changed = peers.iter().filter(|user|directory_changed || previous.as_ref().is_none_or(|prior|!prior.contains(user.as_str())))
+            .map(|user|app.user_id(user)).collect::<Vec<_>>();
+        let device_left = previous.into_iter().flatten().filter(|user|!peers.contains(*user)).map(|user|app.user_id(user)).collect::<Vec<_>>();
+        typing_next.insert(key,peers.into_iter().collect::<Vec<_>>().join(","));
+        (changed,device_left)
+    } else {
+        let changed = if directory_changed { rooms::key_peers(app,&session.user).await?.iter().map(|user|app.user_id(user)).collect() } else { vec![] };
+        (changed,vec![])
+    };
     app.auth(headers).await?;
     // Store all inbox entries in the disposable fixture. Only a client that
     // received the response can advance its signed position. No TTL or garbage collection.
     let cursor = format!("{}~{}~{}~{}~{}~{}",session.cursor(cursor_kind,head),session.cursor("inbox",inbox_end),session.cursor("directory",directory_head),rooms::encode(session,&positions)?,session.cursor("account-data",data.seq),typing::encode(session,&typing_next)?);
     let mut account_data = data.add_to_sync(data_since,&mut joined,|room|positions.contains_key(room) || (fixture_member && room==app.room_id()));
     if initial { add_default_push_rules(app,session,&mut account_data)?; }
-    // For two users a single directory generation suffices: invalidate both
-    // cached key lists rather than retaining a change log.
-    let changed = if directory_head > directory_since || positions.keys().any(|room| !prior.contains_key(room)) {
-        rooms::key_peers(app,&session.user).await?.iter().map(|user| app.user_id(user)).collect::<Vec<_>>()
-    } else { vec![] };
-    Ok(Json(json!({"next_batch":cursor,"rooms":{"join":joined,"invite":invited,"leave":left},"account_data":account_data,"to_device":{"events":events},"device_lists":{"changed":changed,"left":[]},"device_one_time_keys_count":{"signed_curve25519":count},"device_unused_fallback_key_types":unused_fallback})))
+    Ok(Json(json!({"next_batch":cursor,"rooms":{"join":joined,"invite":invited,"leave":left},"account_data":account_data,"to_device":{"events":events},"device_lists":{"changed":changed,"left":device_left},"device_one_time_keys_count":{"signed_curve25519":count},"device_unused_fallback_key_types":unused_fallback})))
 }
 
 fn add_default_push_rules(app: &App,session: &Session,data: &mut Value) -> Result<()> {
