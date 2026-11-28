@@ -2,8 +2,9 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
 
-const [mode, origin, profiles, scenario] = process.argv.slice(2);
-assert.ok(scenario===undefined || scenario==='--managed');
+const [mode, origin, profiles, scenario, leg='revision-continuity', extra] = process.argv.slice(2);
+assert.ok(!extra && (scenario===undefined || scenario==='--managed'));
+assert.match(leg,/^[a-z][a-z0-9-]{0,63}$/,'Use one simple checkpoint name per switch');
 const managed = scenario==='--managed';
 const url = new URL(origin);
 assert.equal(url.protocol, 'https:');
@@ -11,9 +12,9 @@ assert.ok(url.hostname.endsWith('.cloudfront.net'));
 const fixture = `!dm-fixture:${url.hostname}`;
 const roomPath = room => `/rooms/${encodeURIComponent(room)}`;
 const users = managed ? ['charlie','delta'] : ['alice','bob'];
-const checkpoint = `${profiles}/revision-continuity.json`;
-async function call(path, { token, method = 'GET', body } = {}) {
-  const response = await fetch(`${url.origin}/_matrix/client/v3${path}`, {
+const checkpoint = `${profiles}/${leg}.json`;
+async function call(path, { token, method = 'GET', body, prefix='/_matrix/client/v3' } = {}) {
+  const response = await fetch(`${url.origin}${prefix}${path}`, {
     method, redirect: 'error', signal: AbortSignal.timeout(15000),
     headers: { ...(token && { authorization: `Bearer ${token}` }), ...(body && { 'content-type': 'application/json' }) },
     body: body && JSON.stringify(body),
@@ -26,6 +27,11 @@ async function login(user) {
   const response = await call('/login', {method:'POST', body:{type:'m.login.password', identifier:{type:'m.id.user',user},password}});
   return response.access_token;
 }
+async function slide(token,room,pos) {
+  const query=pos ? `?pos=${encodeURIComponent(pos)}` : '';
+  return call(`/org.matrix.simplified_msc3575/sync${query}`,{prefix:'/_matrix/client/unstable',method:'POST',token,
+    body:{conn_id:'revision-check',room_subscriptions:{[room]:{timeline_limit:10,required_state:[['m.room.encryption','']]}},extensions:{e2ee:{enabled:true}}}});
+}
 if (mode === 'before') {
   const [sender,receiver] = await Promise.all(users.map(login));
   let room = fixture;
@@ -34,13 +40,15 @@ if (mode === 'before') {
     await call(`/join/${encodeURIComponent(room)}`,{method:'POST',token:receiver,body:{}});
   }
   const { next_batch: cursor } = await call('/sync', { token: receiver });
+  const slidingCursor = managed ? (await slide(receiver,room)).pos : undefined;
+  if (managed) assert.ok(slidingCursor,'Expected a signed Sliding Sync position');
   const txn = randomUUID();
   // This checks persistence of opaque ciphertext. Real Megolm is tested by the upstream CLI.
   const kind = managed ? 'm.room.encrypted' : 'm.room.message';
   const marker = managed ? txn : `Revision continuity test ${txn}`;
   const body = managed ? {algorithm:'m.megolm.v1.aes-sha2',session_id:'rollout-test',ciphertext:marker} : {msgtype:'m.text',body:marker};
   const { event_id: eventId } = await call(`${roomPath(room)}/send/${kind}/${txn}`, {token:sender,method:'PUT',body});
-  await writeFile(checkpoint, JSON.stringify({origin:url.origin,receiver,cursor,marker,eventId,room,managed}), {mode:0o600,flag:'wx'});
+  await writeFile(checkpoint, JSON.stringify({origin:url.origin,receiver,cursor,slidingCursor,marker,eventId,room,managed}), {mode:0o600,flag:'wx'});
   console.log('Captured a pre-rollout session, cursor and committed test message.');
 } else if (mode === 'after') {
   const saved = JSON.parse(await readFile(checkpoint, 'utf8'));
@@ -53,8 +61,21 @@ if (mode === 'before') {
   const sync = await call(`/sync?since=${encodeURIComponent(saved.cursor)}`, {token});
   const history = await call(`${roomPath(room)}/messages?dir=b&limit=50`, {token});
   const field = managed ? 'ciphertext' : 'body';
-  for (const events of [sync.rooms.join[room].timeline.events,history.chunk]) {
-    assert.equal(events.filter(e => e.event_id===saved.eventId && e.content[field]===saved.marker).length,1);
+  const timelines=[sync.rooms.join[room].timeline.events,history.chunk];
+  if (managed) {
+    assert.ok(saved.slidingCursor,'Managed continuity requires a fresh checkpoint with both sync cursors');
+    const resumed=await slide(token,room,saved.slidingCursor);
+    timelines.push(resumed.rooms[room].timeline);
+    assert.ok(resumed.pos && resumed.pos!==saved.slidingCursor,'Sliding Sync must advance');
+    const settled=await slide(token,room,resumed.pos);
+    assert.ok(!settled.rooms[room]?.timeline?.some(event=>event.event_id===saved.eventId),'Sliding Sync must not replay a consumed event');
   }
-  console.log('PASS: pre-rollout login token, sync cursor and committed message survived the revision switch');
+  for (const events of timelines) {
+    const matches=events.filter(event=>event.event_id===saved.eventId);
+    assert.equal(matches.length,1);
+    assert.equal(matches[0].content[field],saved.marker);
+  }
+  const settled=await call(`/sync?since=${encodeURIComponent(sync.next_batch)}`,{token});
+  assert.ok(!settled.rooms.join[room]?.timeline?.events?.some(event=>event.event_id===saved.eventId),'Classic sync must not replay a consumed event');
+  console.log(`PASS: pre-rollout login token, ${saved.slidingCursor?'classic and Sliding Sync cursors':'classic sync cursor'}, and committed message survived the revision switch without replay`);
 } else throw Error('Specify before or after');
