@@ -1425,6 +1425,19 @@ try {
       assert.ok(noFixture.rooms.join[newRoom]);
       await request(`${roomPath}/messages?dir=b`,{token:bob,status:403});
       console.log('PASS: managed homeservers can disable the built-in test room without disabling private rooms');
+      const registration={username:'unprovisioned-fixture',password:passwords.alice,auth:{type:'m.login.dummy'}};
+      for (const prefix of [api,'/_matrix/client/r0']) {
+        for (const kind of ['user','guest']) {
+          const denied=await request(`/register?kind=${kind}`,{prefix,method:'POST',body:registration,status:403});
+          assert.equal(denied.errcode,'M_FORBIDDEN');
+        }
+      }
+      assert.equal((await request('/register',{method:'POST',token:bob,body:registration,status:403})).errcode,'M_FORBIDDEN');
+      await login(registration.username,registration.password,403);
+      for (const [prefix,path] of [['/_matrix/federation/v1','/version'],['/_matrix/key/v2','/server'],['/.well-known/matrix','/server'],[api,'/publicRooms']]) {
+        assert.equal((await request(path,{prefix,status:404})).errcode,'M_UNRECOGNIZED');
+      }
+      console.log('PASS: managed homeserver rejects signup and guests and exposes no public directory or federation discovery');
       const probeDir = mkdtempSync(resolve('artifacts/restore-check-'));
       try {
         const copy = `${table}-restore-check`;

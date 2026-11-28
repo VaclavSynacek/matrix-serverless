@@ -24,7 +24,7 @@
     "sytest": ["Default backend expects Synapse; use custom HomeserverFactory/Homeserver plugin for full serverless testing", "Manual backend supports only one server and cannot provide full multi-server federation suite", "Manual mode is mutating: do not point it at AWS without explicit approval", "Disposable accounts and isolated resettable storage required"]
   },
   "inventory": [
-    {"area":"discovery/login", "apis":["GET /_matrix/client/versions", "GET/POST /_matrix/client/v3/login", "POST /_matrix/client/v3/register"]},
+    {"area":"discovery/login", "apis":["GET /_matrix/client/versions", "GET/POST /_matrix/client/v3/login", "POST /_matrix/client/v3/register"], "restriction":"Production user and guest registration always return M_FORBIDDEN; upstream signup is provided only by the disposable Complement adapter."},
     {"area":"rooms/sync", "apis":["POST /createRoom", "POST /join/{roomIdOrAlias}", "PUT /rooms/{roomId}/send/{eventType}/{txnId}", "GET /sync", "room state, membership, history, filters, account data"]},
     {"area":"devices", "apis":["GET /devices", "GET/PUT/DELETE /devices/{deviceId}", "POST /delete_devices"], "upstream":["Complement TestDeviceManagement", "SyTest tests/10apidoc/12device_management.pl"], "evidence":["tests/platform/device-revocation-staging.json"], "restriction":"Deletion requires the password UIA session issued by this server, bound to the caller and exact target device set. Bulk revocation accepts at most 64 IDs per request."},
     {"area":"encryption transport", "apis":["POST /keys/upload", "POST /keys/query", "POST /keys/claim", "PUT /sendToDevice/{eventType}/{txnId}", "cross-signing, key backup"], "evidence":["tests/platform/family-copied-recovery-local.json"]},

@@ -705,6 +705,8 @@ pub(crate) fn router(table: String, server: String) -> Router {
     let state_route = if experimental_rooms { get(state_default).put(rooms::put_state) } else { get(state_default) };
     let api = device_keys::routes().merge(backup::routes())
         .route("/login", get(|| async { Json(json!({"flows":[{"type":"m.login.password"}]})) }).post(login))
+        // Managed accounts are issued out of band, never through client UIA.
+        .route("/register", axum::routing::post(|| async { Error(StatusCode::FORBIDDEN,"M_FORBIDDEN","Registration is disabled") }))
         .route("/account/whoami", get(whoami))
         .route("/capabilities",get(accounts::capabilities))
         .route("/account/password", axum::routing::post(password::change))
