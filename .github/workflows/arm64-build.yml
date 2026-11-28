@@ -1,0 +1,47 @@
+name: Build ARM64 runtime
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: arm64-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Build and test in Amazon Linux 2023
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = aarch64
+          out="$RUNNER_TEMP/matrix-arm64"
+          mkdir -p "$out"
+          docker run --rm --platform linux/arm64 \
+            --mount "type=bind,source=$GITHUB_WORKSPACE,target=/source,readonly" \
+            --mount "type=bind,source=$out,target=/out" \
+            public.ecr.aws/amazonlinux/amazonlinux@sha256:504fd41568f4ed666afebf92a34bc2fbca3e5858645c1485bbe0c07c3776605b \
+            bash /source/scripts/build-linux-arm64.sh "$GITHUB_SHA"
+          (cd "$out" && sha256sum --check SHA256SUMS)
+      - name: Upload checked deployment ZIPs
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: matrix-linux-arm64-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/matrix-arm64/matrix-native.zip
+            ${{ runner.temp }}/matrix-arm64/matrix-push-worker.zip
+            ${{ runner.temp }}/matrix-arm64/SHA256SUMS
+            ${{ runner.temp }}/matrix-arm64/source-commit.txt
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
