@@ -153,10 +153,10 @@ async fn query(State(app): State<Arc<App>>, headers: HeaderMap, Json(body): Json
         let device_profiles = format!("devices#{user}");
         for row in &rows {
             let id = text(row,"sk").ok_or_else(unavailable)?;
-            if app.device_revoked(user,id).await? { continue; }
             let mut value = serde_json::from_str(text(row,"json").ok_or_else(unavailable)?).map_err(|_| unavailable())?;
             signatures::add_device(&app,user,id,&mut value,&identity).await?;
             if let Some(device) = app.read(&device_profiles,id).await? {
+                if device.contains_key("revoked_at") { continue; }
                 if let Some(name) = text(&device,"display_name") {
                     value["unsigned"]["device_display_name"] = json!(name);
                 }
@@ -173,6 +173,15 @@ async fn query(State(app): State<Arc<App>>, headers: HeaderMap, Json(body): Json
         }
         response.insert(user_id, Value::Object(devices));
     }
+    // Gathering signed keys can span multiple storage reads. Recheck shared
+    // room access before returning any peer material, including cross-signing.
+    if !response.is_empty() {
+        let live = rooms::key_peers(&app,&session.user).await?.iter().map(|user|app.user_id(user)).collect::<std::collections::BTreeSet<_>>();
+        for keys in [&mut response,&mut masters,&mut self_signing,&mut user_signing] {
+            keys.retain(|user,_|live.contains(user));
+        }
+    }
+    app.auth(&headers).await?;
     Ok(Json(json!({"device_keys":response,"failures":{},"master_keys":masters,"self_signing_keys":self_signing,"user_signing_keys":user_signing})))
 }
 

@@ -441,6 +441,8 @@ try {
     assert.equal(lostHead(),before);
     const keys=await request('/keys/query',{method:'POST',token:alice,body:{device_keys:{'@bob:localhost':[]}}});
     assert.deepEqual(Object.keys(keys.device_keys['@bob:localhost']),[bobDevice]);
+    const explicitKeys=await request('/keys/query',{method:'POST',token:alice,body:{device_keys:{'@bob:localhost':[bobSecondDevice,bobDevice]}}});
+    assert.deepEqual(Object.keys(explicitKeys.device_keys['@bob:localhost']),[bobDevice]);
     console.log('PASS: wildcard shares reach the active device without advancing the revoked inbox');
     const poolRevision=()=>JSON.parse(aws('get-item','--table-name',table,'--consistent-read','--key',JSON.stringify({pk:{S:'one-time#bob'},sk:{S:bobSecondDevice}}),'--projection-expression','revision')).Item.revision.N;
     const rev=poolRevision();
@@ -1593,7 +1595,10 @@ try {
       assert.deepEqual((await classic(suspendedClassic.next_batch)).device_lists.left,[]);
       assert.ok(!(await familySlide(suspendedSliding.pos)).extensions.e2ee.device_lists?.left?.length);
       await request('/sync',{token:sessions[0].token,status:401});
-      assert.deepEqual((await request('/keys/query',{method:'POST',token:current,body:{device_keys:{[invite[0]]:[]}}})).device_keys,{});
+      const mixedKeys=await request('/keys/query',{method:'POST',token:current,body:{device_keys:{[invite[0]]:[sessions[0].device],[invite[1]]:[]}}});
+      assert.deepEqual(Object.keys(mixedKeys.device_keys),[invite[1]]);
+      for (const kind of ['master_keys','self_signing_keys','user_signing_keys']) assert.ok(!Object.hasOwn(mixedKeys[kind],invite[0]));
+      await request('/keys/query',{method:'POST',token:sessions[0].token,body:{device_keys:{[invite[1]]:[]}},status:401});
       console.log('PASS: both sync modes retain a peer across shared rooms and drop it on roster suspension');
     }
     const selections=await Promise.all([login('charlie',newPassword),login('charlie',newPassword)]);
