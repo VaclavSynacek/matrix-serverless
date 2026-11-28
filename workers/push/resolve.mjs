@@ -12,8 +12,11 @@ const slot=(app,key)=>createHash('sha256').update(`${Buffer.byteLength(app)}:${a
 function alreadyRead(receipts,user,sequence,thread) {
   const own = receipts[user];
   if (!own) return false;
-  return ['m.read','m.read.private',`m.read#${thread}`,`m.read.private#${thread}`]
-    .some(kind=>Number.isSafeInteger(own[kind]?.seq) && own[kind].seq>=sequence);
+  const scopes=['m.read','m.read.private',`m.read#${thread}`,`m.read.private#${thread}`];
+  // The private fully-read marker describes a position on the main room
+  // timeline. It does not indicate that the user opened a separate thread.
+  if (thread==='main') scopes.push('m.fully_read');
+  return scopes.some(kind=>Number.isSafeInteger(own[kind]?.seq) && own[kind].seq>=sequence);
 }
 
 function suppress(account,room,sender) {

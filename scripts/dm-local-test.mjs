@@ -669,6 +669,8 @@ try {
       await request(roomRule,{method:'DELETE',token:bob});
       assert.equal(matchRule(await request('/pushrules/',{token:bob})),undefined);
       console.log('PASS: room mute rules are private, synced, and removable');
+      const readPusher = {kind:'http',app_id:'test.android',pushkey:'local-read-test',app_display_name:'Test',device_display_name:'Test',lang:'en',data:{url:gateway,format:'event_id_only'}};
+      if (pushFixture) await request('/pushers/set',{method:'POST',token:bob,body:readPusher});
       const bobCursor = (await request('/sync',{token:bob})).next_batch;
       await send(alice,'plaintext','no plaintext',path,400);
       const duplicate = await Promise.all([encryptedSend(alice,'same','first'),encryptedSend(alice,'same','first')]);
@@ -757,6 +759,24 @@ try {
       assert.deepEqual(aliceRead.extensions.account_data.rooms[newRoom],[{type:'m.fully_read',content:{event_id:newest}}]);
       assert.deepEqual((await slide(alice,aliceRead.pos,200,readSlide)).extensions.receipts.rooms,{});
       console.log('PASS: Sliding Sync receipts and fully-read markers preserve account privacy');
+      if (pushFixture) {
+        const {dynamoStore} = await import('../workers/push/store.mjs');
+        const {resolvePush} = await import('../workers/push/resolve.mjs');
+        const store = dynamoStore({table,request:(op,input)=>{
+          const command=op.replace(/([a-z])([A-Z])/g,'$1-$2').toLowerCase();
+          return JSON.parse(aws(command,'--cli-input-json',JSON.stringify(input)).toString('utf8').trim()||'{}');
+        }});
+        const eligible = async()=> (await resolvePush(newest,{store,server:serverName})).map(job=>job.user);
+        assert.deepEqual(await eligible(),['bob']);
+        await request(roomRule,{method:'PUT',token:bob,body:{actions:['dont_notify']}});
+        assert.deepEqual(await eligible(),[]);
+        await request(roomRule,{method:'DELETE',token:bob});
+        assert.deepEqual(await eligible(),['bob']);
+        await request(markerUrl,{method:'POST',token:bob,body:{'m.fully_read':newest}});
+        assert.deepEqual(await eligible(),[]);
+        await request('/pushers/set',{method:'POST',token:bob,body:{kind:null,app_id:readPusher.app_id,pushkey:readPusher.pushkey}});
+        console.log('PASS: push resolver honors persisted room mutes and fully-read markers without gateway traffic');
+      }
       await invite(alice,'@charlie:localhost');
       const ignorePath = '/user/%40charlie%3Alocalhost/account_data/m.ignored_user_list';
       await request(ignorePath,{method:'PUT',token:current,body:{ignored_users:{'@alice:localhost':{}}}});

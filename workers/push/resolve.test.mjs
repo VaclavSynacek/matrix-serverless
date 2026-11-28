@@ -53,6 +53,18 @@ test('a read receipt suppresses delivery only in the matching thread or unthread
   assert.deepEqual(await sample.resolve(),[]);
 });
 
+test('fully-read marker suppresses only main timeline pushes at or below its position',async()=>{
+  const sample=fixture();
+  sample.data(`receipts#${room}`,{bob:{'m.fully_read':{seq:seq-1}}});
+  assert.equal((await sample.resolve()).length,1);
+  sample.data(`receipts#${room}`,{alice:{'m.fully_read':{seq}},bob:{'m.fully_read':{seq:seq-1}}});
+  assert.equal((await sample.resolve()).length,1);
+  sample.data(`receipts#${room}`,{bob:{'m.fully_read':{seq}}});
+  assert.deepEqual(await sample.resolve(),[]);
+  sample.set(roomPk,`id#${event}`,{seq,thread_root:'$'+'B'.repeat(43)});
+  assert.equal((await sample.resolve()).length,1);
+});
+
 test('ignore lists, redaction, and rejoin after the event suppress pending delivery',async()=>{
   for (const change of [
     f=>f.data('account-data#bob',{global:{'m.ignored_user_list':{content:{ignored_users:{[sender]:{}}}}}}),
