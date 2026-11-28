@@ -10,6 +10,7 @@ variable "rollback_artifact" {
 resource "aws_lambdaweb_function_revision" "rollback" {
   count         = var.rollback_artifact == null ? 0 : 1
   function_name = aws_lambdaweb_function.probe.function_name
+  lifecycle { create_before_destroy = true }
   build_config {
     code_config {
       s3_object {
@@ -21,13 +22,10 @@ resource "aws_lambdaweb_function_revision" "rollback" {
     runtime_config { runtime = "nodejs26.x" }
   }
   service_config {
-    execution_role_arn              = aws_iam_role.web.arn
+    execution_role_arn              = local.runtime_role_arn
     timeout_seconds                 = 120
     max_concurrency_per_environment = 64
-    environment_variables = {
-      APPSYNC_HTTP_HOST     = aws_appsync_api.probe.dns["HTTP"]
-      APPSYNC_REALTIME_HOST = aws_appsync_api.probe.dns["REALTIME"]
-    }
+    environment_variables           = local.runtime_environment
   }
 }
 variable "use_rollback" { default = false }

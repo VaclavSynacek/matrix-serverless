@@ -45,25 +45,30 @@ resource "aws_lambdaweb_function_revision" "probe" {
     runtime_config { runtime = "nodejs26.x" }
   }
   service_config {
-    execution_role_arn = var.dm_test_server_name == null ? aws_iam_role.web.arn : module.runtime_role[0].role_arn
-    environment_variables = var.dm_test_server_name != null ? merge({
-      MATRIX_DM_TABLE           = module.storage[0].table.name
-      MATRIX_DM_SERVER          = var.dm_test_server_name
-      MATRIX_DM_ENCRYPTED       = tostring(var.dm_test_encrypted)
-      MATRIX_MANAGED_USERS      = tostring(var.users != null)
-      MATRIX_EXPERIMENTAL_ROOMS = tostring(var.experimental_rooms)
-      MATRIX_DM_MEDIA_BUCKET    = module.media.bucket.name
-      }, var.staging_push_archive == null ? {} : {
-      MATRIX_STAGING_ADVERTISE_SLIDING_SYNC = "true"
-      MATRIX_PUSH_GATEWAY_URL               = "https://matrix.org/_matrix/push/v1/notify"
-      MATRIX_PUSH_OUTBOX_ENABLED            = tostring(module.push[0].enabled)
-      }) : {
-      G0_MEDIA_BUCKET       = module.media.bucket.name
-      APPSYNC_HTTP_HOST     = aws_appsync_api.probe.dns["HTTP"]
-      APPSYNC_REALTIME_HOST = aws_appsync_api.probe.dns["REALTIME"]
-    }
+    execution_role_arn              = local.runtime_role_arn
+    environment_variables           = local.runtime_environment
     timeout_seconds                 = 120
     max_concurrency_per_environment = 64
+  }
+}
+
+locals {
+  runtime_role_arn = var.dm_test_server_name == null ? aws_iam_role.web.arn : module.runtime_role[0].role_arn
+  runtime_environment = var.dm_test_server_name != null ? merge({
+    MATRIX_DM_TABLE           = module.storage[0].table.name
+    MATRIX_DM_SERVER          = var.dm_test_server_name
+    MATRIX_DM_ENCRYPTED       = tostring(var.dm_test_encrypted)
+    MATRIX_MANAGED_USERS      = tostring(var.users != null)
+    MATRIX_EXPERIMENTAL_ROOMS = tostring(var.experimental_rooms)
+    MATRIX_DM_MEDIA_BUCKET    = module.media.bucket.name
+    }, var.staging_push_archive == null ? {} : {
+    MATRIX_STAGING_ADVERTISE_SLIDING_SYNC = "true"
+    MATRIX_PUSH_GATEWAY_URL               = "https://matrix.org/_matrix/push/v1/notify"
+    MATRIX_PUSH_OUTBOX_ENABLED            = tostring(module.push[0].enabled)
+    }) : {
+    G0_MEDIA_BUCKET       = module.media.bucket.name
+    APPSYNC_HTTP_HOST     = aws_appsync_api.probe.dns["HTTP"]
+    APPSYNC_REALTIME_HOST = aws_appsync_api.probe.dns["REALTIME"]
   }
 }
 resource "aws_lambdaweb_function_endpoint" "probe" {
