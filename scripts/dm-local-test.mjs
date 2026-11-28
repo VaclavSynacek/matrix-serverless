@@ -31,6 +31,7 @@ const commander = encryptedCommander || process.argv.includes('--commander');
 let encrypted = false;
 let disableFixture = false;
 let advertiseSliding = false;
+let advertiseFamilySliding = false;
 const pushFixture = process.argv.includes('--push-fixture');
 const gateway = 'https://matrix.org/_matrix/push/v1/notify';
 const managed = process.argv.includes('--managed-users');
@@ -38,7 +39,7 @@ const experimentalRooms = process.argv.includes('--experimental-rooms');
 if (experimentalRooms && !managed) throw Error('--experimental-rooms requires --managed-users');
 if (interactive && commander) throw Error('Choose --interactive or --commander, not both');
 async function start() {
-  server = spawn(process.execPath, ['bootstrap/index.js'], { env: { ...localAws, AWS_LAMBDA_HTTP_ENDPOINT: '127.0.0.1:31988', MATRIX_DM_TABLE: table, MATRIX_DM_SERVER: serverName, MATRIX_DM_ENCRYPTED: String(encrypted), MATRIX_DISABLE_DM_FIXTURE:String(disableFixture), MATRIX_TEST_ADVERTISE_SLIDING_SYNC:String(advertiseSliding), MATRIX_MANAGED_USERS: String(managed), MATRIX_EXPERIMENTAL_ROOMS: String(experimentalRooms), ...((commander || advertiseSliding) && { MATRIX_DM_TRACE_LOCAL: '1' }), MATRIX_PUSH_GATEWAY_URL:pushFixture || advertiseSliding ? gateway : '',
+  server = spawn(process.execPath, ['bootstrap/index.js'], { env: { ...localAws, AWS_LAMBDA_HTTP_ENDPOINT: '127.0.0.1:31988', MATRIX_DM_TABLE: table, MATRIX_DM_SERVER: serverName, MATRIX_DM_ENCRYPTED: String(encrypted), MATRIX_DISABLE_DM_FIXTURE:String(disableFixture), MATRIX_TEST_ADVERTISE_SLIDING_SYNC:String(advertiseSliding), MATRIX_ADVERTISE_SIMPLIFIED_SLIDING_SYNC:String(advertiseFamilySliding), MATRIX_MANAGED_USERS: String(managed), MATRIX_EXPERIMENTAL_ROOMS: String(experimentalRooms), ...((commander || advertiseSliding) && { MATRIX_DM_TRACE_LOCAL: '1' }), MATRIX_PUSH_GATEWAY_URL:pushFixture || advertiseSliding ? gateway : '',
       MATRIX_PUSH_OUTBOX_ENABLED:String(pushFixture && !advertiseSliding), ...(testMedia && { AWS_ENDPOINT_URL_S3:s3Endpoint,MATRIX_DM_MEDIA_BUCKET:mediaBucket,MATRIX_LOCAL_S3_PATH_STYLE:'true' }) }, stdio: 'inherit' });
   for (let i = 0; i < 60; i++) {
     if (server.exitCode !== null) throw Error('DM server exited');
@@ -1311,7 +1312,17 @@ try {
       assert.deepEqual((await threads('?include=participated')).chunk.map(e=>e.event_id),[threadRoot.event_id]);
       console.log('PASS: thread directory orders roots by recent replies and preserves a paginated snapshot');
       console.log('PASS: authorized message redaction is transactional, idempotent and visible in sync and history');
-      await stop(); disableFixture = true; await start();
+      const beforeDiscovery = await (await fetch(`${base}/_matrix/client/versions`)).json();
+      if (!advertiseSliding) assert.equal(beforeDiscovery.unstable_features?.['org.matrix.simplified_msc3575'],undefined);
+      await stop(); disableFixture = true; advertiseFamilySliding = true; await start();
+      const afterDiscovery = await (await fetch(`${base}/_matrix/client/versions`)).json();
+      assert.equal(afterDiscovery.unstable_features['org.matrix.simplified_msc3575'],true);
+      assert.deepEqual(afterDiscovery.versions,beforeDiscovery.versions);
+      if (!advertiseSliding) {
+        const wellKnown = await (await fetch(`${base}/.well-known/matrix/client`)).json();
+        assert.equal(wellKnown['m.homeserver'].base_url,`https://${serverName}`);
+      }
+      console.log('PASS: family Sliding Sync opt-in advertises only the unstable profile and keeps HTTPS discovery');
       assert.ok(!(await request('/joined_rooms',{token:bob})).joined_rooms.includes(room));
       const noFixture = await request('/sync',{token:bob});
       assert.equal(noFixture.rooms.join[room],undefined);
@@ -1347,7 +1358,7 @@ try {
       assert.ok(manyRooms.every(id=>Object.hasOwn(pageSync.rooms.join,id)));
       await request('/sync?since='+encodeURIComponent(pageSync.next_batch),{token:current});
       console.log('PASS: creation, discovery and classic sync across membership pages');
-      await stop(); disableFixture = false; await start();
+      await stop(); disableFixture = false; advertiseFamilySliding = false; await start();
     }
     const other = (await login('charlie',reset)).access_token;
     const newPassword = randomBytes(24).toString('base64url');

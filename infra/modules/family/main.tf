@@ -43,6 +43,12 @@ variable "users" {
   type        = map(object({ display_name = string }))
 }
 
+variable "advertise_simplified_sliding_sync" {
+  description = "Advertise the tested unstable simplified Sliding Sync profile for Element X. Does not advertise a newer stable Matrix version."
+  type        = bool
+  default     = false
+}
+
 variable "push_archive" {
   description = "Optional worker ZIP from scripts/package-push-worker.sh. Enables the Element gateway only; do not enable before a delivery rehearsal."
   type        = string
@@ -135,12 +141,13 @@ resource "aws_lambdaweb_function_revision" "matrix" {
     timeout_seconds                 = 120
     max_concurrency_per_environment = 64
     environment_variables = merge({
-      MATRIX_DM_TABLE           = module.storage.table.name
-      MATRIX_DM_SERVER          = terraform_data.matrix_identity.input
-      MATRIX_DM_MEDIA_BUCKET    = module.media.bucket.name
-      MATRIX_MANAGED_USERS      = "true"
-      MATRIX_EXPERIMENTAL_ROOMS = "true"
-      MATRIX_DISABLE_DM_FIXTURE = "true"
+      MATRIX_DM_TABLE                          = module.storage.table.name
+      MATRIX_DM_SERVER                         = terraform_data.matrix_identity.input
+      MATRIX_DM_MEDIA_BUCKET                   = module.media.bucket.name
+      MATRIX_MANAGED_USERS                     = "true"
+      MATRIX_EXPERIMENTAL_ROOMS                = "true"
+      MATRIX_DISABLE_DM_FIXTURE                = "true"
+      MATRIX_ADVERTISE_SIMPLIFIED_SLIDING_SYNC = tostring(var.advertise_simplified_sliding_sync)
       }, var.push_archive == null ? {} : {
       MATRIX_PUSH_GATEWAY_URL    = "https://matrix.org/_matrix/push/v1/notify"
       MATRIX_PUSH_OUTBOX_ENABLED = tostring(module.push[0].enabled)

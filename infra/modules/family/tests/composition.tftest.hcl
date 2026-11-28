@@ -61,7 +61,8 @@ run "managed_family_plan" {
     condition = (
       aws_lambdaweb_function_revision.matrix.service_config[0].environment_variables.MATRIX_DM_SERVER == "chat.example.org" &&
       aws_lambdaweb_function_revision.matrix.service_config[0].environment_variables.MATRIX_DISABLE_DM_FIXTURE == "true" &&
-      aws_lambdaweb_function_revision.matrix.service_config[0].environment_variables.MATRIX_MANAGED_USERS == "true"
+      aws_lambdaweb_function_revision.matrix.service_config[0].environment_variables.MATRIX_MANAGED_USERS == "true" &&
+      aws_lambdaweb_function_revision.matrix.service_config[0].environment_variables.MATRIX_ADVERTISE_SIMPLIFIED_SLIDING_SYNC == "false"
     )
     error_message = "The family runtime must use the managed roster and must not expose the old fixture room."
   }
@@ -69,9 +70,13 @@ run "managed_family_plan" {
 
 run "push_worker_plan" {
   command = plan
-  variables { push_archive = "main.tf" }
+  variables {
+    push_archive                      = "main.tf"
+    advertise_simplified_sliding_sync = true
+  }
   assert {
     condition = (
+      aws_lambdaweb_function_revision.matrix.service_config[0].environment_variables.MATRIX_ADVERTISE_SIMPLIFIED_SLIDING_SYNC == "true" &&
       aws_lambdaweb_function_revision.matrix.service_config[0].environment_variables.MATRIX_PUSH_OUTBOX_ENABLED == "true" &&
       aws_lambdaweb_function_revision.matrix.service_config[0].environment_variables.MATRIX_PUSH_GATEWAY_URL == "https://matrix.org/_matrix/push/v1/notify"
     )

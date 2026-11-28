@@ -18,6 +18,11 @@ variable "route53_zone_id" {
   default = null
 }
 variable "users" { type = map(object({ display_name = string })) }
+variable "advertise_simplified_sliding_sync" {
+  description = "Opt in to the unstable native Sliding Sync profile for Element X."
+  type        = bool
+  default     = false
+}
 variable "push_archive" {
   description = "Optional absolute path to the push worker ZIP. Omit until ready to rehearse live delivery."
   type        = string
@@ -25,14 +30,15 @@ variable "push_archive" {
 }
 
 module "family" {
-  source          = "../../modules/family"
-  name            = var.name
-  hostname        = var.hostname
-  certificate_arn = var.certificate_arn
-  archive         = var.archive
-  route53_zone_id = var.route53_zone_id
-  users           = var.users
-  push_archive    = var.push_archive
+  source                            = "../../modules/family"
+  name                              = var.name
+  hostname                          = var.hostname
+  certificate_arn                   = var.certificate_arn
+  archive                           = var.archive
+  route53_zone_id                   = var.route53_zone_id
+  users                             = var.users
+  push_archive                      = var.push_archive
+  advertise_simplified_sliding_sync = var.advertise_simplified_sliding_sync
 }
 
 output "public_url" { value = module.family.public_url }
