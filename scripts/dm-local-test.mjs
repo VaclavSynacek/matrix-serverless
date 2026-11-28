@@ -1783,6 +1783,19 @@ try {
     assert.deepEqual(next.rooms.join[encryptedRoom].timeline.events.map(e => [e.type,e.content]),[['m.room.encrypted',ciphertext]]);
     console.log('PASS: encrypted fixture exposes separate room state, rejects plaintext and persists opaque ciphertext');
   }
+  if (process.argv.includes('--sdk-prejoin')) {
+    if (!experimentalRooms) throw Error('Pre-accept encryption test requires --managed-users --experimental-rooms');
+    await stop();
+    disableFixture = true;
+    table = 'matrix-prejoin-test';
+    createTable();
+    for (const user of ['alice','bob']) seed(user,hashes[user]);
+    await start();
+    const [alice,bob]=await Promise.all(['alice','bob'].map(user=>login(user,passwords[user])));
+    const {verifyPrejoinMessage}=await import('../tests/recovery/prejoin-message.mjs');
+    await verifyPrejoinMessage({base,request,alice,bob});
+    disableFixture = false;
+  }
   for (const qr of [false,true].filter(qr=>process.argv.includes(qr?'--sdk-qr':'--sdk-sas'))) {
     if (!experimentalRooms) throw Error('SDK verification requires --experimental-rooms');
     await stop();
@@ -1989,4 +2002,4 @@ try {
 }
 // The SDK can leave a background timer after stopClient. This is a one-shot
 // check; exit only after assertions and fixture cleanup have completed.
-if (process.argv.some(arg=>['--sdk-recovery','--sdk-sas','--sdk-qr'].includes(arg))) process.exit(process.exitCode ?? 0);
+if (process.argv.some(arg=>['--sdk-recovery','--sdk-sas','--sdk-qr','--sdk-prejoin'].includes(arg))) process.exit(process.exitCode ?? 0);

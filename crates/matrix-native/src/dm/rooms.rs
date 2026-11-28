@@ -528,10 +528,31 @@ pub(super) fn account_localpart<'a>(app: &App, mxid: &'a UserId) -> Result<&'a s
 }
 
 pub(super) async fn key_peers(app: &App, user: &str) -> Result<std::collections::BTreeSet<String>> {
+    crypto_peers(app,user,true).await
+}
+
+pub(super) async fn joined_key_peers(app: &App, user: &str) -> Result<std::collections::BTreeSet<String>> {
+    crypto_peers(app,user,false).await
+}
+
+async fn crypto_peers(app: &App, user: &str, include_invites: bool) -> Result<std::collections::BTreeSet<String>> {
     let mut users = std::collections::BTreeSet::from([user.to_owned()]);
     if app.fixture_member(user) { users.extend(["alice".into(),"bob".into()]); }
     for (room,status) in list(app,user).await? {
-        if status == "join" { users.extend(joined_users(app,&room).await?); }
+        if status!="join" { continue; }
+        let rows = membership_rows(app,&room).await?;
+        if !rows.iter().any(|row|text(row,"sk")==Some(user) && text(row,"membership")==Some("join")) { continue; }
+        let include_invites = include_invites && rows.iter().any(|row|text(row,"membership")==Some("invite"))
+            && read_room(app,&room).await?.metadata_events.get("m.room.history_visibility")
+                .is_some_and(|event|event["content"]["history_visibility"]=="invited");
+        // Only a joined sender can address an invited device in this profile.
+        // Room timeline and state access still require the recipient to join.
+        for row in &rows {
+            let membership = text(row,"membership");
+            if membership==Some("join") || (include_invites && membership==Some("invite")) {
+                users.insert(text(row,"sk").ok_or_else(unavailable)?.to_owned());
+            }
+        }
     }
     if app.managed_users {
         let mut active = std::collections::BTreeSet::new();

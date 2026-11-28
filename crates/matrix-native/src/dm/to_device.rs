@@ -89,7 +89,9 @@ pub(super) async fn send(State(app): State<Arc<App>>, headers: HeaderMap, Path((
     // Read the previous scope too so a deployment does not replay old requests.
     let legacy_key = format!("{}#device#{}",session.id,digest(&txn));
     if app.read("txn",&txn_key).await?.is_some() || app.read("txn",&legacy_key).await?.is_some() { return Ok(Json(json!({}))); }
-    let peers = rooms::key_peers(&app,&session.user).await?;
+    let peers = if matches!(kind.as_str(),"m.room.encrypted" | "m.room_key.withheld") {
+        rooms::key_peers(&app,&session.user).await?
+    } else { rooms::joined_key_peers(&app,&session.user).await? };
     let mut deliveries = Vec::new();
     let mut bytes = 0;
     for (user_id,devices) in body.messages {

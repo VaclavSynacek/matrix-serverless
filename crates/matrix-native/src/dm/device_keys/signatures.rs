@@ -94,7 +94,7 @@ pub(super) async fn upload(State(app): State<Arc<App>>,headers: HeaderMap,Json(b
     let session = app.auth(&headers).await?;
     rooms::key_features(&app,&session.user)?;
     if body.len()>16 || body.values().map(HashMap::len).sum::<usize>()>32 { return Err(invalid()); }
-    let peers = rooms::key_peers(&app,&session.user).await?;
+    let peers = rooms::joined_key_peers(&app,&session.user).await?;
     let mut failures = json!({});
     for (mxid,keys) in body {
         let id = ruma_common::UserId::parse(mxid.as_str()).map_err(|_|invalid())?;
