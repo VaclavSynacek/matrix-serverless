@@ -1630,6 +1630,30 @@ try {
     console.log('PASS: managed profile, joined-room discovery and single/all session logout');
     console.log('PASS: client password change, session-bound UIA and other-session revocation');
     console.log('PASS: roster login, private room isolation, account removal, reactivation and reset invalidation');
+    if (experimentalRooms) {
+      // Request captured from the stock Element X Android 26.11.1 Start chat UI.
+      const body={initial_state:[
+        {type:'m.room.encryption',content:{algorithm:'m.megolm.v1.aes-sha2'},state_key:''},
+        {type:'m.room.history_visibility',content:{history_visibility:'invited'},state_key:''},
+      ],invite:['@bob:localhost'],is_direct:true,power_level_content_override:{events:{'org.matrix.msc3401.call.member':0},invite:50},preset:'trusted_private_chat'};
+      const create=(body,status=200)=>request('/createRoom',{method:'POST',token:alice,body,status});
+      await create({...body,invite:['@alice:localhost']},400);
+      await create({...body,is_direct:false},400);
+      await create({...body,power_level_content_override:{...body.power_level_content_override,users:{'@bob:localhost':101}}},400);
+      const {room_id:dm}=await create(body);
+      const path=`/rooms/${encodeURIComponent(dm)}`;
+      assert.ok((await request('/sync',{token:bob})).rooms.invite[dm]);
+      await request(`${path}/messages?dir=b`,{token:bob,status:403});
+      await request(`/join/${encodeURIComponent(dm)}`,{method:'POST',token:bob,body:{}});
+      assert.deepEqual(await request(`${path}/state/m.room.history_visibility`,{token:bob}),{history_visibility:'invited'});
+      assert.equal((await request(`${path}/state/m.room.create`,{token:bob}))['m.federate'],false);
+      assert.deepEqual((await request(`${path}/state/m.room.power_levels`,{token:bob})).events,body.power_level_content_override.events);
+      await request(`${path}/invite`,{method:'POST',token:alice,body:{user_id:'@charlie:localhost'},status:403});
+      await request(`${path}/leave`,{method:'POST',token:bob,body:{}});
+      await request(`${path}/invite`,{method:'POST',token:alice,body:{user_id:'@bob:localhost'},status:403});
+      await request(`${path}/messages?dir=b`,{token:bob,status:403});
+      console.log('PASS: captured Element X DM creation preserves invited history and rejects later admissions');
+    }
     if (experimentalRooms && process.argv.includes('--revision-continuity')) {
       const dir=mkdtempSync(resolve('artifacts/local-revision-continuity-'));
       const verify=(phase,leg)=>execFileSync(process.execPath,['scripts/dm-revision-continuity.mjs',phase,base,dir,'--managed-local',leg],{

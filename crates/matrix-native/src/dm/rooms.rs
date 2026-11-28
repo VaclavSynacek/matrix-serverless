@@ -18,6 +18,7 @@ pub(super) struct Create {
     preset: Option<String>,
     room_version: Option<String>,
     creation_content: Option<Value>,
+    power_level_content_override: Option<Value>,
     #[serde(default)] initial_state: Vec<InitialState>,
     #[serde(default)] invite: Vec<String>,
     #[serde(default)] is_direct: bool,
@@ -39,6 +40,14 @@ impl Create {
         if self.creation_content.as_ref().is_some_and(|content|!content.as_object().is_some_and(|fields|
             fields.is_empty() || fields.len()==1 && fields.get("m.federate")==Some(&Value::Bool(false)))) { return Err(invalid()); }
         if self.initial_state.len()>5 { return Err(invalid()); }
+        if let Some(override_) = &self.power_level_content_override {
+            // Element X declares call membership power levels even for a DM.
+            // Accept only this known shape, not arbitrary authority changes.
+            let fields = override_.as_object().ok_or_else(invalid)?;
+            let events = override_["events"].as_object().ok_or_else(invalid)?;
+            if fields.len()!=2 || override_["invite"]!=50 || events.is_empty() || events.iter().any(|(event,level)|
+                !matches!(event.as_str(),"org.matrix.msc3401.call.member" | "m.call.member") || level!=0) { return Err(invalid()); }
+        }
         let mut seen = std::collections::BTreeSet::new();
         let mut metadata = BTreeMap::new();
         for event in &self.initial_state {
@@ -46,7 +55,8 @@ impl Create {
             match event.kind.as_str() {
                 "m.room.encryption" if event.content==json!({"algorithm":"m.megolm.v1.aes-sha2"}) => {},
                 "m.room.join_rules" if event.content==json!({"join_rule":"invite"}) => {},
-                "m.room.history_visibility" if event.content==json!({"history_visibility":"shared"}) => {
+                "m.room.history_visibility" if event.content==json!({"history_visibility":"shared"})
+                    || (self.is_direct && self.invite.len()==1 && event.content==json!({"history_visibility":"invited"})) => {
                     metadata.insert(event.kind.clone(),event.content.clone());
                 },
                 // Element sets can_join on private DMs. This room-state flag
@@ -181,7 +191,11 @@ pub(super) async fn create(State(app): State<Arc<App>>, headers: HeaderMap, Json
     for id in &body.invite {
         let id = UserId::parse(id.as_str()).map_err(|_|invalid())?;
         let user = local_user(&app,&id)?.to_owned();
-        if user == session.user || !invitees.insert(user.clone()) { continue; }
+        if user == session.user {
+            if initial.get("m.room.history_visibility").is_some_and(|v|v["history_visibility"]=="invited") { return Err(invalid()); }
+            continue;
+        }
+        if !invitees.insert(user.clone()) { continue; }
         actions.push(roster_check(&app,&user).await?);
         actions.push(insert(&app,membership(&user,&room,"invite"))?);
         let row = reverse_membership(&user,&room,"invite",&session.user);
@@ -195,13 +209,17 @@ pub(super) async fn create(State(app): State<Arc<App>>, headers: HeaderMap, Json
     let creator = app.user_id(&session.user);
     let mut metadata = BTreeMap::new();
     for mut event in fixed_state(&creator,body.name.as_deref(),body.topic.as_deref()) {
-        let delegated = body.preset.as_deref()==Some("trusted_private_chat") && event["type"]=="m.room.power_levels";
+        let power_levels = event["type"]=="m.room.power_levels";
+        let delegated = power_levels && body.preset.as_deref()==Some("trusted_private_chat");
+        if power_levels {
+            if let Some(override_) = &body.power_level_content_override { event["content"]["events"] = override_["events"].clone(); }
+        }
         if delegated {
             for user in &invitees { event["content"]["users"][app.user_id(user)] = json!(100); }
         }
         decorate_state(&room,created_at,&mut event);
         actions.push(index_state(&app,&pk,0,&event)?);
-        if delegated { metadata.insert("m.room.power_levels".to_owned(),event); }
+        if power_levels && (delegated || body.power_level_content_override.is_some()) { metadata.insert("m.room.power_levels".to_owned(),event); }
     }
     for (kind,content) in initial {
         let mut event = json!({"type":kind,"state_key":"","sender":creator,"content":content});
@@ -276,6 +294,9 @@ pub(super) async fn invite(State(app): State<Arc<App>>, headers: HeaderMap, Path
     if !app.read(&user_partition(&session.user),room.as_str()).await?.is_some_and(|row| text(&row,"membership") == Some("join")) { return Err(forbidden()); }
     let state = app.read(&room_partition(&room),"state").await?.ok_or_else(not_found)?;
     let permission = authority(&app,&room,&session.user,&state,"invite",None)?;
+    let room_state: Room = serde_json::from_str(text(&state,"json").ok_or_else(unavailable)?).map_err(|_|unavailable())?;
+    let fixed_invite = room_state.metadata_events.get("m.room.history_visibility")
+        .is_some_and(|event|event["content"]["history_visibility"]=="invited");
     let id = UserId::parse(body.user_id).map_err(|_| invalid())?;
     let user = local_user(&app,&id)?;
     let check = roster_check(&app,user).await?;
@@ -283,13 +304,17 @@ pub(super) async fn invite(State(app): State<Arc<App>>, headers: HeaderMap, Path
         match text(&row,"membership") {
             Some("invite") => return Ok(Json(json!({}))),
             Some("join") => return Err(forbidden()),
-            Some("leave") => {
+            Some("leave") if !fixed_invite => {
                 transition(&app,&session,&room,user,"leave","invite",None,true).await?;
                 return Ok(Json(json!({})));
             },
             _ => return Err(forbidden()),
         }
     }
+    // In invited-history DMs the only invitation is written at creation,
+    // before any messages. Until history gaps are filtered on every read
+    // path, do not admit or re-invite anyone to these rooms later.
+    if fixed_invite { return Err(forbidden()); }
     let mut row = reverse_membership(user,&room,"invite",&session.user);
     let now = now_ms();
     let event_id = format!("${}",random()?);

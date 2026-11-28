@@ -8,6 +8,13 @@
     "The app accepted a private encrypted room invite, sent an m.room.encrypted event, and displayed a decrypted reply sent by unmodified matrix-commander-rs.",
     "After notification permission was granted, Element X registered an HTTP pusher using app_id im.vector.app.android, format event_id_only, and https://matrix.org/_matrix/push/v1/notify. The private push token was not included in the test evidence."
   ],
+  "direct_chat_creation": {
+    "environment": "Disposable Android emulator and local managed native homeserver",
+    "steps": "Sign in as Alice, Start chat, search for Bob, select Bob, confirm Continue; restart the listener with the fix, then Retry and Continue in the same app session.",
+    "before": "The stock app's POST /createRoom returned 400 and displayed An error occurred when trying to start a chat.",
+    "after": "POST /createRoom returned 200; Element X opened the DM timeline and displayed the invitation to Bob.",
+    "boundary": "Local UI test, not a production rollout or a new end-to-end push test."
+  },
   "staging_rehearsal": {
     "region": "eu-central-1",
     "verified": [
