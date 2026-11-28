@@ -15,10 +15,11 @@
     "A device revoked before the snapshot stayed absent from inventory and its bearer token received M_UNKNOWN_TOKEN against the restored table.",
     "A fresh SDK device initially could not decrypt history. With recovery material it restored encrypted keys, decrypted a historical Megolm event, and recovered an attachment byte for byte from the retained media store.",
     "The replacement device decrypted historical classic sync and initial and incremental Sliding Sync events.",
-    "A second copy from before revocation stayed offline until the operator reset the only account password. Both historical tokens and the historical password were then rejected. A fresh login retained access to encrypted room history."
+    "In a two-account fixture, an older copy contained an account later suspended on the source. Before startup the drill removed the stale roster entry and reset the remaining account using the operator tool. All historical tokens and both prior passwords were rejected.",
+    "On the isolated restored listener, the remaining account reapplied a known post-snapshot device revocation through password UIA. The old device ID could not be reused even with the new password, and encrypted room history remained accessible from the new device."
   ],
   "not_verified": [
-    "AWS point-in-time restore, reconciling a changed multi-account roster, and reapplying device tombstones newer than the snapshot.",
+    "AWS point-in-time restore, OpenTofu roster reconciliation on the restored table, or automatic discovery of revocations newer than the snapshot.",
     "S3 restore from a separate copy; this drill retained the same media store.",
     "Target client recovery UI, production cutover, and rollback."
   ]

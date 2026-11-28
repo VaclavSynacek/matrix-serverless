@@ -1537,6 +1537,8 @@ try {
     table = 'matrix-recovery-test';
     createTable();
     seed('alice',hashes.alice);
+    if (managed) seed('bob',hashes.bob);
+    const removeBobFromRoster=()=>aws('delete-item','--table-name',table,'--key',JSON.stringify({pk:{S:'roster'},sk:{S:'bob'}}));
     disableFixture = experimentalRooms;
     await start();
     const starter = await login('alice',passwords.alice);
@@ -1577,8 +1579,10 @@ try {
     const restoreServer=async()=>{
       const old = managed ? await login('alice',passwords.alice) : undefined;
       if (old) {
+        const bob = await login('bob',passwords.bob);
         await stop();
-        preRevocation={items:snapshot(),token:old.access_token};
+        preRevocation={items:snapshot(),token:old.access_token,revokedDevice:old.device_id,suspendedToken:bob.access_token};
+        removeBobFromRoster();
         await start();
       }
       if (old) {
@@ -1587,6 +1591,7 @@ try {
         const prompt = await revoke({},401);
         await revoke({auth:{type:'m.login.password',identifier:{type:'m.id.user',user:'alice'},session:prompt.session,password:passwords.alice}},200);
         await request('/sync',{token:old.access_token,status:401});
+        await request('/sync',{token:preRevocation.suspendedToken,status:401});
       }
       const classic = since => request(`/sync${since?`?since=${encodeURIComponent(since)}`:''}`,{token:starter.access_token});
       const slide = pos => request(`/org.matrix.simplified_msc3575/sync${pos?`?pos=${encodeURIComponent(pos)}`:''}`,{
@@ -1616,22 +1621,32 @@ try {
     if (preRevocation) {
       await stop();
       copySnapshot(table+'-older',preRevocation.items);
-      // Never expose an older snapshot before reconciling the roster and
-      // resetting credentials. This fixture has exactly one roster entry.
+      // Simulate applying the current roster to the offline copy: Bob was
+      // suspended after this snapshot, so only Alice remains eligible.
+      assert.ok(preRevocation.items.some(row=>row.pk?.S==='roster' && row.sk?.S==='bob'));
+      removeBobFromRoster();
       const output=execFileSync('script',['-q','-e','--echo','never','-c',`node scripts/account-password.mjs reset ${table} alice`,'/dev/null'],{
         env:localAws,encoding:'utf8',stdio:['ignore','pipe','pipe'],timeout:30000,
       });
       const reset=output.match(/^Password: ([A-Za-z0-9_-]+)\r?$/m)?.[1];
       assert.ok(reset,'Operator password reset did not produce a fixture password');
       await start();
-      for (const token of [starter.access_token,preRevocation.token]) {
+      for (const token of [starter.access_token,preRevocation.token,preRevocation.suspendedToken]) {
         assert.equal((await request('/sync',{token,status:401})).errcode,'M_UNKNOWN_TOKEN');
       }
       await login('alice',passwords.alice,403);
+      await login('bob',passwords.bob,403);
       const fresh=await login('alice',reset);
+      // Reapply the known post-snapshot revocation through the normal API
+      // on the isolated listener, before a hypothetical public cutover.
+      const path=`/devices/${encodeURIComponent(preRevocation.revokedDevice)}`;
+      const prompt=await request(path,{method:'DELETE',token:fresh.access_token,body:{},status:401});
+      await request(path,{method:'DELETE',token:fresh.access_token,body:{auth:{type:'m.login.password',identifier:{type:'m.id.user',user:'alice'},session:prompt.session,password:reset}}});
+      await request(path,{token:fresh.access_token,status:404});
+      await request('/login',{method:'POST',body:{type:'m.login.password',user:'alice',password:reset,device_id:preRevocation.revokedDevice},status:403});
       const joined=(await request('/sync',{token:fresh.access_token})).rooms.join[target];
       assert.ok(joined.timeline.events.some(event=>event.type==='m.room.encrypted'));
-      console.log('PASS: offline operator reset of older snapshot blocks historical passwords and tokens while preserving encrypted history');
+      console.log('PASS: older copy keeps a suspended account out, rejects historical credentials, and reapplies device revocation before cutover');
     }
     disableFixture = false;
   }
