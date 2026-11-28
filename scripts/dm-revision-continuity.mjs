@@ -3,15 +3,18 @@ import { randomUUID } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
 
 const [mode, origin, profiles, scenario, leg='revision-continuity', extra] = process.argv.slice(2);
-assert.ok(!extra && (scenario===undefined || scenario==='--managed'));
+assert.ok(!extra && [undefined,'--managed','--managed-local'].includes(scenario));
 assert.match(leg,/^[a-z][a-z0-9-]{0,63}$/,'Use one simple checkpoint name per switch');
-const managed = scenario==='--managed';
+const local = scenario==='--managed-local';
+const managed = local || scenario==='--managed';
 const url = new URL(origin);
-assert.equal(url.protocol, 'https:');
-assert.ok(url.hostname.endsWith('.cloudfront.net'));
-const fixture = `!dm-fixture:${url.hostname}`;
+assert.equal(url.href,`${url.origin}/`);
+if (local) assert.equal(url.origin,'http://127.0.0.1:31988');
+else assert.ok(url.protocol==='https:' && /^[-a-z0-9]+\.cloudfront\.net$/.test(url.hostname));
+const server = local ? 'localhost' : url.hostname;
+const fixture = `!dm-fixture:${server}`;
 const roomPath = room => `/rooms/${encodeURIComponent(room)}`;
-const users = managed ? ['charlie','delta'] : ['alice','bob'];
+const users = managed && !local ? ['charlie','delta'] : ['alice','bob'];
 const checkpoint = `${profiles}/${leg}.json`;
 async function call(path, { token, method = 'GET', body, prefix='/_matrix/client/v3' } = {}) {
   const response = await fetch(`${url.origin}${prefix}${path}`, {
@@ -36,7 +39,7 @@ if (mode === 'before') {
   const [sender,receiver] = await Promise.all(users.map(login));
   let room = fixture;
   if (managed) {
-    room = (await call('/createRoom',{method:'POST',token:sender,body:{name:'Disposable revision continuity test',invite:[`@${users[1]}:${url.hostname}`]}})).room_id;
+    room = (await call('/createRoom',{method:'POST',token:sender,body:{name:'Disposable revision continuity test',invite:[`@${users[1]}:${server}`]}})).room_id;
     await call(`/join/${encodeURIComponent(room)}`,{method:'POST',token:receiver,body:{}});
   }
   const { next_batch: cursor } = await call('/sync', { token: receiver });
@@ -57,7 +60,7 @@ if (mode === 'before') {
   const token = saved.receiver ?? saved.bob;
   const room = saved.room ?? fixture;
   const who = await call('/account/whoami', {token});
-  assert.equal(who.user_id, `@${users[1]}:${url.hostname}`);
+  assert.equal(who.user_id, `@${users[1]}:${server}`);
   const sync = await call(`/sync?since=${encodeURIComponent(saved.cursor)}`, {token});
   const history = await call(`${roomPath(room)}/messages?dir=b&limit=50`, {token});
   const field = managed ? 'ciphertext' : 'body';

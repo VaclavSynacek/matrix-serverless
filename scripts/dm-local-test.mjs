@@ -1566,6 +1566,25 @@ try {
     console.log('PASS: managed profile, joined-room discovery and single/all session logout');
     console.log('PASS: client password change, session-bound UIA and other-session revocation');
     console.log('PASS: roster login, private room isolation, account removal, reactivation and reset invalidation');
+    if (experimentalRooms && process.argv.includes('--revision-continuity')) {
+      const dir=mkdtempSync(resolve('artifacts/local-revision-continuity-'));
+      const verify=(phase,leg)=>execFileSync(process.execPath,['scripts/dm-revision-continuity.mjs',phase,base,dir,'--managed-local',leg],{
+        encoding:'utf8',timeout:30000,stdio:['ignore','pipe','pipe'],
+      });
+      try {
+        for (const user of ['alice','bob']) {
+          mkdirSync(`${dir}/${user}`,{mode:0o700});
+          writeFileSync(`${dir}/${user}/password`,passwords[user],{mode:0o600});
+        }
+        for (const leg of ['rollback-checkpoint','forward-checkpoint']) {
+          verify('before',leg);
+          await stop();
+          await start();
+          assert.match(verify('after',leg),/classic and Sliding Sync cursors.*without replay/);
+        }
+        console.log('PASS: revision continuity tool resumes both sync modes across two local runtime restarts');
+      } finally { rmSync(dir,{recursive:true,force:true}); }
+    }
   }
   if (commander) {
     let targetRoom = room;
