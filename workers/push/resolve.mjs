@@ -1,6 +1,7 @@
 // Resolve a durable push candidate against current DynamoDB state. The caller
 // supplies consistent reads; this module does not send or mutate anything.
 import {createHash} from 'node:crypto';
+import {isDeepStrictEqual} from 'node:util';
 import {elementGateway} from './gateway.mjs';
 
 const localpart=/^[a-z0-9][a-z0-9._=-]{0,63}$/;
@@ -8,6 +9,7 @@ const eventId=/^\$[A-Za-z0-9_-]{43}$/;
 const eventKey=seq=>`event#${String(seq).padStart(20,'0')}`;
 const object=(raw,fallback={})=>raw===undefined ? fallback : JSON.parse(raw);
 const slot=(app,key)=>createHash('sha256').update(`${Buffer.byteLength(app)}:${app}${key}`).digest('base64url');
+const readMany=(store,pairs)=>store.getMany ? store.getMany(pairs) : Promise.all(pairs.map(([pk,sk])=>store.get(pk,sk)));
 
 function alreadyRead(receipts,user,sequence,thread) {
   const own = receipts[user];
@@ -55,12 +57,11 @@ export async function resolvePush(event,{store,server,now=Date.now}) {
   const thread = index.thread_root??'main';
   const receipts = object(receiptRow?.json);
   const pending = [];
-  const readMany = pairs => store.getMany ? store.getMany(pairs) : Promise.all(pairs.map(([pk,sk])=>store.get(pk,sk)));
   for (const row of memberRows) {
     const user = row.sk;
     if (row.membership!=='join' || !localpart.test(user) || message.sender===`@${user}:${server}`
         || (row.event_ts??0)>message.origin_server_ts || alreadyRead(receipts,user,sequence,thread)) continue;
-    const [roster,credential,account,pushers,member] = await readMany([
+    const [roster,credential,account,pushers,member] = await readMany(store,[
       ['roster',user],['credential',user],[`account-data#${user}`,'data'],
       [`pushers#${user}`,'data'],[`rooms#${user}`,room],
     ]);
@@ -72,10 +73,12 @@ export async function resolvePush(event,{store,server,now=Date.now}) {
           || typeof pusher.app_id!=='string' || typeof pusher.pushkey!=='string' || id!==slot(pusher.app_id,pusher.pushkey)) continue;
       // Legacy registrations without a device binding must be renewed.
       if (typeof pusher.device_id!=='string' || !/^[A-Za-z0-9_-]{1,64}$/.test(pusher.device_id)) continue;
-      pending.push({user,pusher_id:id,registration:pusher,event:{room_id:room,event_id:event},pusher:{kind:'http',app_id:pusher.app_id,pushkey:pusher.pushkey,data:pusher.data}});
+      pending.push({user,pusher_id:id,registration:pusher,
+        context:{sequence,thread,sender:message.sender,sentAt:message.origin_server_ts,expires:job.expires},
+        event:{room_id:room,event_id:event},pusher:{kind:'http',app_id:pusher.app_id,pushkey:pusher.pushkey,data:pusher.data}});
     }
   }
-  const authorization = await readMany(pending.flatMap(({user,pusher_id,registration})=>[
+  const authorization = await readMany(store,pending.flatMap(({user,pusher_id,registration})=>[
     [`devices#${user}`,registration.device_id],['push-owners',pusher_id],
   ]));
   return pending.filter(({user},i)=>{
@@ -84,4 +87,25 @@ export async function resolvePush(event,{store,server,now=Date.now}) {
     const ownership=object(authorization[2*i+1]?.json,[]);
     return Array.isArray(ownership) && ownership.includes(user);
   });
+}
+
+// Recheck once a worker has a claim and a free delivery lane. This narrows
+// the race with changes during fan-out; it cannot recall an in-flight push.
+export async function stillEligible({user,pusher_id:id,registration,event,context},{store,now=Date.now}) {
+  const room=event.room_id;
+  const {sequence,thread,sender,sentAt,expires}=context;
+  if (expires<=Math.floor(now()/1000)) return false;
+  const [roster,credential,device,owner,pushers,member,account,receipts,stored]=await readMany(store,[
+    ['roster',user],['credential',user],[`devices#${user}`,registration.device_id],['push-owners',id],
+    [`pushers#${user}`,'data'],[`rooms#${user}`,room],[`account-data#${user}`,'data'],
+    [`receipts#${room}`,'data'],[`private#${room}`,eventKey(sequence)],
+  ]);
+  const owners=object(owner?.json,[]);
+  const message=object(stored?.json);
+  return Boolean(roster?.activation && credential?.activation===roster.activation && credential?.epoch===registration.epoch
+    && device && device.revoked_at===undefined && Array.isArray(owners) && owners.includes(user)
+    && isDeepStrictEqual(object(pushers?.json)[id],registration)
+    && member?.membership==='join' && (member.event_ts??0)<=sentAt
+    && !suppress(object(account?.json),room,sender) && !alreadyRead(object(receipts?.json),user,sequence,thread)
+    && message.event_id===event.event_id && !message.unsigned?.redacted_because);
 }

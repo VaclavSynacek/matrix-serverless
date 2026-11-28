@@ -814,19 +814,25 @@ try {
       console.log('PASS: Sliding Sync receipts and fully-read markers preserve account privacy');
       if (pushFixture) {
         const {dynamoStore} = await import('../workers/push/store.mjs');
-        const {resolvePush} = await import('../workers/push/resolve.mjs');
+        const {resolvePush,stillEligible} = await import('../workers/push/resolve.mjs');
         const store = dynamoStore({table,request:(op,input)=>{
           const command=op.replace(/([a-z])([A-Z])/g,'$1-$2').toLowerCase();
           return JSON.parse(aws(command,'--cli-input-json',JSON.stringify(input)).toString('utf8').trim()||'{}');
         }});
-        const eligible = async()=> (await resolvePush(newest,{store,server:serverName})).map(job=>job.user);
+        const plan=()=>resolvePush(newest,{store,server:serverName});
+        const [planned]=await plan();
+        assert.equal(planned.user,'bob');
+        const eligible = async()=> (await plan()).map(job=>job.user);
         assert.deepEqual(await eligible(),['bob']);
+        assert.equal(await stillEligible(planned,{store}),true);
         await request(roomRule,{method:'PUT',token:bob,body:{actions:['dont_notify']}});
         assert.deepEqual(await eligible(),[]);
+        assert.equal(await stillEligible(planned,{store}),false);
         await request(roomRule,{method:'DELETE',token:bob});
         assert.deepEqual(await eligible(),['bob']);
         await request(markerUrl,{method:'POST',token:bob,body:{'m.fully_read':newest}});
         assert.deepEqual(await eligible(),[]);
+        assert.equal(await stillEligible(planned,{store}),false);
         await request('/pushers/set',{method:'POST',token:bob,body:{kind:null,app_id:readPusher.app_id,pushkey:readPusher.pushkey}});
         console.log('PASS: push resolver honors persisted room mutes and fully-read markers without gateway traffic');
       }

@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {consumer} from './consume.mjs';
+import {consumer as realConsumer} from './consume.mjs';
+
+const consumer = options => realConsumer({recheck:async()=>true,...options});
 
 const delivery={user:'bob',pusher_id:'fixture-id',pusher:{},event:{event_id:'$x'}};
 const batch={Records:[{messageId:'message-1',body:'{"event_id":"$x"}'}]};
@@ -31,6 +33,26 @@ test('a gateway-rejected token is handled once without retrying delivery',async(
   assert.deepEqual(await handle(batch),{batchItemFailures:[]});
   assert.deepEqual(await handle(batch),{batchItemFailures:[]});
   assert.deepEqual(snapshot(),{requests:1,state:'completed',removed:true});
+});
+
+test('a delivery that becomes ineligible is recorded without contacting the gateway',async()=>{
+  let completed=false;
+  const handle=consumer({
+    store:{claim:async()=>({state:'claimed'}),complete:async(_claim,result)=>{assert.equal(result,'suppressed');completed=true;}},
+    resolve:async()=>[delivery],recheck:async()=>false,send:async()=>assert.fail('No gateway request permitted'),
+  });
+  assert.deepEqual(await handle(batch),{batchItemFailures:[]});
+  assert.equal(completed,true);
+});
+
+test('a failed eligibility read is retryable, not treated as permission to send',async()=>{
+  let retried=false;
+  const handle=consumer({
+    store:{claim:async()=>({state:'claimed'}),retry:async()=>{retried=true;}},
+    resolve:async()=>[delivery],recheck:async()=>{throw Error('read unavailable');},send:async()=>assert.fail('No gateway request permitted'),
+  });
+  assert.deepEqual(await handle(batch),{batchItemFailures:[{itemIdentifier:'message-1'}]});
+  assert.equal(retried,true);
 });
 
 test('a permanent gateway failure is recorded and reported without identifiers or replay',async()=>{

@@ -1,5 +1,5 @@
 import {notify} from './gateway.mjs';
-import {resolvePush} from './resolve.mjs';
+import {resolvePush,stillEligible} from './resolve.mjs';
 
 // Dependencies are injected so the local test never sends a real push. The
 // durable store owns conditional claims and completion by lease token.
@@ -8,7 +8,7 @@ import {resolvePush} from './resolve.mjs';
 // in sequence. Claims are still taken only when a delivery is ready to run.
 const parallelDeliveries = 12;
 
-export function consumer({store,server,send=notify,resolve=resolvePush,onFailure=()=>{},onPermanentFailure=()=>{}}) {
+export function consumer({store,server,send=notify,resolve=resolvePush,recheck=stillEligible,onFailure=()=>{},onPermanentFailure=()=>{}}) {
   async function deliver(id) {
     const deliveries = await resolve(id,{store,server});
     let failed=false;
@@ -28,13 +28,15 @@ export function consumer({store,server,send=notify,resolve=resolvePush,onFailure
       if (claim.state==='completed') return;
       if (claim.state!=='claimed') throw Error('Another worker is processing this notification');
       let result;
-      try { result = await send(delivery.event,delivery.pusher); }
+      try {
+        result = await recheck(delivery,{store}) ? await send(delivery.event,delivery.pusher) : 'suppressed';
+      }
       catch { result = 'retry'; }
       if (result==='retry') {
         await store.retry(claim);
         throw Error('Retryable push delivery failure');
       }
-      if (!['accepted','rejected','failed'].includes(result)) throw Error('Unexpected push result');
+      if (!['accepted','rejected','failed','suppressed'].includes(result)) throw Error('Unexpected push result');
       if (result==='rejected') await store.reject(claim,delivery);
       else {
         await store.complete(claim,result);

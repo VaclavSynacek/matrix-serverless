@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {test} from 'node:test';
 import {elementGateway} from './gateway.mjs';
-import {resolvePush} from './resolve.mjs';
+import {resolvePush,stillEligible} from './resolve.mjs';
 
 const server='example.org';
 const room=`!room:${server}`;
@@ -91,6 +91,28 @@ test('an enabled mute suppresses only its own room and account',async()=>{
   assert.equal((await sample.resolve()).length,1);
   setRule(room,true,['notify']);
   assert.equal((await sample.resolve()).length,1);
+});
+
+test('delivery recheck catches changes made after planning',async()=>{
+  for (const change of [
+    f=>f.set('devices#bob','phone',{revoked_at:2001}),
+    f=>f.set('credential','bob',{activation:'valid',epoch:'new'}),
+    f=>f.set('push-owners',id,{json:'[]'}),
+    f=>f.data('pushers#bob',{}),
+    f=>f.set('rooms#bob',room,{membership:'leave'}),
+    f=>f.set('rooms#bob',room,{membership:'join',event_ts:2001}),
+    f=>f.data(`receipts#${room}`,{bob:{'m.fully_read':{seq}}}),
+    f=>f.data('account-data#bob',{global:{'m.push_rules':{content:{global:{room:[{rule_id:room,enabled:true,actions:[]}]}}}}}),
+    f=>f.updateMessage({unsigned:{redacted_because:{}}}),
+  ]) {
+    const sample=fixture();
+    const [delivery]=await sample.resolve();
+    const deps={store:sample.store,now:()=>3000};
+    assert.equal(await stillEligible(delivery,deps),true);
+    assert.equal(await stillEligible(delivery,{...deps,now:()=>100000}),false);
+    change(sample);
+    assert.equal(await stillEligible(delivery,deps),false);
+  }
 });
 
 test('stale credentials, newly enrolled pushers and missing ownership are not used',async()=>{
