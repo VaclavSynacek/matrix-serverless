@@ -8,7 +8,7 @@ import {resolvePush} from './resolve.mjs';
 // in sequence. Claims are still taken only when a delivery is ready to run.
 const parallelDeliveries = 12;
 
-export function consumer({store,server,send=notify,resolve=resolvePush,onFailure=()=>{}}) {
+export function consumer({store,server,send=notify,resolve=resolvePush,onFailure=()=>{},onPermanentFailure=()=>{}}) {
   async function deliver(id) {
     const deliveries = await resolve(id,{store,server});
     let failed=false;
@@ -36,7 +36,10 @@ export function consumer({store,server,send=notify,resolve=resolvePush,onFailure
       }
       if (!['accepted','rejected','failed'].includes(result)) throw Error('Unexpected push result');
       if (result==='rejected') await store.reject(claim,delivery);
-      else await store.complete(claim,result);
+      else {
+        await store.complete(claim,result);
+        if (result==='failed') onPermanentFailure();
+      }
   }
 
   return async event=>{

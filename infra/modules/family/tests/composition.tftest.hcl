@@ -88,8 +88,11 @@ run "push_worker_plan" {
     error_message = "The optional worker must enable the outbox and the exact Element gateway."
   }
   assert {
-    condition     = output.push_failure_monitor.alarm_name == "${var.name}-push-dead-letter"
-    error_message = "Push deployments must expose the dead-letter queue monitor."
+    condition = (
+      output.push_failure_monitor.alarm_name == "${var.name}-push-dead-letter" &&
+      output.push_failure_monitor.gateway_failure_alarm_name == "${var.name}-push-gateway-failure"
+    )
+    error_message = "Push deployments must expose separate retry exhaustion and gateway failure alarms."
   }
 }
 

@@ -33,6 +33,19 @@ test('a gateway-rejected token is handled once without retrying delivery',async(
   assert.deepEqual(snapshot(),{requests:1,state:'completed',removed:true});
 });
 
+test('a permanent gateway failure is recorded and reported without identifiers or replay',async()=>{
+  let outcome, reports=0, sends=0;
+  const handle=consumer({
+    store:{claim:async()=>({state:outcome?'completed':'claimed'}),complete:async(_claim,result)=>{outcome=result;}},
+    resolve:async()=>[delivery],
+    send:async()=>{sends++;return 'failed';},
+    onPermanentFailure:(...args)=>{assert.deepEqual(args,[]);assert.equal(outcome,'failed');reports++;},
+  });
+  for(let i=0;i<2;i++) assert.deepEqual(await handle(batch),{batchItemFailures:[]});
+  assert.equal(sends,1);
+  assert.equal(reports,1);
+});
+
 test('a retrying first device does not starve or replay its healthy sibling',async()=>{
   const completed=new Set(), sent=[];
   const store={claim:async(_event,_user,id)=>({id,state:completed.has(id)?'completed':'claimed'}),

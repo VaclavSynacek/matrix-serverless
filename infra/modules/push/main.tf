@@ -123,10 +123,38 @@ resource "aws_cloudwatch_metric_alarm" "dead_letter" {
   alarm_actions       = var.alarm_topic_arn == null ? [] : [var.alarm_topic_arn]
 }
 
+# Non-retryable gateway responses are acknowledged rather than sent to the
+# dead-letter queue. Surface them separately without logging payloads or IDs.
+resource "aws_cloudwatch_log_metric_filter" "gateway_failure" {
+  name           = "${var.name}-push-gateway-failure"
+  log_group_name = aws_cloudwatch_log_group.worker["consume"].name
+  pattern        = "\"MATRIX_PUSH_PERMANENT_GATEWAY_FAILURE\""
+  metric_transformation {
+    name      = "${var.name}-PushPermanentGatewayFailure"
+    namespace = "Matrix/Push"
+    value     = "1"
+  }
+}
+
+resource "aws_cloudwatch_metric_alarm" "gateway_failure" {
+  alarm_name          = "${var.name}-push-gateway-failure"
+  alarm_description   = "The Matrix push gateway returned a non-retryable HTTP response. Check gateway configuration and compatibility."
+  namespace           = aws_cloudwatch_log_metric_filter.gateway_failure.metric_transformation[0].namespace
+  metric_name         = aws_cloudwatch_log_metric_filter.gateway_failure.metric_transformation[0].name
+  statistic           = "Sum"
+  period              = 60
+  evaluation_periods  = 1
+  threshold           = 1
+  comparison_operator = "GreaterThanOrEqualToThreshold"
+  treat_missing_data  = "notBreaching"
+  alarm_actions       = var.alarm_topic_arn == null ? [] : [var.alarm_topic_arn]
+}
+
 output "failure_monitor" {
   value = {
-    queue_url  = aws_sqs_queue.dead.url
-    alarm_name = aws_cloudwatch_metric_alarm.dead_letter.alarm_name
+    queue_url                  = aws_sqs_queue.dead.url
+    alarm_name                 = aws_cloudwatch_metric_alarm.dead_letter.alarm_name
+    gateway_failure_alarm_name = aws_cloudwatch_metric_alarm.gateway_failure.alarm_name
   }
 }
 

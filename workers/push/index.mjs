@@ -15,7 +15,8 @@ async function createConsumer() {
   if (!table || !server) throw Error('Push consumer configuration is incomplete');
   const client=new sdk.DynamoDBClient({});
   const store=dynamoStore({table,request:(operation,input)=>client.send(new sdk[`${operation}Command`](input))});
-  return consumer({store,server,onFailure:failure});
+  return consumer({store,server,onFailure:failure,
+    onPermanentFailure:()=>console.error('MATRIX_PUSH_PERMANENT_GATEWAY_FAILURE')});
 }
 
 async function createDispatcher() {
