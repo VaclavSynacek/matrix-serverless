@@ -717,6 +717,7 @@ pub(crate) fn router(table: String, server: String) -> Router {
         .route("/pushrules",get(accounts::push_rules))
         .route("/pushrules/",get(accounts::push_rules))
         .route("/pushrules/global/room/{room}",put(accounts::set_room_rule).delete(accounts::delete_room_rule))
+        .route("/pushrules/global/override/{room}",put(accounts::set_room_override).delete(accounts::delete_room_override))
         .route("/pushers",get(pushers::list))
         .route("/pushers/set",axum::routing::post(pushers::set))
         .route("/user/{user}/filter",axum::routing::post(filters::create))

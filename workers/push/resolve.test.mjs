@@ -93,6 +93,23 @@ test('an enabled mute suppresses only its own room and account',async()=>{
   assert.equal((await sample.resolve()).length,1);
 });
 
+test('exact-room mute overrides affect only their matching room',async()=>{
+  const sample=fixture();
+  const setOverride=(rule_id,enabled=true,pattern=rule_id)=>sample.data('account-data#bob',{
+    global:{'m.push_rules':{content:{global:{override:[{
+      rule_id,enabled,default:false,actions:['dont_notify'],conditions:[{kind:'event_match',key:'room_id',pattern}],
+    }]}}}},
+  });
+  setOverride(room);
+  assert.deepEqual(await sample.resolve(),[]);
+  setOverride(room,false);
+  assert.equal((await sample.resolve()).length,1);
+  setOverride(`!other:${server}`);
+  assert.equal((await sample.resolve()).length,1);
+  setOverride(room,true,'*');
+  assert.deepEqual(await sample.resolve(),[]); // unknown custom override fails closed
+});
+
 test('delivery recheck catches changes made after planning',async()=>{
   for (const change of [
     f=>f.set('devices#bob','phone',{revoked_at:2001}),

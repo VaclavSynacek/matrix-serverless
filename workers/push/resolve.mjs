@@ -26,13 +26,21 @@ function suppress(account,room,sender) {
   const rules = account.global?.['m.push_rules']?.content?.global;
   if (rules===undefined) return false;
   if (!rules || typeof rules!=='object' || Array.isArray(rules)) return true;
-  // This homeserver only writes custom room rules. Fail closed if a restored
-  // snapshot has custom rules of a kind we cannot evaluate.
-  for (const kind of ['override','content','sender','underride']) {
+  // Fail closed if a restored snapshot has custom rules we cannot evaluate.
+  if (rules.override!==undefined && !Array.isArray(rules.override)) return true;
+  for (const rule of rules.override??[]) {
+    if (rule?.default===true) continue;
+    const pattern=rule?.rule_id;
+    if (rule?.default!==false || typeof pattern!=='string' || !pattern.startsWith('!')
+        || !isDeepStrictEqual(rule.conditions,[{kind:'event_match',key:'room_id',pattern}])
+        || !(isDeepStrictEqual(rule.actions,[]) || isDeepStrictEqual(rule.actions,['dont_notify']))) return true;
+    if (rule.enabled && pattern===room) return true;
+  }
+  for (const kind of ['content','sender','underride']) {
     if (rules[kind]!==undefined && (!Array.isArray(rules[kind]) || rules[kind].some(rule=>rule?.default!==true))) return true;
   }
-  if (!Array.isArray(rules.room)) return true;
-  const rule=rules.room.find(entry=>entry?.rule_id===room && entry.enabled);
+  if (rules.room!==undefined && !Array.isArray(rules.room)) return true;
+  const rule=(rules.room??[]).find(entry=>entry?.rule_id===room && entry.enabled);
   return rule!==undefined && (rule.actions?.length!==1 || rule.actions[0]!=='notify');
 }
 

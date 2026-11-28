@@ -99,20 +99,39 @@ pub(super) async fn push_rules(State(app): State<Arc<App>>,headers: HeaderMap) -
 
 // Only per-room notify and mute are writable for now. Do not accept arbitrary
 // rule kinds or conditions until the delivery worker can evaluate them.
-async fn change_room_rule(app: &App, headers: &HeaderMap, room: &str, actions: Option<&Value>) -> Result<Json<Value>> {
+async fn change_room_rule(app: &App, headers: &HeaderMap, kind: &str, room: &str, body: Option<&Value>) -> Result<Json<Value>> {
     let session = app.auth(headers).await?;
     let room = RoomId::parse(room).map_err(|_|invalid())?;
+    let conditions = json!([{"kind":"event_match","key":"room_id","pattern":room.as_str()}]);
+    if let Some(body) = body {
+        let actions = &body["actions"];
+        let mute = actions==&json!([]) || actions==&json!(["dont_notify"]);
+        let fields = body.as_object().ok_or_else(invalid)?;
+        let valid = match kind {
+            "room" => fields.len()==1 && (mute || actions==&json!(["notify"])),
+            "override" => fields.len()==2 && mute && body["conditions"]==conditions,
+            _ => false,
+        };
+        if !valid { return Err(invalid()); }
+    }
     rooms::authorized_partition(app,&session,room.as_str()).await?;
     let user = app.user_id(&session.user);
     account_data::change(app,headers,&user,None,"m.push_rules",|prior| {
         let mut rules = match prior { Some(value) => value.clone(), None => default_push_rules(app,&session)? };
         let global = rules["global"].as_object_mut().ok_or_else(unavailable)?;
-        let entries = global.entry("room").or_insert_with(||json!([])).as_array_mut().ok_or_else(unavailable)?;
+        let entries = global.entry(kind).or_insert_with(||json!([])).as_array_mut().ok_or_else(unavailable)?;
         let existing = entries.iter().position(|rule| rule["rule_id"].as_str()==Some(room.as_str()));
-        match actions {
-            Some(actions) => {
-                let rule = json!({"rule_id":room.as_str(),"default":false,"enabled":true,"actions":actions});
-                if let Some(index) = existing { entries[index] = rule; } else { entries.push(rule); }
+        match body {
+            Some(body) => {
+                let mut rule = json!({"rule_id":room.as_str(),"default":false,"enabled":true,"actions":body["actions"]});
+                if kind=="override" { rule["conditions"] = conditions.clone(); }
+                if let Some(index) = existing { entries[index] = rule; }
+                else if kind=="override" {
+                    // Keep the global master rule first, then apply room mutes
+                    // before default mention and invite rules.
+                    let index = usize::from(entries.first().is_some_and(|entry|entry["rule_id"]==".m.rule.master"));
+                    entries.insert(index,rule);
+                } else { entries.push(rule); }
             },
             None => {
                 let index = existing.ok_or(Error(StatusCode::NOT_FOUND,"M_NOT_FOUND","No such room push rule"))?;
@@ -124,13 +143,19 @@ async fn change_room_rule(app: &App, headers: &HeaderMap, room: &str, actions: O
 }
 
 pub(super) async fn set_room_rule(State(app): State<Arc<App>>, headers: HeaderMap, Path(room): Path<String>, Json(body): Json<Value>) -> Result<Json<Value>> {
-    let actions = &body["actions"];
-    if actions!=&json!([]) && actions!=&json!(["dont_notify"]) && actions!=&json!(["notify"]) { return Err(invalid()); }
-    change_room_rule(&app,&headers,&room,Some(actions)).await
+    change_room_rule(&app,&headers,"room",&room,Some(&body)).await
 }
 
 pub(super) async fn delete_room_rule(State(app): State<Arc<App>>, headers: HeaderMap, Path(room): Path<String>) -> Result<Json<Value>> {
-    change_room_rule(&app,&headers,&room,None).await
+    change_room_rule(&app,&headers,"room",&room,None).await
+}
+
+pub(super) async fn set_room_override(State(app): State<Arc<App>>, headers: HeaderMap, Path(room): Path<String>, Json(body): Json<Value>) -> Result<Json<Value>> {
+    change_room_rule(&app,&headers,"override",&room,Some(&body)).await
+}
+
+pub(super) async fn delete_room_override(State(app): State<Arc<App>>, headers: HeaderMap, Path(room): Path<String>) -> Result<Json<Value>> {
+    change_room_rule(&app,&headers,"override",&room,None).await
 }
 
 pub(super) async fn joined_rooms(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Json<Value>> {
