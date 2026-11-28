@@ -45,21 +45,33 @@ async fn load(app: &App, pk: &str, device: &str) -> Result<(Option<u64>, Pool, F
     Ok((Some(revision),pool,fallback))
 }
 
-async fn replace(app: &App, pk: &str, device: &str, old: Option<u64>, pool: &Pool, fallback: &FallbackPool) -> Result<bool> {
+async fn replace(app: &App, user: &str, device: &str, old: Option<u64>, pool: &Pool, fallback: &FallbackPool) -> Result<bool> {
     let json = serde_json::to_string(pool).map_err(|_| unavailable())?;
     if json.len() > 300_000 { return Err(Error(StatusCode::BAD_REQUEST,"M_LIMIT_EXCEEDED","Test key pool byte limit reached")); }
-    let mut item = key(pk,device);
+    let mut item = key(&partition(user),device);
     item.insert("json".into(),string(json));
     item.insert("fallback".into(),string(serde_json::to_string(fallback).map_err(|_|unavailable())?));
     item.insert("revision".into(),number(old.unwrap_or(0).checked_add(1).ok_or_else(unavailable)?));
-    let req = app.db().await.put_item().table_name(&app.table).set_item(Some(item));
-    let req = match old {
-        Some(rev) => req.condition_expression("revision = :revision").expression_attribute_values(":revision",number(rev)),
-        None => req.condition_expression("attribute_not_exists(pk)"),
-    };
-    match req.send().await {
+    let put = Put::builder().table_name(&app.table).set_item(Some(item));
+    let put = match old {
+        Some(rev) => put.condition_expression("revision = :revision").expression_attribute_values(":revision",number(rev)),
+        None => put.condition_expression("attribute_not_exists(pk)"),
+    }.build().map_err(|_|unavailable())?;
+    let device_active = aws_sdk_dynamodb::types::ConditionCheck::builder().table_name(&app.table)
+        .set_key(Some(key(&format!("devices#{user}"),device)))
+        .condition_expression("attribute_not_exists(revoked_at)").build().map_err(|_|unavailable())?;
+    let write = app.db().await.transact_write_items()
+        .transact_items(TransactWriteItem::builder().put(put).build())
+        .transact_items(TransactWriteItem::builder().condition_check(device_active).build());
+    match write.send().await {
         Ok(_) => Ok(true),
-        Err(err) if err.as_service_error().is_some_and(|e| e.is_conditional_check_failed_exception()) => Ok(false),
+        Err(err) if err.as_service_error().and_then(|e| match e {
+            aws_sdk_dynamodb::operation::transact_write_items::TransactWriteItemsError::TransactionCanceledException(details) => Some(details),
+            _ => None,
+        }).is_some_and(|e| {
+            let reasons=e.cancellation_reasons();
+            !reasons.is_empty() && reasons.iter().all(|r| matches!(r.code(),None | Some("None" | "ConditionalCheckFailed" | "TransactionConflict")))
+        }) => Ok(false),
         Err(_) => Err(unavailable()),
     }
 }
@@ -81,6 +93,7 @@ pub(super) async fn upload(app: &App, session: &Session, mut keys: Map<String,Va
     }
     let pk = partition(&session.user);
     for _ in 0..6 {
+        if app.device_revoked(&session.user,&session.device).await? { return Err(unknown_token()); }
         let (rev,mut pool,mut fallback) = load(app,&pk,&session.device).await?;
         let mut changed = false;
         for (id,value) in &keys {
@@ -104,7 +117,7 @@ pub(super) async fn upload(app: &App, session: &Session, mut keys: Map<String,Va
             }
         }
         if pool.len()+fallback.retired.len() > MAX_KEYS { return Err(Error(StatusCode::BAD_REQUEST,"M_LIMIT_EXCEEDED","Test key pool limit reached")); }
-        if !changed || replace(app,&pk,&session.device,rev,&pool,&fallback).await? { return Ok(key_state(&pool,&fallback)); }
+        if !changed || replace(app,&session.user,&session.device,rev,&pool,&fallback).await? { return Ok(key_state(&pool,&fallback)); }
     }
     Err(unavailable())
 }
@@ -112,16 +125,17 @@ pub(super) async fn upload(app: &App, session: &Session, mut keys: Map<String,Va
 async fn consume(app: &App, user: &str, device: &str) -> Result<Option<(String,Value)>> {
     let pk = partition(user);
     for _ in 0..6 {
+        if app.device_revoked(user,device).await? { return Ok(None); }
         let (rev,mut pool,mut fallback) = load(app,&pk,device).await?;
         let claimed = if let Some((id,key)) = pool.iter_mut().find(|(_,key)| key.is_some()) {
             (id.clone(),key.take().ok_or_else(unavailable)?)
         } else if let Some(key) = &mut fallback.active {
             let claimed = (key.id.clone(),key.key.clone());
-            if key.used { return Ok(Some(claimed)); }
+            if key.used { return Ok((!app.device_revoked(user,device).await?).then_some(claimed)); }
             key.used = true;
             claimed
         } else { return Ok(None); };
-        if replace(app,&pk,device,rev,&pool,&fallback).await? { return Ok(Some(claimed)); }
+        if replace(app,user,device,rev,&pool,&fallback).await? { return Ok(Some(claimed)); }
     }
     Err(unavailable())
 }
@@ -148,10 +162,10 @@ pub(super) async fn claim(State(app): State<Arc<App>>, headers: HeaderMap, Json(
     }
     let mut response = json!({});
     for (user,device) in requests {
-        if app.device_revoked(&user,&device).await? { continue; }
         if let Some((id,value)) = consume(&app,&user,&device).await? {
             response[app.user_id(&user)][device][id] = value;
         }
     }
+    app.auth(&headers).await?;
     Ok(Json(json!({"one_time_keys":response,"failures":{}})))
 }

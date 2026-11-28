@@ -410,7 +410,9 @@ try {
     console.log('PASS: Sliding Sync encryption extensions replay after restart, share classic inbox positions and isolate sessions');
   }
   const {access_token:bobSecond,device_id:bobSecondDevice} = await login('bob',passwords.bob);
-  await upload(publicKeys('@bob:localhost',bobSecondDevice).deviceKeys,200,bobSecond);
+  const secondKeys=publicKeys('@bob:localhost',bobSecondDevice);
+  await upload(secondKeys.deviceKeys,200,bobSecond);
+  if (managed) await request('/keys/upload',{method:'POST',token:bobSecond,body:{one_time_keys:secondKeys.oneTimeKeys}});
   const bobBaseline = (await request('/sync',{token:bob})).next_batch;
   const bobSecondBaseline = (await request('/sync',{token:bobSecond})).next_batch;
   const sendVerification = (kind,txn,messages,status=200) => request(`/sendToDevice/${kind}/${txn}`,{method:'PUT',token:alice,body:{messages},status});
@@ -440,6 +442,14 @@ try {
     const keys=await request('/keys/query',{method:'POST',token:alice,body:{device_keys:{'@bob:localhost':[]}}});
     assert.deepEqual(Object.keys(keys.device_keys['@bob:localhost']),[bobDevice]);
     console.log('PASS: wildcard shares reach the active device without advancing the revoked inbox');
+    const poolRevision=()=>JSON.parse(aws('get-item','--table-name',table,'--consistent-read','--key',JSON.stringify({pk:{S:'one-time#bob'},sk:{S:bobSecondDevice}}),'--projection-expression','revision')).Item.revision.N;
+    const rev=poolRevision();
+    const claim=await request('/keys/claim',{method:'POST',token:alice,body:{one_time_keys:{'@bob:localhost':{
+      [bobDevice]:'signed_curve25519',[bobSecondDevice]:'signed_curve25519',
+    }}}});
+    assert.deepEqual(Object.keys(claim.one_time_keys['@bob:localhost']),[bobDevice]);
+    assert.equal(poolRevision(),rev);
+    console.log('PASS: batch claim returns active device keys without consuming a revoked device key');
   }
   assert.equal((await uploadOneTime()).one_time_key_counts.signed_curve25519, 0);
   assert.deepEqual((await claim()).one_time_keys, {});
