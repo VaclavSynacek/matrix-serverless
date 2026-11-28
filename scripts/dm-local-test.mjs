@@ -425,6 +425,22 @@ try {
   assert.equal((await request(`/sync?since=${encodeURIComponent(firstInbox.next_batch)}`,{token:bob})).to_device.events[0].type,'m.key.verification.cancel');
   await sendVerification('m.key.verification.request','outside',{'@outside:localhost':{'*':verification}},403);
   console.log('PASS: verification event transport, deduplicated wildcard delivery and recipient isolation');
+  if (managed) {
+    const lostPath=`/devices/${bobSecondDevice}`;
+    const prompt=await request(lostPath,{method:'DELETE',token:bob,body:{},status:401});
+    await request(lostPath,{method:'DELETE',token:bob,body:{auth:{type:'m.login.password',session:prompt.session,
+      identifier:{type:'m.id.user',user:'bob'},password:passwords.bob}}});
+    const lostHead=()=>JSON.parse(aws('get-item','--table-name',table,'--consistent-read','--key',JSON.stringify({pk:{S:`inbox#bob#${bobSecondDevice}`},sk:{S:'head'}}))).Item.seq.N;
+    const before=lostHead();
+    const cursor=(await request('/sync',{token:bob})).next_batch;
+    await sendVerification('m.key.verification.request','after-revoke',{'@bob:localhost':{'*':verification,[bobSecondDevice]:verification}});
+    const after=await request(`/sync?since=${encodeURIComponent(cursor)}`,{token:bob});
+    assert.deepEqual(after.to_device.events,[{type:'m.key.verification.request',sender:'@alice:localhost',content:verification}]);
+    assert.equal(lostHead(),before);
+    const keys=await request('/keys/query',{method:'POST',token:alice,body:{device_keys:{'@bob:localhost':[]}}});
+    assert.deepEqual(Object.keys(keys.device_keys['@bob:localhost']),[bobDevice]);
+    console.log('PASS: wildcard shares reach the active device without advancing the revoked inbox');
+  }
   assert.equal((await uploadOneTime()).one_time_key_counts.signed_curve25519, 0);
   assert.deepEqual((await claim()).one_time_keys, {});
   const fallbackA = fallbackKey();

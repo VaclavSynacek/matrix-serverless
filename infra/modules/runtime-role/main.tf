@@ -42,7 +42,7 @@ resource "aws_iam_role_policy" "runtime" {
     { Effect = "Allow", Action = ["logs:CreateLogStream", "logs:PutLogEvents"], Resource = "${aws_cloudwatch_log_group.runtime.arn}:*" },
     { Effect = "Allow", Action = ["dynamodb:GetItem", "dynamodb:Query"], Resource = var.table_arn },
     { Effect = "Allow", Action = ["dynamodb:DeleteItem"], Resource = var.table_arn, Condition = { "ForAllValues:StringEquals" = { "dynamodb:LeadingKeys" = ["session"] } } },
-    { Effect = "Allow", Action = ["dynamodb:ConditionCheckItem"], Resource = var.table_arn, Condition = { "ForAllValues:StringLike" = { "dynamodb:LeadingKeys" = concat(["roster", "credential"], local.fixture_condition_keys, ["rooms#*", "private#*"]) } } },
+    { Effect = "Allow", Action = ["dynamodb:ConditionCheckItem"], Resource = var.table_arn, Condition = { "ForAllValues:StringLike" = { "dynamodb:LeadingKeys" = concat(["roster", "credential"], local.fixture_condition_keys, ["rooms#*", "private#*", "devices#*"]) } } },
     { Effect = "Allow", Action = ["dynamodb:PutItem"], Resource = var.table_arn, Condition = { "ForAllValues:StringEquals" = { "dynamodb:LeadingKeys" = concat(["session"], local.fixture_room_keys, ["txn", "cross-signing"], local.fixture_user_keys) } } },
     { Effect = "Allow", Action = ["dynamodb:UpdateItem"], Resource = var.table_arn, Condition = { "ForAllValues:StringEquals" = { "dynamodb:LeadingKeys" = concat(local.fixture_room_keys, ["device-directory", "credential", "session"]) } } },
     { Effect = "Allow", Action = ["dynamodb:PutItem", "dynamodb:UpdateItem"], Resource = var.table_arn, Condition = { "ForAllValues:StringLike" = { "dynamodb:LeadingKeys" = ["txn", "inbox#*"] } } },

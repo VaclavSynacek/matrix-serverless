@@ -49,16 +49,21 @@ async fn recipients(app: &App,user: &str, explicit: HashMap<String,Value>) -> Re
             || !device.bytes().all(|b|b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))) { return Err(invalid()); }
     }
     if let Some(wildcard) = explicit.get("*") {
-        let page = app.db().await.query().table_name(&app.table).consistent_read(true)
-            .key_condition_expression("pk = :pk").expression_attribute_values(":pk",string(pk))
-            .limit(9).send().await.map_err(|_|unavailable())?;
-        if page.items().len()>8 || page.last_evaluated_key().is_some_and(|key|!key.is_empty()) {
-            return Err(Error(StatusCode::BAD_REQUEST,"M_LIMIT_EXCEEDED","Too many test recipients"));
+        let mut result = Vec::new();
+        let mut cursor = None;
+        loop {
+            let page = app.db().await.query().table_name(&app.table).consistent_read(true)
+                .key_condition_expression("pk = :pk").expression_attribute_values(":pk",string(&pk))
+                .limit(17).set_exclusive_start_key(cursor).send().await.map_err(|_|unavailable())?;
+            for row in page.items() {
+                let device = text(row,"sk").ok_or_else(unavailable)?;
+                if app.device_revoked(user,device).await? { continue; }
+                result.push((device.to_owned(),explicit.get(device).unwrap_or(wildcard).clone()));
+                if result.len()>16 { return Err(Error(StatusCode::BAD_REQUEST,"M_LIMIT_EXCEEDED","Too many active recipients")); }
+            }
+            cursor = page.last_evaluated_key.filter(|key|!key.is_empty());
+            if cursor.is_none() { return Ok(result); }
         }
-        return page.items().iter().map(|row|{
-            let device = text(row,"sk").ok_or_else(unavailable)?;
-            Ok((device.to_owned(),explicit.get(device).unwrap_or(wildcard).clone()))
-        }).collect();
     }
     let mut result = Vec::new();
     for (device,content) in explicit {
@@ -88,29 +93,42 @@ pub(super) async fn send(State(app): State<Arc<App>>, headers: HeaderMap, Path((
         for (device,content) in recipients(&app,user,devices).await? {
             if app.device_revoked(user,&device).await? { continue; }
             let event = json!({"sender":app.user_id(&session.user),"type":kind,"content":content});
-            deliveries.push((partition(user,&device),event.to_string()));
+            deliveries.push((user.to_owned(),device,event.to_string()));
             if deliveries.len() > 16 { return Err(invalid()); }
         }
     }
     for attempt in 0..6 {
+        if attempt>0 { app.auth(&headers).await?; }
         if app.read("txn",&txn_key).await?.is_some() { return Ok(Json(json!({}))); }
         let put = |row| -> Result<TransactWriteItem> {
             let put = Put::builder().table_name(&app.table).set_item(Some(row)).condition_expression("attribute_not_exists(pk)").build().map_err(|_| unavailable())?;
             Ok(TransactWriteItem::builder().put(put).build())
         };
         let mut actions = vec![put(key("txn",&txn_key))?];
-        for (pk,event) in &deliveries {
-            let head = head_for(&app,pk).await?;
+        let mut active = std::collections::BTreeSet::from([(&session.user,&session.device)]);
+        for (user,device,event) in &deliveries {
+            if app.device_revoked(user,device).await? { continue; }
+            active.insert((user,device));
+            let pk = partition(user,device);
+            let head = head_for(&app,&pk).await?;
             let next = head.checked_add(1).ok_or_else(unavailable)?;
-            let update = Update::builder().table_name(&app.table).set_key(Some(key(pk,"head")))
+            let update = Update::builder().table_name(&app.table).set_key(Some(key(&pk,"head")))
                 .update_expression("SET seq = :next").expression_attribute_values(":next",number(next));
             let update = if head == 0 { update.condition_expression("attribute_not_exists(pk)") } else {
                 update.condition_expression("seq = :old").expression_attribute_values(":old",number(head))
             }.build().map_err(|_| unavailable())?;
             actions.push(TransactWriteItem::builder().update(update).build());
-            let mut row = key(pk,&event_key(next));
+            let mut row = key(&pk,&event_key(next));
             row.insert("json".into(),string(event));
             actions.push(put(row)?);
+        }
+        // A revocation racing a share forces the inbox write to retry. The
+        // next attempt drops that device without starving active recipients.
+        for (user,device) in active {
+            let check = aws_sdk_dynamodb::types::ConditionCheck::builder().table_name(&app.table)
+                .set_key(Some(key(&format!("devices#{user}"),device)))
+                .condition_expression("attribute_not_exists(revoked_at)").build().map_err(|_|unavailable())?;
+            actions.push(TransactWriteItem::builder().condition_check(check).build());
         }
         if app.db().await.transact_write_items().set_transact_items(Some(actions)).send().await.is_ok() { return Ok(Json(json!({}))); }
         tokio::time::sleep(Duration::from_millis(20 * (attempt+1))).await;
