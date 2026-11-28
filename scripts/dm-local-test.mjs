@@ -1565,6 +1565,25 @@ try {
         }};
     }
     const restoreServer=async()=>{
+      const old = managed ? await login('alice',passwords.alice) : undefined;
+      if (old) {
+        const path = `/devices/${encodeURIComponent(old.device_id)}`;
+        const revoke = (body,status) => request(path,{method:'DELETE',token:starter.access_token,body,status});
+        const prompt = await revoke({},401);
+        await revoke({auth:{type:'m.login.password',identifier:{type:'m.id.user',user:'alice'},session:prompt.session,password:passwords.alice}},200);
+        await request('/sync',{token:old.access_token,status:401});
+      }
+      const classic = since => request(`/sync${since?`?since=${encodeURIComponent(since)}`:''}`,{token:starter.access_token});
+      const slide = pos => request(`/org.matrix.simplified_msc3575/sync${pos?`?pos=${encodeURIComponent(pos)}`:''}`,{
+        prefix:'/_matrix/client/unstable',method:'POST',token:starter.access_token,
+        body:{conn_id:'restore-continuity',room_subscriptions:{[target]:{timeline_limit:10,required_state:[['m.room.encryption','']]}},extensions:{e2ee:{enabled:true}}},
+      });
+      const syncBefore = await classic();
+      assert.ok(syncBefore.rooms.join[target].timeline.events.some(event=>event.type==='m.room.encrypted'));
+      const slideBefore = experimentalRooms ? await slide() : undefined;
+      if (slideBefore) assert.ok(slideBefore.rooms[target].timeline.some(event=>event.type==='m.room.encrypted'));
+      // This snapshot is taken after revocation. Restoring an older snapshot
+      // requires separately reconciling revocations before serving traffic.
       await stop();
       const source=table;
       const {Items}=JSON.parse(aws('scan','--table-name',source,'--consistent-read'));
@@ -1575,6 +1594,14 @@ try {
         assert.deepEqual(result.UnprocessedItems,{});
       }
       await start();
+      const syncAfter = await classic(syncBefore.next_batch);
+      assert.equal(syncAfter.rooms.join[target]?.timeline?.events?.length??0,0);
+      if (slideBefore) assert.deepEqual((await slide(slideBefore.pos)).rooms,{});
+      if (old) {
+        assert.equal((await request('/sync',{token:old.access_token,status:401})).errcode,'M_UNKNOWN_TOKEN');
+        assert.ok(!(await request('/devices',{token:starter.access_token})).devices.some(device=>device.device_id===old.device_id));
+      }
+      console.log(`PASS: copied recovery snapshot preserves sync positions${old?' and prior device revocation':''}`);
     };
     await checkRecovery({request,base,attachment,restoreServer,user:starter.user_id,room:target,token:starter.access_token,
       device:starter.device_id,sliding:experimentalRooms,loginReplacement:()=>login('alice',passwords.alice)});
