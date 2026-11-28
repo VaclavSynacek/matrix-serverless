@@ -15,6 +15,12 @@
     "after": "POST /createRoom returned 200; Element X opened the DM timeline and displayed the invitation to Bob.",
     "boundary": "Local UI test, not a production rollout or a new end-to-end push test."
   },
+  "encrypted_image_preview": {
+    "environment": "Disposable Android emulator, local native listener, and S3-compatible media fixture",
+    "before": "A Matrix SDK sender uploaded an encrypted PNG and separately encrypted thumbnail. Element X requested anonymous legacy downloads, received 404, and displayed an error on opening the image.",
+    "after": "On a fresh stock Element X session after advertising authenticated media, the app requested both MXC objects through the authenticated client v1 route, received 200, and rendered the full synthetic image in its viewer.",
+    "boundary": "Android emulator only; iOS runtime and refresh of existing sessions were not exercised. The inspected Element X iOS release uses the same Rust SDK media endpoint selector."
+  },
   "staging_rehearsal": {
     "region": "eu-central-1",
     "verified": [

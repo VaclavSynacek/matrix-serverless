@@ -792,11 +792,15 @@ pub(crate) fn router(table: String, server: String) -> Router {
         .allow_headers([header::AUTHORIZATION,header::CONTENT_TYPE,header::ACCEPT,header::HeaderName::from_static("x-requested-with")])
         .expose_headers([header::CONTENT_DISPOSITION,header::CONTENT_LENGTH])
         .max_age(Duration::from_secs(600));
+    let advertise_media = std::env::var("MATRIX_DM_MEDIA_BUCKET").is_ok_and(|value|!value.is_empty());
     let router = Router::new().merge(media::routes())
         .route("/.well-known/matrix/client",get(accounts::discovery))
         .route("/_matrix/client/versions", get(move || async move {
             let mut versions = json!({"versions":["v1.1"]});
-            if advertise_sliding { versions["unstable_features"] = json!({"org.matrix.simplified_msc3575":true}); }
+            // Ruma clients can select authenticated downloads by feature
+            // without this server claiming full Matrix v1.11 support.
+            if advertise_media { versions["unstable_features"]["org.matrix.msc3916.stable"] = json!(true); }
+            if advertise_sliding { versions["unstable_features"]["org.matrix.simplified_msc3575"] = json!(true); }
             Json(versions)
         }))
         .route("/_matrix/client/v1/rooms/{room}/timestamp_to_event",get(timestamp::lookup))

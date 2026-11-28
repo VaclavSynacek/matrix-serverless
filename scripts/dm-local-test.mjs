@@ -113,6 +113,11 @@ try {
   await request('/sync', { status: 401 });
   const { access_token: alice, device_id: aliceDevice } = await login('alice', passwords.alice);
   const { access_token: bob, device_id: bobDevice } = await login('bob', passwords.bob);
+  const versionsResponse=await fetch(`${base}/_matrix/client/versions`,{signal:AbortSignal.timeout(10000)});
+  assert.equal(versionsResponse.status,200);
+  const versionInfo=await versionsResponse.json();
+  assert.deepEqual(versionInfo.versions,['v1.1']);
+  assert.equal(versionInfo.unstable_features?.['org.matrix.msc3916.stable'],testMedia?true:undefined);
   if (testMedia) {
     const localMedia = (path,{token,...opts}={}) => fetch(base+path,{...opts,signal:AbortSignal.timeout(30000),
       headers:{...opts.headers,...(token&&{authorization:`Bearer ${token}`})}});
@@ -129,7 +134,10 @@ try {
     const {content_uri:mxc} = await upload.json();
     assert.match(mxc,/^mxc:\/\/localhost\/[a-zA-Z0-9_-]{43}$/);
     const id = mxc.split('/').at(-1);
-    const download = `/_matrix/client/v1/media/download/localhost/${id}`;
+    // Ruma-based Element X chooses this versioned route via the feature flag
+    // even when the server intentionally advertises only Matrix v1.1.
+    const mediaPrefix=versionInfo.unstable_features?.['org.matrix.msc3916.stable']?'/_matrix/client/v1/media':'/_matrix/media/v3';
+    const download = `${mediaPrefix}/download/localhost/${id}`;
     assert.equal((await localMedia(download)).status,401);
     const legacy = `/_matrix/media/v3/download/localhost/${id}`;
     assert.equal((await localMedia(legacy)).status,404);
@@ -179,7 +187,7 @@ try {
       for (let size=0;size<=limit;size+=chunk.length) yield chunk;
     }
     assert.equal((await localMedia(uploadUrl,{method:'POST',token:alice,body:tooLarge(),duplex:'half'})).status,413);
-    console.log('PASS: authenticated MXC multipart upload and download, client decryption, and streaming size enforcement');
+    console.log('PASS: authenticated media discovery, MXC upload/download, byte-exact client decryption and streaming size enforcement');
   }
   if (pushFixture) {
     const pusher = {kind:'http',app_id:'io.element.android.x',pushkey:'fake-regression-token',app_display_name:'Element X',device_display_name:'Test',lang:'en',
