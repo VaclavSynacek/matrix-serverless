@@ -12,9 +12,10 @@ function fixture() {
   const endpoint={function_name,auth_type:'IamAuth',endpoint_name:'matrix'};
   const change=(type,actions,before,after,after_unknown)=>({mode:'managed',type,address:`module.family.${type}.matrix`,change:{actions,before,after,after_unknown}});
   return {format_version:'1.2',errored:false,resource_changes:[
-    change('aws_lambdaweb_function_revision',['create','delete'],revision('native/current.zip','old'),revision(`native/rollback/${digest}.zip`,undefined),{revision_id:true}),
+    {...change('aws_lambdaweb_function_revision',['no-op'],null,revision(`native/rollback/${digest}.zip`,'previous'),{}),address:'module.family.aws_lambdaweb_function_revision.rollback[0]'},
     change('aws_lambdaweb_function_endpoint',['update'],{...endpoint,revision_weight:[{revision_id:'old',weight:100}]},
-      {...endpoint,revision_weight:[{weight:100}]},{revision_weight:[{revision_id:true}]}),
+      {...endpoint,revision_weight:[{revision_id:'previous',weight:100}]},{}),
+    change('aws_lambdaweb_function_revision',['no-op'],null,revision('native/current.zip','old'),{}),
   ]};
 }
 
@@ -26,10 +27,10 @@ test('accepts only a retained, content-addressed rollback with unchanged service
 test('refuses changes to other resources, incomplete plans and state moves',()=>{
   const plan=fixture();
   plan.resource_changes.push({mode:'managed',type:'aws_dynamodb_table',change:{actions:['update']}});
-  assert.throws(()=>checkFamilyRollbackPlan(plan,digest),/only a revision/);
+  assert.throws(()=>checkFamilyRollbackPlan(plan,digest),/only an in-place/);
   assert.throws(()=>checkFamilyRollbackPlan({...fixture(),complete:false},digest),/complete/);
-  plan.resource_changes[2].change.actions=['no-op'];
-  plan.resource_changes[2].previous_address='old.table';
+  plan.resource_changes[3].change.actions=['no-op'];
+  plan.resource_changes[3].previous_address='old.table';
   assert.throws(()=>checkFamilyRollbackPlan(plan,digest),/must not move/);
 });
 
@@ -49,6 +50,8 @@ test('refuses environment drift, uncertain settings and replacement of the endpo
 test('refuses traffic splits and an unresolved artifact version',()=>{
   const plan=fixture();plan.resource_changes[1].change.after.revision_weight[0].weight=50;
   assert.throws(()=>checkFamilyRollbackPlan(plan,digest),/all traffic/);
+  const wrongRevision=fixture(); wrongRevision.resource_changes[1].change.after.revision_weight[0].revision_id='other';
+  assert.throws(()=>checkFamilyRollbackPlan(wrongRevision,digest),/all traffic/);
   const other=fixture(); delete other.resource_changes[0].change.after.build_config[0].code_config[0].s3_object[0].version_id;
   assert.throws(()=>checkFamilyRollbackPlan(other,digest),/versioned/);
 });

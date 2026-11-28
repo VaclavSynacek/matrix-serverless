@@ -17,14 +17,14 @@ export function checkFamilyRollbackPlan(plan,digest) {
   const managed=plan.resource_changes.filter(row=>row.mode==='managed');
   requireThat(managed.every(row=>!row.previous_address && !row.change?.importing && !row.deposed),'Rollback must not move, import, or clean up deposed resources');
   const changes=managed.filter(row=>!equal(row.change?.actions,['no-op']));
-  requireThat(changes.length===2,'Expected only a revision replacement and endpoint switch; retain the ZIP in a separate apply first');
-  const revision=changes.find(row=>row.type===revisionType);
-  const endpoint=changes.find(row=>row.type===endpointType);
-  requireThat(revision?.address?.endsWith(`${revisionType}.matrix`) && endpoint?.address===revision.address.replace(`${revisionType}.matrix`,`${endpointType}.matrix`),
-    'Expected a matched family revision and endpoint');
-  requireThat(equal(revision.change.actions,['create','delete']) && equal(endpoint.change.actions,['update']),
-    'Expected create-before-destroy for the revision and an in-place endpoint update');
-  const {before,after,after_unknown:unknown}=revision.change;
+  const endpoint=changes[0];
+  requireThat(changes.length===1 && endpoint?.type===endpointType && endpoint.address?.endsWith(`${endpointType}.matrix`)
+    && equal(endpoint.change.actions,['update']),'Expected only an in-place family endpoint update; retain the rollback revision separately first');
+  const prefix=endpoint.address.slice(0,-`${endpointType}.matrix`.length);
+  const current=managed.find(row=>row.type===revisionType && row.address===`${prefix}${revisionType}.matrix`);
+  const rollback=managed.find(row=>row.type===revisionType && row.address===`${prefix}${revisionType}.rollback[0]`);
+  requireThat(current && rollback,'Expected both retained family revisions in the plan');
+  const before=current.change.after, after=rollback.change.after, unknown=rollback.change.after_unknown;
   const object=side=>side?.build_config?.[0]?.code_config?.[0]?.s3_object?.[0];
   const buildSettings=side=>side?.build_config?.map(config=>without(config,'code_config'));
   const serviceSettings=side=>side?.service_config?.map(config=>without(config,'telemetry_config_actual'));
@@ -34,14 +34,15 @@ export function checkFamilyRollbackPlan(plan,digest) {
     && equal(without(before,'build_config','service_config','arn','revision_id'),without(after,'build_config','service_config','arn','revision_id')),
     'Rollback cannot change runtime, service configuration, or function identity');
   const old=object(before), next=object(after);
-  requireThat(old?.bucket && next?.bucket===old.bucket && next?.version_id && next.key===`native/rollback/${digest}.zip` && next.key!==old.key,
+  requireThat(typeof before.revision_id==='string' && before.revision_id && typeof after.revision_id==='string' && after.revision_id!==before.revision_id
+    && old?.bucket && next?.bucket===old.bucket && next?.version_id && next.key===`native/rollback/${digest}.zip` && next.key!==old.key,
     'Expected the approved versioned rollback ZIP in the existing release bucket');
   const oldEndpoint=endpoint.change.before, newEndpoint=endpoint.change.after;
   requireThat(oldEndpoint?.function_name===before.function_name && newEndpoint?.auth_type==='IamAuth'
     && equal(without(oldEndpoint,'revision_weight'),without(newEndpoint,'revision_weight'))
     && oldEndpoint.revision_weight?.length===1 && oldEndpoint.revision_weight[0].revision_id===before.revision_id
     && oldEndpoint.revision_weight[0].weight===100 && newEndpoint.revision_weight?.length===1 && newEndpoint.revision_weight[0].weight===100
-    && endpoint.change.after_unknown?.revision_weight?.[0]?.revision_id===true,
+    && newEndpoint.revision_weight[0].revision_id===after.revision_id && !configUnknown(endpoint.change.after_unknown),
     'Expected the existing private endpoint to switch all traffic from the current revision');
 }
 

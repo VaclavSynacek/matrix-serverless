@@ -8,6 +8,9 @@ mock_provider "aws" {
   mock_resource "aws_iam_role" {
     defaults = { arn = "arn:aws:iam::123456789012:role/family-example" }
   }
+  mock_resource "aws_s3_object" {
+    defaults = { version_id = "mock-retained-version" }
+  }
   mock_resource "aws_lambdaweb_function" {
     defaults = { arn = "arn:aws:lambda:eu-central-1:123456789012:function:family-example" }
   }
@@ -126,7 +129,7 @@ run "rollback_plan" {
   }
   assert {
     condition = (
-      aws_lambdaweb_function_revision.matrix.build_config[0].code_config[0].s3_object[0].key == "native/rollback/${filesha256("tests/composition.tftest.hcl")}.zip" &&
+      aws_lambdaweb_function_revision.rollback[0].build_config[0].code_config[0].s3_object[0].key == "native/rollback/${filesha256("tests/composition.tftest.hcl")}.zip" &&
       aws_lambdaweb_function_revision.matrix.service_config[0].environment_variables.MATRIX_DM_SERVER == "chat.example.org" &&
       aws_lambdaweb_function_revision.matrix.service_config[0].environment_variables.MATRIX_DM_TABLE == "family-example-matrix"
     )
@@ -137,7 +140,7 @@ run "rollback_plan" {
 run "reject_rollback_without_archive" {
   command = plan
   variables { use_rollback = true }
-  expect_failures = [aws_lambdaweb_function_revision.matrix]
+  expect_failures = [aws_lambdaweb_function_endpoint.matrix]
 }
 
 run "reject_non_dns_matrix_identity" {

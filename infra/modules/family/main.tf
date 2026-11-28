@@ -135,10 +135,6 @@ module "artifact" {
   rollback_archive = var.rollback_archive
 }
 
-locals {
-  serving_artifact = var.use_rollback && var.rollback_archive != null ? module.artifact.rollback : module.artifact.release
-}
-
 module "push" {
   count           = var.push_archive == null ? 0 : 1
   source          = "../push"
@@ -155,20 +151,14 @@ module "push" {
 resource "aws_lambdaweb_function" "matrix" { function_name = var.name }
 
 resource "aws_lambdaweb_function_revision" "matrix" {
-  lifecycle {
-    create_before_destroy = true
-    precondition {
-      condition     = !var.use_rollback || var.rollback_archive != null
-      error_message = "Set rollback_archive to a tested previous ZIP before selecting rollback."
-    }
-  }
+  lifecycle { create_before_destroy = true }
   function_name = aws_lambdaweb_function.matrix.function_name
   build_config {
     code_config {
       s3_object {
-        bucket     = local.serving_artifact.bucket
-        key        = local.serving_artifact.key
-        version_id = local.serving_artifact.version_id
+        bucket     = module.artifact.release.bucket
+        key        = module.artifact.release.key
+        version_id = module.artifact.release.version_id
       }
     }
     runtime_config { runtime = "nodejs26.x" }
@@ -177,18 +167,44 @@ resource "aws_lambdaweb_function_revision" "matrix" {
     execution_role_arn              = module.runtime_role.role_arn
     timeout_seconds                 = 120
     max_concurrency_per_environment = 64
-    environment_variables = merge({
-      MATRIX_DM_TABLE                          = module.storage.table.name
-      MATRIX_DM_SERVER                         = terraform_data.matrix_identity.input
-      MATRIX_DM_MEDIA_BUCKET                   = module.media.bucket.name
-      MATRIX_MANAGED_USERS                     = "true"
-      MATRIX_EXPERIMENTAL_ROOMS                = "true"
-      MATRIX_DISABLE_DM_FIXTURE                = "true"
-      MATRIX_ADVERTISE_SIMPLIFIED_SLIDING_SYNC = tostring(var.advertise_simplified_sliding_sync)
-      }, var.push_archive == null ? {} : {
-      MATRIX_PUSH_GATEWAY_URL    = "https://matrix.org/_matrix/push/v1/notify"
-      MATRIX_PUSH_OUTBOX_ENABLED = tostring(module.push[0].enabled)
-    })
+    environment_variables           = local.runtime_environment
+  }
+}
+
+locals {
+  runtime_environment = merge({
+    MATRIX_DM_TABLE                          = module.storage.table.name
+    MATRIX_DM_SERVER                         = terraform_data.matrix_identity.input
+    MATRIX_DM_MEDIA_BUCKET                   = module.media.bucket.name
+    MATRIX_MANAGED_USERS                     = "true"
+    MATRIX_EXPERIMENTAL_ROOMS                = "true"
+    MATRIX_DISABLE_DM_FIXTURE                = "true"
+    MATRIX_ADVERTISE_SIMPLIFIED_SLIDING_SYNC = tostring(var.advertise_simplified_sliding_sync)
+    }, var.push_archive == null ? {} : {
+    MATRIX_PUSH_GATEWAY_URL    = "https://matrix.org/_matrix/push/v1/notify"
+    MATRIX_PUSH_OUTBOX_ENABLED = tostring(module.push[0].enabled)
+  })
+}
+
+resource "aws_lambdaweb_function_revision" "rollback" {
+  count         = var.rollback_archive == null ? 0 : 1
+  function_name = aws_lambdaweb_function.matrix.function_name
+  lifecycle { create_before_destroy = true }
+  build_config {
+    code_config {
+      s3_object {
+        bucket     = module.artifact.rollback.bucket
+        key        = module.artifact.rollback.key
+        version_id = module.artifact.rollback.version_id
+      }
+    }
+    runtime_config { runtime = "nodejs26.x" }
+  }
+  service_config {
+    execution_role_arn              = module.runtime_role.role_arn
+    timeout_seconds                 = 120
+    max_concurrency_per_environment = 64
+    environment_variables           = local.runtime_environment
   }
 }
 
@@ -197,8 +213,14 @@ resource "aws_lambdaweb_function_endpoint" "matrix" {
   endpoint_name = "matrix"
   endpoint_type = "HomeRegion"
   auth_type     = "IamAuth"
+  lifecycle {
+    precondition {
+      condition     = !var.use_rollback || var.rollback_archive != null
+      error_message = "Set rollback_archive to a tested previous ZIP before selecting rollback."
+    }
+  }
   revision_weight {
-    revision_id = aws_lambdaweb_function_revision.matrix.revision_id
+    revision_id = var.use_rollback && var.rollback_archive != null ? aws_lambdaweb_function_revision.rollback[0].revision_id : aws_lambdaweb_function_revision.matrix.revision_id
     weight      = 100
   }
   scaling_config { max_environments = 2 }
