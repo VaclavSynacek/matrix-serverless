@@ -35,6 +35,24 @@ test('forward switches require the approved current ZIP and start on the retaine
   assert.throws(()=>checkFamilyRollbackPlan(fixture(),currentDigest,{direction:'forward'}),/all traffic/);
 });
 
+test('staging mode permits only the disposable managed stack and its retained native ZIP',()=>{
+  const plan=fixture();
+  for (const row of plan.resource_changes) {
+    row.address=row.address.replace('module.family.','').replace(/\.matrix$/,'.probe');
+    for (const side of [row.change.before,row.change.after].filter(Boolean)) {
+      side.function_name='matrix-g0-native';
+      const env=side.service_config?.[0].environment_variables;
+      if (env) Object.assign(env,{MATRIX_DM_TABLE:'matrix-g0-dm-test',MATRIX_DM_SERVER:'fixture.cloudfront.net',MATRIX_MANAGED_USERS:'true'});
+    }
+  }
+  const oldRevision=plan.resource_changes[0].change.after;
+  oldRevision.build_config[0].code_config[0].s3_object[0].key=`native/${digest}.zip`;
+  assert.doesNotThrow(()=>checkFamilyRollbackPlan(plan,digest,{staging:true}));
+  assert.throws(()=>checkFamilyRollbackPlan(plan,digest),/only an in-place/);
+  oldRevision.service_config[0].environment_variables.MATRIX_DM_SERVER='chat.example.org';
+  assert.throws(()=>checkFamilyRollbackPlan(plan,currentDigest,{staging:true,direction:'forward'}),/disposable managed/);
+});
+
 test('refuses changes to other resources, incomplete plans and state moves',()=>{
   const plan=fixture();
   plan.resource_changes.push({mode:'managed',type:'aws_dynamodb_table',change:{actions:['update']}});
