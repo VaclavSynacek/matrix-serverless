@@ -10,8 +10,9 @@ const equal=(a,b)=>isDeepStrictEqual(a,b);
 const revisionType='aws_lambdaweb_function_revision';
 const endpointType='aws_lambdaweb_function_endpoint';
 
-export function checkFamilyRollbackPlan(plan,digest) {
-  requireThat(typeof digest==='string' && /^[a-f0-9]{64}$/.test(digest),'Specify the SHA-256 of the approved previous ZIP');
+export function checkFamilyRollbackPlan(plan,digest,{direction='rollback'}={}) {
+  requireThat(direction==='rollback' || direction==='forward','Expected rollback or forward');
+  requireThat(typeof digest==='string' && /^[a-f0-9]{64}$/.test(digest),'Specify the SHA-256 of the approved destination ZIP');
   requireThat(/^1\./.test(plan?.format_version??'') && plan.errored===false && plan.complete!==false
     && !plan.deferred_changes?.length && Array.isArray(plan.resource_changes),'Expected a complete OpenTofu JSON plan');
   const managed=plan.resource_changes.filter(row=>row.mode==='managed');
@@ -24,34 +25,44 @@ export function checkFamilyRollbackPlan(plan,digest) {
   const current=managed.find(row=>row.type===revisionType && row.address===`${prefix}${revisionType}.matrix`);
   const rollback=managed.find(row=>row.type===revisionType && row.address===`${prefix}${revisionType}.rollback[0]`);
   requireThat(current && rollback,'Expected both retained family revisions in the plan');
-  const before=current.change.after, after=rollback.change.after, unknown=rollback.change.after_unknown;
+  const [source,destination]=direction==='rollback'?[current,rollback]:[rollback,current];
+  const before=source.change.after, after=destination.change.after;
+  const expectedKey=direction==='rollback'?`native/rollback/${digest}.zip`:`native/${digest}.zip`;
   const object=side=>side?.build_config?.[0]?.code_config?.[0]?.s3_object?.[0];
   const buildSettings=side=>side?.build_config?.map(config=>without(config,'code_config'));
   const serviceSettings=side=>side?.service_config?.map(config=>without(config,'telemetry_config_actual'));
   const configUnknown=(value)=>value===true || (value!==null && typeof value==='object' && Object.values(value).some(configUnknown));
+  const unknownSettings=row=>{
+    const unknown=row.change.after_unknown;
+    return configUnknown(unknown?.build_config) || configUnknown(unknown?.service_config?.map?.(config=>without(config,'telemetry_config_actual')) ?? unknown?.service_config);
+  };
   requireThat(before?.function_name && before.function_name===after?.function_name && equal(buildSettings(before),buildSettings(after))
-    && equal(serviceSettings(before),serviceSettings(after)) && !configUnknown(unknown?.service_config?.map?.(config=>without(config,'telemetry_config_actual')) ?? unknown?.service_config)
+    && equal(serviceSettings(before),serviceSettings(after)) && !unknownSettings(source) && !unknownSettings(destination)
     && equal(without(before,'build_config','service_config','arn','revision_id'),without(after,'build_config','service_config','arn','revision_id')),
-    'Rollback cannot change runtime, service configuration, or function identity');
+    'Revision switch cannot change runtime, service configuration, or function identity');
   const old=object(before), next=object(after);
   requireThat(typeof before.revision_id==='string' && before.revision_id && typeof after.revision_id==='string' && after.revision_id!==before.revision_id
-    && old?.bucket && next?.bucket===old.bucket && next?.version_id && next.key===`native/rollback/${digest}.zip` && next.key!==old.key,
-    'Expected the approved versioned rollback ZIP in the existing release bucket');
+    && old?.bucket && next?.bucket===old.bucket && next?.version_id && next.key===expectedKey && next.key!==old.key,
+    'Expected the approved versioned destination ZIP in the existing release bucket');
   const oldEndpoint=endpoint.change.before, newEndpoint=endpoint.change.after;
   requireThat(oldEndpoint?.function_name===before.function_name && newEndpoint?.auth_type==='IamAuth'
     && equal(without(oldEndpoint,'revision_weight'),without(newEndpoint,'revision_weight'))
     && oldEndpoint.revision_weight?.length===1 && oldEndpoint.revision_weight[0].revision_id===before.revision_id
     && oldEndpoint.revision_weight[0].weight===100 && newEndpoint.revision_weight?.length===1 && newEndpoint.revision_weight[0].weight===100
     && newEndpoint.revision_weight[0].revision_id===after.revision_id && !configUnknown(endpoint.change.after_unknown),
-    'Expected the existing private endpoint to switch all traffic from the current revision');
+    'Expected the existing private endpoint to switch all traffic to the approved revision');
 }
 
 if (process.argv[1] && import.meta.url===pathToFileURL(process.argv[1]).href) {
   try {
-    if(process.argv.length!==3) throw Error('Usage: tofu show -json <saved-plan> | node scripts/check-family-rollback-plan.mjs <previous-zip-sha256>');
+    const [digest,flag,extra]=process.argv.slice(2);
+    if(!digest || extra || (flag && flag!=='--forward')) {
+      throw Error('Usage: tofu show -json <saved-plan> | node scripts/check-family-rollback-plan.mjs <destination-zip-sha256> [--forward]');
+    }
+    const direction=flag==='--forward'?'forward':'rollback';
     let plan;
     try { plan=JSON.parse(readFileSync(0,'utf8')); } catch { throw Error('Invalid OpenTofu JSON input'); }
-    checkFamilyRollbackPlan(plan,process.argv[2]);
-    console.log('PASS: code-only rollback plan. Apply was not run; verify code/data compatibility separately.');
+    checkFamilyRollbackPlan(plan,digest,{direction});
+    console.log(`PASS: endpoint-only ${direction} plan. Apply was not run; verify code/data compatibility separately.`);
   } catch(error) { console.error(error.message); process.exitCode=1; }
 }

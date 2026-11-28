@@ -3,6 +3,7 @@ import {test} from 'node:test';
 import {checkFamilyRollbackPlan} from '../../scripts/check-family-rollback-plan.mjs';
 
 const digest='b'.repeat(64);
+const currentDigest='c'.repeat(64);
 const function_name='family-matrix';
 function fixture() {
   const revision=(key,revision_id)=>({function_name,revision_id,
@@ -15,13 +16,23 @@ function fixture() {
     {...change('aws_lambdaweb_function_revision',['no-op'],null,revision(`native/rollback/${digest}.zip`,'previous'),{}),address:'module.family.aws_lambdaweb_function_revision.rollback[0]'},
     change('aws_lambdaweb_function_endpoint',['update'],{...endpoint,revision_weight:[{revision_id:'old',weight:100}]},
       {...endpoint,revision_weight:[{revision_id:'previous',weight:100}]},{}),
-    change('aws_lambdaweb_function_revision',['no-op'],null,revision('native/current.zip','old'),{}),
+    change('aws_lambdaweb_function_revision',['no-op'],null,revision(`native/${currentDigest}.zip`,'old'),{}),
   ]};
 }
 
 test('accepts only a retained, content-addressed rollback with unchanged service configuration',()=>{
   assert.doesNotThrow(()=>checkFamilyRollbackPlan(fixture(),digest));
   assert.throws(()=>checkFamilyRollbackPlan(fixture(),'c'.repeat(64)),/approved versioned/);
+});
+
+test('forward switches require the approved current ZIP and start on the retained rollback revision',()=>{
+  const plan=fixture();
+  const endpoint=plan.resource_changes[1].change;
+  [endpoint.before,endpoint.after]=[endpoint.after,endpoint.before];
+  assert.doesNotThrow(()=>checkFamilyRollbackPlan(plan,currentDigest,{direction:'forward'}));
+  assert.throws(()=>checkFamilyRollbackPlan(plan,digest,{direction:'forward'}),/approved versioned/);
+  assert.throws(()=>checkFamilyRollbackPlan(plan,digest),/all traffic/);
+  assert.throws(()=>checkFamilyRollbackPlan(fixture(),currentDigest,{direction:'forward'}),/all traffic/);
 });
 
 test('refuses changes to other resources, incomplete plans and state moves',()=>{
