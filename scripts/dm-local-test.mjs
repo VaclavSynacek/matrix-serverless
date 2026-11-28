@@ -1498,12 +1498,22 @@ try {
       const keys=await request('/keys/claim',{method:'POST',token:current,body:{one_time_keys:claims}});
       assert.equal(Object.values(keys.one_time_keys).flatMap(Object.keys).length,18);
       await request('/sendToDevice/m.room.encrypted/family-fanout',{method:'PUT',token:current,body:{messages:batch}});
-      for (const {token,device} of [sessions[0],sessions.at(-1)]) {
+      for (const {token,device} of sessions) {
         const sync=await request('/sync',{token});
         const receipt=sync.to_device.events.find(event=>event.type==='m.room.encrypted');
         assert.equal(receipt?.content.ciphertext.fixture.body.length,1800,`Missing batch delivery for ${device}`);
       }
-      console.log('PASS: ten members join a private room and one key-share batch covers eighteen recipient devices');
+      console.log('PASS: ten members join a private room and all eighteen recipient devices receive one key-share batch');
+      const familyPath=`/rooms/${encodeURIComponent(familyRoom)}`;
+      const inviteMember=(user_id,status=200)=>request(`${familyPath}/invite`,{method:'POST',token:current,body:{user_id},status});
+      const overCapacity=await inviteMember('@alice:localhost',400);
+      assert.equal(overCapacity.errcode,'M_LIMIT_EXCEEDED');
+      await request(`${familyPath}/leave`,{method:'POST',token:sessions[0].token,body:{}});
+      assert.equal((await inviteMember('@alice:localhost',400)).errcode,'M_LIMIT_EXCEEDED');
+      await inviteMember(invite[0]);
+      await request(`/join/${encodeURIComponent(familyRoom)}`,{method:'POST',token:sessions[0].token,body:{}});
+      assert.equal(Object.keys((await request(`${familyPath}/joined_members`,{token:current})).joined).length,10);
+      console.log('PASS: a full room rejects new member records explicitly and can re-invite a prior member');
     }
     const remaining = (await login('charlie',newPassword)).access_token;
     await request('/logout/all',{token:current,method:'POST'});

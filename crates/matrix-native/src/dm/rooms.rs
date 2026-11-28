@@ -317,7 +317,15 @@ pub(super) async fn invite(State(app): State<Arc<App>>, headers: HeaderMap, Path
         match app.read(&user_partition(user),room.as_str()).await?.as_ref().and_then(|row|text(row,"membership")) {
             Some("invite") => return Ok(Json(json!({}))),
             Some(_) => return Err(forbidden()),
-            None => tokio::time::sleep(Duration::from_millis(20*(attempt+1))).await,
+            None => {
+                // Keep the transaction's capacity check authoritative. Only
+                // classify the error after seeing that no invite was committed.
+                if app.read(&reverse_partition(&room),"#count").await?.as_ref()
+                    .and_then(|row|integer(row,"room_count")).is_some_and(|count|count>INVITE_LIMIT as u64) {
+                    return Err(Error(StatusCode::BAD_REQUEST,"M_LIMIT_EXCEEDED","Room member capacity reached"));
+                }
+                tokio::time::sleep(Duration::from_millis(20*(attempt+1))).await;
+            },
         }
     }
     Err(unavailable())
