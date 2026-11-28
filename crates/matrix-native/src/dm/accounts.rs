@@ -142,7 +142,18 @@ async fn change_room_rule(app: &App, headers: &HeaderMap, kind: &str, room: &str
     }).await
 }
 
-pub(super) async fn set_room_rule(State(app): State<Arc<App>>, headers: HeaderMap, Path(room): Path<String>, Json(body): Json<Value>) -> Result<Json<Value>> {
+#[derive(Deserialize)]
+pub(super) struct RuleOrder { before: Option<String>, after: Option<String> }
+
+impl RuleOrder {
+    fn check(&self) -> Result<()> {
+        if self.before.is_some() || self.after.is_some() { return Err(invalid()); }
+        Ok(())
+    }
+}
+
+pub(super) async fn set_room_rule(State(app): State<Arc<App>>, headers: HeaderMap, Path(room): Path<String>, Query(order): Query<RuleOrder>, Json(body): Json<Value>) -> Result<Json<Value>> {
+    order.check()?;
     change_room_rule(&app,&headers,"room",&room,Some(&body)).await
 }
 
@@ -150,7 +161,8 @@ pub(super) async fn delete_room_rule(State(app): State<Arc<App>>, headers: Heade
     change_room_rule(&app,&headers,"room",&room,None).await
 }
 
-pub(super) async fn set_room_override(State(app): State<Arc<App>>, headers: HeaderMap, Path(room): Path<String>, Json(body): Json<Value>) -> Result<Json<Value>> {
+pub(super) async fn set_room_override(State(app): State<Arc<App>>, headers: HeaderMap, Path(room): Path<String>, Query(order): Query<RuleOrder>, Json(body): Json<Value>) -> Result<Json<Value>> {
+    order.check()?;
     change_room_rule(&app,&headers,"override",&room,Some(&body)).await
 }
 

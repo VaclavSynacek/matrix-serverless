@@ -833,6 +833,9 @@ try {
         const override = `/pushrules/global/override/${encodeURIComponent(newRoom)}`;
         const mute = {conditions:[{kind:'event_match',key:'room_id',pattern:newRoom}],actions:['dont_notify']};
         await request(override,{method:'PUT',token:bob,body:{...mute,conditions:[{...mute.conditions[0],pattern:'*'}]},status:400});
+        for (const [route,body] of [[override,mute],[roomRule,{actions:['notify']}]]) {
+          assert.equal((await request(route+'?before=.m.rule.master',{method:'PUT',token:bob,body,status:400})).errcode,'M_INVALID_PARAM');
+        }
         await request(override,{method:'PUT',token:current,body:mute,status:403});
         await request(roomRule,{method:'PUT',token:bob,body:{actions:['notify']}});
         await request(override,{method:'PUT',token:bob,body:mute});
