@@ -43,6 +43,25 @@ test('a retrying first device does not starve or replay its healthy sibling',asy
   assert.deepEqual(sent,['a','b','a']);
 });
 
+test('family-sized push fan-out starts concurrent sends but never exceeds twelve',async()=>{
+  const ids=Array.from({length:128},(_,i)=>`device-${i}`);
+  const completed=new Set();
+  let inFlight=0, peak=0;
+  const handle=consumer({
+    store:{claim:async(_event,_user,id)=>({id,state:'claimed'}),complete:async({id})=>completed.add(id)},
+    resolve:async()=>ids.map(id=>({...delivery,pusher_id:id})),
+    send:async()=>{
+      peak=Math.max(peak,++inFlight);
+      await new Promise(resolve=>setImmediate(resolve));
+      inFlight--;
+      return 'accepted';
+    },
+  });
+  assert.deepEqual(await handle(batch),{batchItemFailures:[]});
+  assert.equal(peak,12);
+  assert.deepEqual(completed,new Set(ids));
+});
+
 test('invalid messages do not stop processing later queue items',async()=>{
   const {handle,snapshot}=fixture(['accepted']);
   assert.deepEqual(await handle({Records:[{messageId:'bad',body:'{'},...batch.Records]}),{batchItemFailures:[{itemIdentifier:'bad'}]});

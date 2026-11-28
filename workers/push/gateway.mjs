@@ -25,8 +25,15 @@ export function payload(job,pusher) {
     devices:[{app_id:pusher.app_id,pushkey:pusher.pushkey,data}]}};
 }
 
-export async function publicAddress(host,resolve=lookup) {
-  const addresses = await resolve(host,{family:4,all:true});
+export async function publicAddress(host,resolve=lookup,timeoutMs=2000) {
+  let timer;
+  let addresses;
+  try {
+    addresses = await Promise.race([
+      resolve(host,{family:4,all:true}),
+      new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('Push gateway DNS lookup timed out')),timeoutMs);}),
+    ]);
+  } finally { clearTimeout(timer); }
   if (!addresses.length || addresses.some(({address,family})=>family!==4 || !isIPv4(address) || nonPublic.check(address))) {
     throw Error('Push gateway did not resolve exclusively to public IPv4 addresses');
   }

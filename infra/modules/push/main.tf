@@ -20,13 +20,14 @@ resource "aws_sqs_queue" "dead" {
 resource "aws_sqs_queue" "jobs" {
   name                       = "${var.name}-push"
   message_retention_seconds  = 86400
-  visibility_timeout_seconds = 180
+  visibility_timeout_seconds = 6 * local.consumer_timeout_seconds
   sqs_managed_sse_enabled    = true
   redrive_policy             = jsonencode({ deadLetterTargetArn = aws_sqs_queue.dead.arn, maxReceiveCount = 5 })
 }
 
 locals {
-  workers = toset(["dispatch", "consume"])
+  workers                  = toset(["dispatch", "consume"])
+  consumer_timeout_seconds = 120
   roles = {
     dispatch = [
       { Effect = "Allow", Action = ["dynamodb:GetRecords", "dynamodb:GetShardIterator", "dynamodb:DescribeStream"], Resource = var.stream_arn },
@@ -69,7 +70,7 @@ resource "aws_lambda_function" "worker" {
   handler          = "index.${each.key}"
   filename         = var.archive
   source_code_hash = filebase64sha256(var.archive)
-  timeout          = 30
+  timeout          = each.key == "consume" ? local.consumer_timeout_seconds : 30
   environment {
     variables = each.key == "consume" ? tomap({ MATRIX_PUSH_TABLE = var.table_name, MATRIX_PUSH_SERVER = var.server }) : tomap({ MATRIX_PUSH_QUEUE_URL = aws_sqs_queue.jobs.url })
   }

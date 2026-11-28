@@ -21,6 +21,10 @@ test('private and non-IPv4 DNS answers prevent the request',async()=>{
   }
 });
 
+test('a stalled DNS lookup cannot hold a delivery lane indefinitely',async()=>{
+  await assert.rejects(publicAddress('matrix.org',()=>new Promise(()=>{}),5),/DNS lookup timed out/);
+});
+
 test('gateway response classification distinguishes rejection, retry and redirects',async()=>{
   for (const [status,body,expected] of [[200,'{"rejected":[]}','accepted'],[200,'{"rejected":["test-token"]}','rejected'],
     [429,'','retry'],[502,'','retry'],[302,'','failed'],[400,'','failed']]) {

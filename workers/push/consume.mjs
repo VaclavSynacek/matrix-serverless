@@ -3,13 +3,23 @@ import {resolvePush} from './resolve.mjs';
 
 // Dependencies are injected so the local test never sends a real push. The
 // durable store owns conditional claims and completion by lease token.
+// A room can have nine members with sixteen registrations each. Keep
+// gateway fan-out bounded without spending a full timeout on every device
+// in sequence. Claims are still taken only when a delivery is ready to run.
+const parallelDeliveries = 12;
+
 export function consumer({store,server,send=notify,resolve=resolvePush,onFailure=()=>{}}) {
   async function deliver(id) {
     const deliveries = await resolve(id,{store,server});
     let failed=false;
-    for (const delivery of deliveries) {
-      try { await deliverDevice(id,delivery); } catch { failed=true; }
+    let next=0;
+    async function lane() {
+      while (next<deliveries.length) {
+        const delivery=deliveries[next++];
+        try { await deliverDevice(id,delivery); } catch { failed=true; }
+      }
     }
+    await Promise.all(Array.from({length:Math.min(deliveries.length,parallelDeliveries)},lane));
     if (failed) throw Error('Incomplete push fanout');
   }
 
