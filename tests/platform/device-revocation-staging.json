@@ -1,0 +1,21 @@
+{
+  "gate": "Devices and recovery (individual revocation only)",
+  "date_utc": "2026-11-28",
+  "server_source": "275aa48",
+  "rehearsal_source": "bdc5799",
+  "environment": "Fresh disposable AWS staging, eu-central-1, ARM64 Rust Lambda Web Function via CloudFront, managed accounts, encrypted private room",
+  "client": "Unmodified matrix-commander-rs 0.13.0, separate credential and crypto stores for each device",
+  "command": "DM_TEST_REVOCATION=1 node scripts/dm-staging-commander.mjs <staging-url> <disposable-profiles> --created-room",
+  "result": "PASS",
+  "observed": [
+    "An invite-only encrypted room denied a join before invitation; the two local accounts joined and exchanged encrypted messages.",
+    "Two stock-client devices on one account both had access before revocation. Password UIA issued to the surviving device was rejected when replayed from the other device.",
+    "After revocation the selected device disappeared from inventory and its existing access token received M_UNKNOWN_TOKEN on sync.",
+    "The surviving stock client decrypted a fresh message in the same room after revocation."
+  ],
+  "not_verified": [
+    "Element Web or Element X device-management UI.",
+    "Live push suppression for a revoked device; the worker and registration paths have local coverage only.",
+    "Trust verification, long-term key recovery or isolated AWS point-in-time restore in this rehearsal."
+  ]
+}
