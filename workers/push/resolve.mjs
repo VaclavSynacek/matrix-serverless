@@ -54,14 +54,15 @@ export async function resolvePush(event,{store,server,now=Date.now}) {
   if (!Number.isSafeInteger(message.origin_server_ts) || typeof message.sender!=='string') throw Error('Invalid stored push event');
   const thread = index.thread_root??'main';
   const receipts = object(receiptRow?.json);
-  const planned = [];
+  const pending = [];
+  const readMany = pairs => store.getMany ? store.getMany(pairs) : Promise.all(pairs.map(([pk,sk])=>store.get(pk,sk)));
   for (const row of memberRows) {
     const user = row.sk;
     if (row.membership!=='join' || !localpart.test(user) || message.sender===`@${user}:${server}`
         || (row.event_ts??0)>message.origin_server_ts || alreadyRead(receipts,user,sequence,thread)) continue;
-    const [roster,credential,account,pushers,member] = await Promise.all([
-      store.get('roster',user),store.get('credential',user),store.get(`account-data#${user}`,'data'),
-      store.get(`pushers#${user}`,'data'),store.get(`rooms#${user}`,room),
+    const [roster,credential,account,pushers,member] = await readMany([
+      ['roster',user],['credential',user],[`account-data#${user}`,'data'],
+      [`pushers#${user}`,'data'],[`rooms#${user}`,room],
     ]);
     if (!roster?.activation || credential?.activation!==roster.activation || typeof credential?.epoch!=='string'
         || member?.membership!=='join' || (member.event_ts??0)>message.origin_server_ts || suppress(object(account?.json),room,message.sender)) continue;
@@ -71,12 +72,16 @@ export async function resolvePush(event,{store,server,now=Date.now}) {
           || typeof pusher.app_id!=='string' || typeof pusher.pushkey!=='string' || id!==slot(pusher.app_id,pusher.pushkey)) continue;
       // Legacy registrations without a device binding must be renewed.
       if (typeof pusher.device_id!=='string' || !/^[A-Za-z0-9_-]{1,64}$/.test(pusher.device_id)) continue;
-      const device = await store.get(`devices#${user}`,pusher.device_id);
-      if (!device || device.revoked_at!==undefined) continue;
-      const ownership = object((await store.get('push-owners',id))?.json,[]);
-      if (!Array.isArray(ownership) || !ownership.includes(user)) continue;
-      planned.push({user,pusher_id:id,registration:pusher,event:{room_id:room,event_id:event},pusher:{kind:'http',app_id:pusher.app_id,pushkey:pusher.pushkey,data:pusher.data}});
+      pending.push({user,pusher_id:id,registration:pusher,event:{room_id:room,event_id:event},pusher:{kind:'http',app_id:pusher.app_id,pushkey:pusher.pushkey,data:pusher.data}});
     }
   }
-  return planned;
+  const authorization = await readMany(pending.flatMap(({user,pusher_id,registration})=>[
+    [`devices#${user}`,registration.device_id],['push-owners',pusher_id],
+  ]));
+  return pending.filter(({user},i)=>{
+    const device=authorization[2*i];
+    if (!device || device.revoked_at!==undefined) return false;
+    const ownership=object(authorization[2*i+1]?.json,[]);
+    return Array.isArray(ownership) && ownership.includes(user);
+  });
 }

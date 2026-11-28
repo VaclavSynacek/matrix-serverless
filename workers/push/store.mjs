@@ -1,5 +1,6 @@
 import {createHash,randomUUID} from 'node:crypto';
 import {isDeepStrictEqual} from 'node:util';
+import {setTimeout as delay} from 'node:timers/promises';
 
 const s=S=>({S});
 const n=value=>({N:String(value)});
@@ -10,6 +11,25 @@ const unpack=item=>item && Object.fromEntries(Object.entries(item).map(([name,va
 export function dynamoStore({request,table,now=Date.now,leaseId=randomUUID}) {
   const call=(operation,params)=>request(operation,{TableName:table,...params});
   const get=async(pk,sk)=>unpack((await call('GetItem',{Key:key(pk,sk),ConsistentRead:true})).Item);
+  async function getMany(pairs) {
+    const id=(pk,sk)=>JSON.stringify([pk,sk]);
+    const unique=[...new Map(pairs.map(([pk,sk])=>[id(pk,sk),key(pk,sk)])).values()];
+    const found=new Map();
+    for (let start=0;start<unique.length;start+=100) {
+      let pending=unique.slice(start,start+100);
+      for (let attempt=0;pending.length;attempt++) {
+        if (attempt===4) throw Error('DynamoDB batch read remained incomplete');
+        if (attempt) await delay(20 * 2**(attempt-1));
+        const result=await request('BatchGetItem',{RequestItems:{[table]:{Keys:pending,ConsistentRead:true}}});
+        for (const item of result.Responses?.[table]??[]) {
+          const row=unpack(item);
+          found.set(id(row.pk,row.sk),row);
+        }
+        pending=result.UnprocessedKeys?.[table]?.Keys??[];
+      }
+    }
+    return pairs.map(([pk,sk])=>found.get(id(pk,sk)));
+  }
   async function members(pk,limit) {
     const result=await call('Query',{ConsistentRead:true,KeyConditionExpression:'pk = :pk',ExpressionAttributeValues:{':pk':s(pk)},Limit:limit});
     if (result.LastEvaluatedKey && Object.keys(result.LastEvaluatedKey).length) throw Error('Push room membership exceeds the supported bound');
@@ -59,5 +79,5 @@ export function dynamoStore({request,table,now=Date.now,leaseId=randomUUID}) {
     }
     throw Error('Push registration changed during gateway rejection handling');
   }
-  return {get,members,claim,retry,complete,reject};
+  return {get,getMany,members,claim,retry,complete,reject};
 }

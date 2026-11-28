@@ -49,6 +49,42 @@ test('reject removes only the matching registration and preserves shared ownersh
   assert.equal(updates.pop()[0],'UpdateItem');
 });
 
+test('batch reads deduplicate, preserve order, and retry only unprocessed keys',async()=>{
+  const batches=[];
+  const store=dynamoStore({table:'local',request:async(op,{RequestItems})=>{
+    assert.equal(op,'BatchGetItem');
+    const {Keys,ConsistentRead}=RequestItems.local;
+    assert.equal(ConsistentRead,true);
+    batches.push(Keys.map(key=>key.sk.S));
+    return batches.length===1
+      ? {Responses:{local:[Keys[1]]},UnprocessedKeys:{local:{Keys:[Keys[0]]}}}
+      : {Responses:{local:[Keys[0]]}};
+  }});
+  assert.deepEqual(await store.getMany([['device','a'],['device','b'],['device','missing'],['device','a']]),
+    [{pk:'device',sk:'a'},{pk:'device',sk:'b'},undefined,{pk:'device',sk:'a'}]);
+  assert.deepEqual(batches,[['a','b','missing'],['a']]);
+});
+
+test('persistently unprocessed keys fail instead of being treated as absent',async()=>{
+  let calls=0;
+  const store=dynamoStore({table:'local',request:async(_op,{RequestItems})=>{
+    calls++;
+    return {UnprocessedKeys:RequestItems};
+  }});
+  await assert.rejects(store.getMany([['devices','lost']]),/remained incomplete/);
+  assert.equal(calls,4);
+});
+
+test('batch reads split at the DynamoDB 100-key limit',async()=>{
+  const sizes=[];
+  const store=dynamoStore({table:'local',request:async(_op,{RequestItems})=>{
+    sizes.push(RequestItems.local.Keys.length);
+    return {Responses:{local:[]}};
+  }});
+  assert.equal((await store.getMany(Array.from({length:201},(_,i)=>['devices',String(i)]))).length,201);
+  assert.deepEqual(sizes,[100,100,1]);
+});
+
 test('stream dispatcher forwards only candidate keys and returns the first failed shard position',async()=>{
   const queued=[];
   const handle=dispatcher({enqueue:async body=>{if (queued.length===1) throw Error('SQS unavailable'); queued.push(JSON.parse(body));}});
