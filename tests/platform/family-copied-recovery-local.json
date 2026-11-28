@@ -9,14 +9,15 @@
     "matrix-sdk-crypto-wasm": "18.9.2"
   },
   "command": "node scripts/dm-local-test.mjs --managed-users --experimental-rooms --sdk-recovery --media",
-  "result": "PASS (exit 0; 92 PASS lines in the extended rehearsal)",
+  "result": "PASS (exit 0; 93 PASS lines in the extended rehearsal)",
   "observed": [
     "Classic and native Sliding Sync positions issued before the copy resumed against the restored table without replaying the encrypted room timeline.",
     "A device revoked before the snapshot stayed absent from inventory and its bearer token received M_UNKNOWN_TOKEN against the restored table.",
     "A fresh SDK device initially could not decrypt history. With recovery material it restored encrypted keys, decrypted a historical Megolm event, and recovered an attachment byte for byte from the retained media store.",
     "The replacement device decrypted historical classic sync and initial and incremental Sliding Sync events.",
     "In a two-account fixture, an older copy contained an account later suspended on the source. Before startup the drill removed the stale roster entry and reset the remaining account using the operator tool. All historical tokens and both prior passwords were rejected.",
-    "On the isolated restored listener, the remaining account reapplied a known post-snapshot device revocation through password UIA. The old device ID could not be reused even with the new password, and encrypted room history remained accessible from the new device."
+    "On the isolated restored listener, the remaining account reapplied a known post-snapshot device revocation through password UIA. The old device ID could not be reused even with the new password, and encrypted room history remained accessible from the new device.",
+    "The read-only check-matrix-restore-access.mjs guard failed on the stale roster, failed again on the missing known device tombstone, then passed after both were reconciled."
   ],
   "not_verified": [
     "AWS point-in-time restore, OpenTofu roster reconciliation on the restored table, or automatic discovery of revocations newer than the snapshot.",

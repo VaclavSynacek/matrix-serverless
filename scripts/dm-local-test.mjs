@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn, execFileSync } from 'node:child_process';
+import { spawn, spawnSync, execFileSync } from 'node:child_process';
 import { createCipheriv, createDecipheriv, createHash, generateKeyPairSync, randomBytes, sign } from 'node:crypto';
 import { once } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -1620,11 +1620,21 @@ try {
       device:starter.device_id,sliding:experimentalRooms,loginReplacement:()=>login('alice',passwords.alice)});
     if (preRevocation) {
       await stop();
+      const authoritative=table;
       copySnapshot(table+'-older',preRevocation.items);
+      const checkAccess=()=>spawnSync(process.execPath,['scripts/check-matrix-restore-access.mjs',authoritative,table],{
+        env:localAws,encoding:'utf8',timeout:30000,
+      });
+      const staleRoster=checkAccess();
+      assert.equal(staleRoster.status,1);
+      assert.match(staleRoster.stderr,/0 missing, 1 stale/);
       // Simulate applying the current roster to the offline copy: Bob was
       // suspended after this snapshot, so only Alice remains eligible.
       assert.ok(preRevocation.items.some(row=>row.pk?.S==='roster' && row.sk?.S==='bob'));
       removeBobFromRoster();
+      const staleRevocation=checkAccess();
+      assert.equal(staleRevocation.status,1);
+      assert.match(staleRevocation.stderr,/missing 1 known device revocation/);
       const output=execFileSync('script',['-q','-e','--echo','never','-c',`node scripts/account-password.mjs reset ${table} alice`,'/dev/null'],{
         env:localAws,encoding:'utf8',stdio:['ignore','pipe','pipe'],timeout:30000,
       });
@@ -1646,7 +1656,11 @@ try {
       await request('/login',{method:'POST',body:{type:'m.login.password',user:'alice',password:reset,device_id:preRevocation.revokedDevice},status:403});
       const joined=(await request('/sync',{token:fresh.access_token})).rooms.join[target];
       assert.ok(joined.timeline.events.some(event=>event.type==='m.room.encrypted'));
+      const reconciled=checkAccess();
+      assert.equal(reconciled.status,0,reconciled.stderr);
+      assert.match(reconciled.stdout,/1 active accounts.*1 known device revocations/);
       console.log('PASS: older copy keeps a suspended account out, rejects historical credentials, and reapplies device revocation before cutover');
+      console.log('PASS: read-only access guard rejects a stale roster and missing revocation, then accepts the reconciled local copy');
     }
     disableFixture = false;
   }
