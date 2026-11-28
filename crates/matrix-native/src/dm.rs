@@ -722,6 +722,7 @@ pub(crate) fn router(table: String, server: String) -> Router {
         .route("/user/{user}/filter",axum::routing::post(filters::create))
         .route("/user/{user}/filter/{id}",get(filters::get_filter))
         .route("/devices",get(accounts::devices))
+        .route("/delete_devices",axum::routing::post(accounts::delete_devices))
         .route("/devices/{device}",get(accounts::device).put(accounts::update_device).delete(accounts::delete_device))
         .route("/user/{user}/account_data/{kind}",get(account_data::get_global).put(account_data::set_global))
         .route("/user/{user}/rooms/{room}/account_data/{kind}",get(account_data::get_room).put(account_data::set_room))

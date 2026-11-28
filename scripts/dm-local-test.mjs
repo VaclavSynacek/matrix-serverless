@@ -1527,6 +1527,20 @@ try {
       assert.equal(Object.keys((await request(`${familyPath}/joined_members`,{token:current})).joined).length,10);
       console.log('PASS: a full room rejects new member records explicitly and can re-invite a prior member');
     }
+    const selections=await Promise.all([login('charlie',newPassword),login('charlie',newPassword)]);
+    const ids=selections.map(device=>device.device_id);
+    const bulk=(devices,auth,status)=>request('/delete_devices',{method:'POST',token:current,body:{devices,auth},status});
+    await bulk([],undefined,400);
+    const bulkPrompt=await bulk([...ids,aliceDevice],undefined,401);
+    const bulkAuth={type:'m.login.password',identifier:{type:'m.id.user',user:'charlie'},password:newPassword,session:bulkPrompt.session};
+    await bulk([ids[0],aliceDevice],bulkAuth,401);
+    for (const selected of selections) await request('/account/whoami',{token:selected.access_token});
+    await bulk([aliceDevice,...ids.toReversed(),ids[0]],bulkAuth,200);
+    for (const selected of selections) await request('/sync',{token:selected.access_token,status:401});
+    await request('/account/whoami',{token:alice});
+    await request('/account/whoami',{token:current});
+    await bulk([...ids,aliceDevice],bulkAuth,200);
+    console.log('PASS: bulk revocation binds the exact device set, preserves other accounts, and is retry-safe');
     const remaining = (await login('charlie',newPassword)).access_token;
     await request('/logout/all',{token:current,method:'POST'});
     await request('/account/whoami',{token:remaining,status:401});
