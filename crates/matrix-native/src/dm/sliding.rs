@@ -426,16 +426,18 @@ pub(super) async fn sync(State(app): State<Arc<App>>,headers: HeaderMap,query: s
             // Inspect all shared rooms, not only the current list windows. The
             // directory generation detects key changes; the peer set detects
             // users no longer sharing any room with this session's account.
-            if prior.directory!=Some(directory) {
-                let peers = rooms::key_peers(&app,&session.user).await?;
-                let left = prior.key_peers.iter().flatten().filter(|user|!peers.contains(*user))
-                    .map(|user|app.user_id(user)).collect::<Vec<_>>();
-                let changed = peers.iter().map(|user|app.user_id(user)).collect::<Vec<_>>();
-                payload["device_lists"] = json!({"changed":changed,"left":left});
-                // Keep cursor size bounded for very large shared subsets. Until
-                // a server-side change log exists, only small peer sets track left.
-                if serde_json::to_vec(&peers).map_err(|_|unavailable())?.len()<=1024 { next.key_peers = Some(peers); }
-            } else { next.key_peers.clone_from(&prior.key_peers); }
+            // An operator can suspend a roster entry without writing the
+            // device directory, so the peer set must be checked independently.
+            let peers = rooms::key_peers(&app,&session.user).await?;
+            let directory_changed = prior.directory!=Some(directory);
+            let left = prior.key_peers.iter().flatten().filter(|user|!peers.contains(*user))
+                .map(|user|app.user_id(user)).collect::<Vec<_>>();
+            let changed = peers.iter().filter(|user|directory_changed || prior.key_peers.as_ref().is_some_and(|old|!old.contains(*user)))
+                .map(|user|app.user_id(user)).collect::<Vec<_>>();
+            if !changed.is_empty() || !left.is_empty() { payload["device_lists"] = json!({"changed":changed,"left":left}); }
+            // Keep cursor size bounded for very large shared subsets. Until
+            // a server-side change log exists, only small peer sets track left.
+            if serde_json::to_vec(&peers).map_err(|_|unavailable())?.len()<=1024 { next.key_peers = Some(peers); }
             next.directory = Some(directory);
             extensions.insert("e2ee".into(),payload);
         }

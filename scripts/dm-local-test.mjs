@@ -1569,6 +1569,32 @@ try {
       await request(`/join/${encodeURIComponent(familyRoom)}`,{method:'POST',token:sessions[0].token,body:{}});
       assert.equal(Object.keys((await request(`${familyPath}/joined_members`,{token:current})).joined).length,10);
       console.log('PASS: a full room rejects new member records explicitly and can re-invite a prior member');
+
+      const {room_id:secondRoom}=await request('/createRoom',{method:'POST',token:current,body:{invite:[invite[0]]}});
+      await request(`/join/${encodeURIComponent(secondRoom)}`,{method:'POST',token:sessions[0].token,body:{}});
+      const classic = since=>request(`/sync${since?`?since=${encodeURIComponent(since)}`:''}`,{token:current});
+      const slideBody={conn_id:'family-peers',extensions:{e2ee:{enabled:true}}};
+      const familySlide = pos=>request(`/org.matrix.simplified_msc3575/sync${pos?`?pos=${encodeURIComponent(pos)}`:''}`,{
+        prefix:'/_matrix/client/unstable',method:'POST',token:current,body:slideBody,
+      });
+      const [classicPeers,slidingPeers]=await Promise.all([classic(),familySlide()]);
+      assert.ok(classicPeers.device_lists.changed.includes(invite[0]));
+      assert.ok(slidingPeers.extensions.e2ee.device_lists.changed.includes(invite[0]));
+      await request(`${familyPath}/leave`,{method:'POST',token:sessions[0].token,body:{}});
+      const [oneClassic,oneSliding]=await Promise.all([classic(classicPeers.next_batch),familySlide(slidingPeers.pos)]);
+      assert.deepEqual(oneClassic.device_lists.left,[]);
+      assert.ok(!oneSliding.extensions.e2ee.device_lists?.left?.length);
+      // Simulate the operator removing this account from the roster while
+      // its membership in the second room remains unchanged.
+      aws('delete-item','--table-name',table,'--key',JSON.stringify({pk:{S:'roster'},sk:{S:users[0]}}));
+      const [suspendedClassic,suspendedSliding]=await Promise.all([classic(oneClassic.next_batch),familySlide(oneSliding.pos)]);
+      assert.deepEqual(suspendedClassic.device_lists.left,[invite[0]]);
+      assert.deepEqual(suspendedSliding.extensions.e2ee.device_lists.left,[invite[0]]);
+      assert.deepEqual((await classic(suspendedClassic.next_batch)).device_lists.left,[]);
+      assert.ok(!(await familySlide(suspendedSliding.pos)).extensions.e2ee.device_lists?.left?.length);
+      await request('/sync',{token:sessions[0].token,status:401});
+      assert.deepEqual((await request('/keys/query',{method:'POST',token:current,body:{device_keys:{[invite[0]]:[]}}})).device_keys,{});
+      console.log('PASS: both sync modes retain a peer across shared rooms and drop it on roster suspension');
     }
     const selections=await Promise.all([login('charlie',newPassword),login('charlie',newPassword)]);
     const ids=selections.map(device=>device.device_id);
