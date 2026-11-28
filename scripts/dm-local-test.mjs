@@ -1564,8 +1564,23 @@ try {
           console.log('PASS: recovered encrypted attachment from copied database and retained media store');
         }};
     }
+    let preRevocation;
+    const copySnapshot=(name,items)=>{
+      table=name; createTable();
+      for(let i=0;i<items.length;i+=25){
+        const batch={[table]:items.slice(i,i+25).map(Item=>({PutRequest:{Item}}))};
+        const result=JSON.parse(aws('batch-write-item','--request-items',JSON.stringify(batch)));
+        assert.deepEqual(result.UnprocessedItems,{});
+      }
+    };
+    const snapshot=()=>JSON.parse(aws('scan','--table-name',table,'--consistent-read')).Items;
     const restoreServer=async()=>{
       const old = managed ? await login('alice',passwords.alice) : undefined;
+      if (old) {
+        await stop();
+        preRevocation={items:snapshot(),token:old.access_token};
+        await start();
+      }
       if (old) {
         const path = `/devices/${encodeURIComponent(old.device_id)}`;
         const revoke = (body,status) => request(path,{method:'DELETE',token:starter.access_token,body,status});
@@ -1585,14 +1600,7 @@ try {
       // This snapshot is taken after revocation. Restoring an older snapshot
       // requires separately reconciling revocations before serving traffic.
       await stop();
-      const source=table;
-      const {Items}=JSON.parse(aws('scan','--table-name',source,'--consistent-read'));
-      table=source+'-restored'; createTable();
-      for(let i=0;i<Items.length;i+=25){
-        const batch={[table]:Items.slice(i,i+25).map(Item=>({PutRequest:{Item}}))};
-        const result=JSON.parse(aws('batch-write-item','--request-items',JSON.stringify(batch)));
-        assert.deepEqual(result.UnprocessedItems,{});
-      }
+      copySnapshot(table+'-restored',snapshot());
       await start();
       const syncAfter = await classic(syncBefore.next_batch);
       assert.equal(syncAfter.rooms.join[target]?.timeline?.events?.length??0,0);
@@ -1605,6 +1613,26 @@ try {
     };
     await checkRecovery({request,base,attachment,restoreServer,user:starter.user_id,room:target,token:starter.access_token,
       device:starter.device_id,sliding:experimentalRooms,loginReplacement:()=>login('alice',passwords.alice)});
+    if (preRevocation) {
+      await stop();
+      copySnapshot(table+'-older',preRevocation.items);
+      // Never expose an older snapshot before reconciling the roster and
+      // resetting credentials. This fixture has exactly one roster entry.
+      const output=execFileSync('script',['-q','-e','--echo','never','-c',`node scripts/account-password.mjs reset ${table} alice`,'/dev/null'],{
+        env:localAws,encoding:'utf8',stdio:['ignore','pipe','pipe'],timeout:30000,
+      });
+      const reset=output.match(/^Password: ([A-Za-z0-9_-]+)\r?$/m)?.[1];
+      assert.ok(reset,'Operator password reset did not produce a fixture password');
+      await start();
+      for (const token of [starter.access_token,preRevocation.token]) {
+        assert.equal((await request('/sync',{token,status:401})).errcode,'M_UNKNOWN_TOKEN');
+      }
+      await login('alice',passwords.alice,403);
+      const fresh=await login('alice',reset);
+      const joined=(await request('/sync',{token:fresh.access_token})).rooms.join[target];
+      assert.ok(joined.timeline.events.some(event=>event.type==='m.room.encrypted'));
+      console.log('PASS: offline operator reset of older snapshot blocks historical passwords and tokens while preserving encrypted history');
+    }
     disableFixture = false;
   }
   }

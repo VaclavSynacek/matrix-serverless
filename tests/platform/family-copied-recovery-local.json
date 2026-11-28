@@ -2,22 +2,23 @@
   "gate": "Devices and recovery; local snapshot continuity only",
   "date_utc": "2026-11-28",
   "server_source": "41c2170",
-  "rehearsal_source": "scripts/dm-local-test.mjs in the commit adding this record",
+  "rehearsal_source": "scripts/dm-local-test.mjs at the revision recording the extended rehearsal",
   "environment": "Local native listener, Docker DynamoDB Local and S3-compatible media fixture; new table copied from a quiesced source",
   "clients": {
     "matrix-js-sdk": "45.2.0",
     "matrix-sdk-crypto-wasm": "18.9.2"
   },
   "command": "node scripts/dm-local-test.mjs --managed-users --experimental-rooms --sdk-recovery --media",
-  "result": "PASS (exit 0; 91 PASS lines)",
+  "result": "PASS (exit 0; 92 PASS lines in the extended rehearsal)",
   "observed": [
     "Classic and native Sliding Sync positions issued before the copy resumed against the restored table without replaying the encrypted room timeline.",
     "A device revoked before the snapshot stayed absent from inventory and its bearer token received M_UNKNOWN_TOKEN against the restored table.",
     "A fresh SDK device initially could not decrypt history. With recovery material it restored encrypted keys, decrypted a historical Megolm event, and recovered an attachment byte for byte from the retained media store.",
-    "The replacement device decrypted historical classic sync and initial and incremental Sliding Sync events."
+    "The replacement device decrypted historical classic sync and initial and incremental Sliding Sync events.",
+    "A second copy from before revocation stayed offline until the operator reset the only account password. Both historical tokens and the historical password were then rejected. A fresh login retained access to encrypted room history."
   ],
   "not_verified": [
-    "AWS point-in-time restore or older snapshots that predate revocation.",
+    "AWS point-in-time restore, reconciling a changed multi-account roster, and reapplying device tombstones newer than the snapshot.",
     "S3 restore from a separate copy; this drill retained the same media store.",
     "Target client recovery UI, production cutover, and rollback."
   ]
