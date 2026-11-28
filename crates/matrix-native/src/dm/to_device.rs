@@ -1,5 +1,10 @@
 use super::*;
 
+// Up to three DynamoDB actions per delivery, plus sender and transaction
+// checks, must fit the 100-action transaction limit.
+const MAX_DELIVERIES: usize = 32;
+const MAX_TRANSACTION_PAYLOAD: usize = 3 * 1024 * 1024;
+
 fn partition(user: &str, device: &str) -> String { format!("inbox#{user}#{device}") }
 
 async fn head_for(app: &App, pk: &str) -> Result<u64> {
@@ -54,12 +59,12 @@ async fn recipients(app: &App,user: &str, explicit: HashMap<String,Value>) -> Re
         loop {
             let page = app.db().await.query().table_name(&app.table).consistent_read(true)
                 .key_condition_expression("pk = :pk").expression_attribute_values(":pk",string(&pk))
-                .limit(17).set_exclusive_start_key(cursor).send().await.map_err(|_|unavailable())?;
+                .limit((MAX_DELIVERIES+1) as i32).set_exclusive_start_key(cursor).send().await.map_err(|_|unavailable())?;
             for row in page.items() {
                 let device = text(row,"sk").ok_or_else(unavailable)?;
                 if app.device_revoked(user,device).await? { continue; }
                 result.push((device.to_owned(),explicit.get(device).unwrap_or(wildcard).clone()));
-                if result.len()>16 { return Err(Error(StatusCode::BAD_REQUEST,"M_LIMIT_EXCEEDED","Too many active recipients")); }
+                if result.len()>MAX_DELIVERIES { return Err(Error(StatusCode::BAD_REQUEST,"M_LIMIT_EXCEEDED","Too many active recipients")); }
             }
             cursor = page.last_evaluated_key.filter(|key|!key.is_empty());
             if cursor.is_none() { return Ok(result); }
@@ -79,22 +84,26 @@ pub(super) async fn send(State(app): State<Arc<App>>, headers: HeaderMap, Path((
     let session = app.auth(&headers).await?;
     rooms::key_features(&app,&session.user)?;
     if !allowed_kind(&kind) || txn.is_empty() || txn.len()>128 { return Err(invalid()); }
-    if body.messages.len() > 8 || body.messages.values().map(HashMap::len).sum::<usize>() > 16 { return Err(invalid()); }
+    if body.messages.len() > 10 || body.messages.values().map(HashMap::len).sum::<usize>() > MAX_DELIVERIES { return Err(invalid()); }
     let txn_key = format!("{}#device#{}#{}",session.id,digest(&kind),digest(&txn));
     // Read the previous scope too so a deployment does not replay old requests.
     let legacy_key = format!("{}#device#{}",session.id,digest(&txn));
     if app.read("txn",&txn_key).await?.is_some() || app.read("txn",&legacy_key).await?.is_some() { return Ok(Json(json!({}))); }
     let peers = rooms::key_peers(&app,&session.user).await?;
     let mut deliveries = Vec::new();
+    let mut bytes = 0;
     for (user_id,devices) in body.messages {
         let id = ruma_common::UserId::parse(user_id.as_str()).map_err(|_|invalid())?;
         let user = rooms::account_localpart(&app,&id)?;
         if !peers.contains(user) { return Err(forbidden()); }
         for (device,content) in recipients(&app,user,devices).await? {
             if app.device_revoked(user,&device).await? { continue; }
-            let event = json!({"sender":app.user_id(&session.user),"type":kind,"content":content});
-            deliveries.push((user.to_owned(),device,event.to_string()));
-            if deliveries.len() > 16 { return Err(invalid()); }
+            let event = json!({"sender":app.user_id(&session.user),"type":kind,"content":content}).to_string();
+            bytes += event.len();
+            if deliveries.len() >= MAX_DELIVERIES || bytes > MAX_TRANSACTION_PAYLOAD {
+                return Err(Error(StatusCode::BAD_REQUEST,"M_LIMIT_EXCEEDED","To-device delivery batch exceeds the transaction limit"));
+            }
+            deliveries.push((user.to_owned(),device,event));
         }
     }
     for attempt in 0..6 {

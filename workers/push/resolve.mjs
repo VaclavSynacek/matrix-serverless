@@ -46,7 +46,7 @@ export async function resolvePush(event,{store,server,now=Date.now}) {
   const eventPartition = `private#${room}`;
   const [stored,receiptRow,memberRows,index] = await Promise.all([
     store.get(eventPartition,eventKey(sequence)),store.get(`receipts#${room}`,'data'),
-    store.members(`room-members#${room}`,11),store.get(eventPartition,`id#${event}`),
+    store.members(`room-members#${room}`,12),store.get(eventPartition,`id#${event}`),
   ]);
   const message = object(stored?.json);
   if (message.event_id!==event || index?.seq!==sequence || message.type!=='m.room.encrypted'

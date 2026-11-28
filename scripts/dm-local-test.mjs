@@ -1470,6 +1470,41 @@ try {
     await request('/login',{method:'POST',body:{type:'m.login.password',user:'charlie',password:newPassword,device_id:lost.device_id},status:403});
     await request('/sync',{token:current});
     console.log('PASS: device deletion requires bound password UIA, revokes only the selected device, and prevents ID reuse');
+    if (experimentalRooms) {
+      const users=Array.from({length:9},(_,i)=>`family-fixture-${i}`);
+      for (const user of users) seed(user,hashes.alice);
+      const invite=users.map(user=>`@${user}:localhost`);
+      await request('/createRoom',{method:'POST',token:current,status:400,body:{invite:[...invite,'@alice:localhost']}});
+      const {room_id:familyRoom}=await request('/createRoom',{method:'POST',token:current,body:{name:'Ten-person family fixture',invite}});
+      const batch={}, claims={}, sessions=[];
+      for (const user of users) {
+        const id=`@${user}:localhost`;
+        batch[id]={}; claims[id]={};
+        for (let i=0;i<2;i++) {
+          const {device_id:device,access_token:token}=await login(user,passwords.alice);
+          if (i===0) await request(`/join/${encodeURIComponent(familyRoom)}`,{method:'POST',token,body:{}});
+          const keys=publicKeys(id,device);
+          await request('/keys/upload',{method:'POST',token,body:{device_keys:keys.deviceKeys,one_time_keys:keys.oneTimeKeys}});
+          byteSizedShare(batch[id],device);
+          claims[id][device]='signed_curve25519';
+          sessions.push({token,device});
+        }
+      }
+      function byteSizedShare(devices,device) {
+        devices[device]={algorithm:'m.olm.v1.curve25519-aes-sha2',ciphertext:{fixture:{type:0,body:'x'.repeat(1800)}}};
+      }
+      const roomMembers=await request(`/rooms/${encodeURIComponent(familyRoom)}/joined_members`,{token:current});
+      assert.equal(Object.keys(roomMembers.joined).length,10);
+      const keys=await request('/keys/claim',{method:'POST',token:current,body:{one_time_keys:claims}});
+      assert.equal(Object.values(keys.one_time_keys).flatMap(Object.keys).length,18);
+      await request('/sendToDevice/m.room.encrypted/family-fanout',{method:'PUT',token:current,body:{messages:batch}});
+      for (const {token,device} of [sessions[0],sessions.at(-1)]) {
+        const sync=await request('/sync',{token});
+        const receipt=sync.to_device.events.find(event=>event.type==='m.room.encrypted');
+        assert.equal(receipt?.content.ciphertext.fixture.body.length,1800,`Missing batch delivery for ${device}`);
+      }
+      console.log('PASS: ten members join a private room and one key-share batch covers eighteen recipient devices');
+    }
     const remaining = (await login('charlie',newPassword)).access_token;
     await request('/logout/all',{token:current,method:'POST'});
     await request('/account/whoami',{token:remaining,status:401});

@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 
 const MEMBERSHIP_PAGE_SIZE: i32 = 24;
 pub(super) const ROOM_VERSION: &str = "6";
-const INVITE_LIMIT: usize = 8;
+const INVITE_LIMIT: usize = 9; // creator plus nine invitees
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

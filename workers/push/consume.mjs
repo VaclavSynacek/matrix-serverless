@@ -3,7 +3,7 @@ import {resolvePush} from './resolve.mjs';
 
 // Dependencies are injected so the local test never sends a real push. The
 // durable store owns conditional claims and completion by lease token.
-// A room can have nine members with sixteen registrations each. Keep
+// A room can have ten members with sixteen registrations each. Keep
 // gateway fan-out bounded without spending a full timeout on every device
 // in sequence. Claims are still taken only when a delivery is ready to run.
 const parallelDeliveries = 12;

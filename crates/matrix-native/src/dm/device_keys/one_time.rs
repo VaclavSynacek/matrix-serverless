@@ -146,7 +146,7 @@ pub(super) struct Claim { one_time_keys: HashMap<String,HashMap<String,String>> 
 pub(super) async fn claim(State(app): State<Arc<App>>, headers: HeaderMap, Json(body): Json<Claim>) -> Result<Json<Value>> {
     let session = app.auth(&headers).await?;
     rooms::key_features(&app,&session.user)?;
-    if body.one_time_keys.len() > 8 { return Err(invalid()); }
+    if body.one_time_keys.len() > 10 { return Err(invalid()); }
     let peers = rooms::key_peers(&app,&session.user).await?;
     let mut requests = Vec::new();
     for (user_id, devices) in body.one_time_keys {
@@ -157,7 +157,7 @@ pub(super) async fn claim(State(app): State<Arc<App>>, headers: HeaderMap, Json(
         for (device,algorithm) in devices {
             if device.is_empty() || device.len() > 64 || algorithm != ALG { return Err(invalid()); }
             requests.push((user.to_owned(),device));
-            if requests.len() > 16 { return Err(invalid()); }
+            if requests.len() > 32 { return Err(invalid()); }
         }
     }
     let mut response = json!({});
