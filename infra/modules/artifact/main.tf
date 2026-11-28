@@ -40,6 +40,28 @@ resource "aws_s3_bucket_policy" "runtime" {
   }] })
 }
 
+variable "rollback_archive" {
+  description = "Optional tested previous native ZIP, stored separately from the current release."
+  type        = string
+  default     = null
+}
+
+resource "aws_s3_object" "rollback" {
+  count       = var.rollback_archive == null ? 0 : 1
+  bucket      = aws_s3_bucket.runtime.id
+  key         = "native/rollback/${filesha256(var.rollback_archive)}.zip"
+  source      = var.rollback_archive
+  source_hash = filesha256(var.rollback_archive)
+  depends_on  = [aws_s3_bucket_versioning.runtime]
+}
+
+output "rollback" {
+  value = one([for object in aws_s3_object.rollback : {
+    bucket = object.bucket, key = object.key, version_id = object.version_id
+  }])
+  depends_on = [aws_s3_bucket_policy.runtime, aws_s3_bucket_public_access_block.runtime]
+}
+
 resource "aws_s3_object" "release" {
   bucket      = aws_s3_bucket.runtime.id
   key         = "native/${filesha256(var.archive)}.zip"

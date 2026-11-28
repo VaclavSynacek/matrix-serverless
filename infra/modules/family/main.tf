@@ -116,10 +116,27 @@ module "runtime_role" {
   fixture_partitions = false
 }
 
+variable "rollback_archive" {
+  description = "Optional previous native ZIP tested with the current configuration and data. Does not roll back data or push workers."
+  type        = string
+  default     = null
+}
+
+variable "use_rollback" {
+  description = "Serve the retained rollback archive instead of the current archive."
+  type        = bool
+  default     = false
+}
+
 module "artifact" {
-  source      = "../artifact"
-  bucket_name = "${var.name}-code-${data.aws_caller_identity.current.account_id}"
-  archive     = var.archive
+  source           = "../artifact"
+  bucket_name      = "${var.name}-code-${data.aws_caller_identity.current.account_id}"
+  archive          = var.archive
+  rollback_archive = var.rollback_archive
+}
+
+locals {
+  serving_artifact = var.use_rollback && var.rollback_archive != null ? module.artifact.rollback : module.artifact.release
 }
 
 module "push" {
@@ -138,14 +155,20 @@ module "push" {
 resource "aws_lambdaweb_function" "matrix" { function_name = var.name }
 
 resource "aws_lambdaweb_function_revision" "matrix" {
-  lifecycle { create_before_destroy = true }
+  lifecycle {
+    create_before_destroy = true
+    precondition {
+      condition     = !var.use_rollback || var.rollback_archive != null
+      error_message = "Set rollback_archive to a tested previous ZIP before selecting rollback."
+    }
+  }
   function_name = aws_lambdaweb_function.matrix.function_name
   build_config {
     code_config {
       s3_object {
-        bucket     = module.artifact.release.bucket
-        key        = module.artifact.release.key
-        version_id = module.artifact.release.version_id
+        bucket     = local.serving_artifact.bucket
+        key        = local.serving_artifact.key
+        version_id = local.serving_artifact.version_id
       }
     }
     runtime_config { runtime = "nodejs26.x" }

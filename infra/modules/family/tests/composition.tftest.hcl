@@ -109,6 +109,37 @@ run "optional_push_alarms_plan" {
   }
 }
 
+run "retain_rollback_without_serving_it" {
+  command = plan
+  variables { rollback_archive = "tests/composition.tftest.hcl" }
+  assert {
+    condition     = aws_lambdaweb_function_revision.matrix.build_config[0].code_config[0].s3_object[0].key == "native/${filesha256("main.tf")}.zip"
+    error_message = "Retaining a rollback archive must not change which release serves requests."
+  }
+}
+
+run "rollback_plan" {
+  command = plan
+  variables {
+    rollback_archive = "tests/composition.tftest.hcl"
+    use_rollback     = true
+  }
+  assert {
+    condition = (
+      aws_lambdaweb_function_revision.matrix.build_config[0].code_config[0].s3_object[0].key == "native/rollback/${filesha256("tests/composition.tftest.hcl")}.zip" &&
+      aws_lambdaweb_function_revision.matrix.service_config[0].environment_variables.MATRIX_DM_SERVER == "chat.example.org" &&
+      aws_lambdaweb_function_revision.matrix.service_config[0].environment_variables.MATRIX_DM_TABLE == "family-example-matrix"
+    )
+    error_message = "Rollback must serve the previous artifact without changing the Matrix identity or table."
+  }
+}
+
+run "reject_rollback_without_archive" {
+  command = plan
+  variables { use_rollback = true }
+  expect_failures = [aws_lambdaweb_function_revision.matrix]
+}
+
 run "reject_non_dns_matrix_identity" {
   command = plan
   variables { hostname = "chat.example.org:8448" }
