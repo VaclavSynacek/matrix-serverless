@@ -1,0 +1,21 @@
+{
+  "date_utc": "2026-11-28",
+  "server_source": "434903f2e36d4fcae3913213265facb8b1e6d39d",
+  "environment": "Local native listener on Node 24.22.2; Docker DynamoDB Local and S3-compatible fixture; no AWS deployment",
+  "clients": {"matrix-js-sdk":"45.2.0","matrix-sdk-crypto-wasm":"18.9.2"},
+  "commands": [
+    "cargo build --locked -p matrix-native --lib --example dm_password_hash && cp target/debug/libmatrix_native.so bootstrap/matrix_native.node",
+    "node scripts/dm-local-test.mjs --managed-users --experimental-rooms --media --push-fixture --revision-continuity --sdk-recovery --sdk-sas --sdk-qr",
+    "node --test workers/push/*.test.mjs tests/recovery/*.test.mjs tests/platform/*.test.mjs",
+    "cargo test --locked -p matrix-native --lib",
+    "bash scripts/test-family-iac.sh"
+  ],
+  "result": {"integration_pass_lines":111,"node_tests":50,"rust_tests":8,"mocked_opentofu_tests":11,"exit_code":0},
+  "observed": [
+    "Both real SDK verification modes ran in separate fixtures: SAS emoji including the negative decline case, and generated and scanned QR payload bytes.",
+    "A fresh SDK device recovered an encrypted attachment byte-for-byte after restoring a copied database, using the retained media store.",
+    "Classic and Sliding Sync resumed across two same-build runtime restarts. An older snapshot was reconciled locally before simulated cutover.",
+    "Push eligibility honored room mute and read state; the fixture sent no gateway requests. Device revocation blocked modern and legacy media downloads."
+  ],
+  "not_verified": ["AWS upgrade/rollback or PITR on this revision","Element client verification or recovery UI on this revision","Live notification delivery on this revision","Measured cloud costs"]
+}

@@ -1759,11 +1759,11 @@ try {
     assert.deepEqual(next.rooms.join[encryptedRoom].timeline.events.map(e => [e.type,e.content]),[['m.room.encrypted',ciphertext]]);
     console.log('PASS: encrypted fixture exposes separate room state, rejects plaintext and persists opaque ciphertext');
   }
-  if (process.argv.includes('--sdk-sas') || process.argv.includes('--sdk-qr')) {
+  for (const qr of [false,true].filter(qr=>process.argv.includes(qr?'--sdk-qr':'--sdk-sas'))) {
     if (!experimentalRooms) throw Error('SDK verification requires --experimental-rooms');
     await stop();
     disableFixture = true;
-    table = 'matrix-sas-test';
+    table = qr ? 'matrix-qr-test' : 'matrix-sas-test';
     createTable();
     for (const user of ['alice','bob']) seed(user,hashes[user]);
     await start();
@@ -1772,7 +1772,7 @@ try {
     const {room_id:room} = await request('/createRoom',{method:'POST',token:alice.access_token,body:{preset:'trusted_private_chat',invite:[bob.user_id]}});
     await request(`/join/${encodeURIComponent(room)}`,{method:'POST',token:bob.access_token,body:{}});
     const {verifySas} = await import('../tests/recovery/verify-sas.mjs');
-    await verifySas({base,room,alice,bob,qr:process.argv.includes('--sdk-qr')});
+    await verifySas({base,room,alice,bob,qr});
     disableFixture = false;
   }
   if (process.argv.includes('--sdk-recovery')) {
