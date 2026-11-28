@@ -134,6 +134,12 @@ try {
     const legacy = `/_matrix/media/v3/download/localhost/${id}`;
     assert.equal((await localMedia(legacy)).status,404);
     assert.equal((await localMedia(legacy,{token:'not-a-token'})).status,401);
+    for (const [route,anonymousStatus] of [[download,401],[legacy,404]]) {
+      assert.equal((await localMedia(`${route}/untrusted.html`)).status,anonymousStatus);
+      assert.equal((await localMedia(`${route}/untrusted.html`,{token:'not-a-token'})).status,401);
+      const unknown=route.replace(id,randomBytes(32).toString('base64url'));
+      assert.equal((await localMedia(unknown,{token:bob})).status,404);
+    }
     const legacyAuthenticated = await localMedia(legacy,{token:bob});
     assert.equal(legacyAuthenticated.status,200);
     assert.deepEqual(Buffer.from(await legacyAuthenticated.arrayBuffer()),ciphertext);
@@ -147,6 +153,27 @@ try {
     assert.deepEqual(downloaded,ciphertext);
     const decrypt = createDecipheriv('aes-256-ctr',key,iv);
     assert.deepEqual(Buffer.concat([decrypt.update(downloaded),decrypt.final()]),message);
+    if (managed) {
+      const lost=await login('bob',passwords.bob);
+      const beforeRevocation=await localMedia(download,{token:lost.access_token});
+      assert.equal(beforeRevocation.status,200);
+      assert.deepEqual(Buffer.from(await beforeRevocation.arrayBuffer()),ciphertext);
+      const devicePath=`/devices/${encodeURIComponent(lost.device_id)}`;
+      const prompt=await request(devicePath,{method:'DELETE',token:bob,body:{},status:401});
+      await request(devicePath,{method:'DELETE',token:bob,body:{auth:{type:'m.login.password',session:prompt.session,
+        identifier:{type:'m.id.user',user:'bob'},password:passwords.bob}}});
+      for (const route of [download,legacy]) {
+        for (const suffix of ['', '/untrusted.html']) {
+          const denied=await localMedia(route+suffix,{token:lost.access_token});
+          assert.equal(denied.status,401);
+          assert.equal((await denied.json()).errcode,'M_UNKNOWN_TOKEN');
+        }
+      }
+      const kept=await localMedia(download,{token:bob});
+      assert.equal(kept.status,200);
+      assert.deepEqual(Buffer.from(await kept.arrayBuffer()),ciphertext);
+      console.log('PASS: revoked device cannot fetch a known MXC attachment through any download alias');
+    }
     async function* tooLarge() {
       const chunk = Buffer.alloc(1024*1024);
       for (let size=0;size<=limit;size+=chunk.length) yield chunk;
